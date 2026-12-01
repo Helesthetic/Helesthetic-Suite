@@ -1,0 +1,14 @@
+Helesthetic Suite
+Copyright (C) 2026 Helesthetic
+
+This project is licensed under the GNU General Public License v3.0 (GPL-3.0).
+
+Full official license text: https://www.gnu.org/licenses/gpl-3.0.txt
+
+Note: When creating the repository on GitHub (or locally via curl), you may replace
+this file with the full verbatim GPL-3.0 text from gnu.org so GitHub automatically
+displays the "GPL-3.0 license" badge on the repository sidebar.
+
+Third-Party Notice:
+- ReShade API headers under Bridge/third_party/reshade/include/ are copyright
+  Patrick Mours (crosire) and licensed under BSD-3-Clause (see Bridge/third_party/reshade/LICENSE.md).

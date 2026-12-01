@@ -1,0 +1,11 @@
+{
+  "Author": "Helesthetic",
+  "Name": "Helesthetic Color Studio",
+  "InternalName": "HelestheticColor",
+  "AssemblyVersion": "1.0.0.0",
+  "Punchline": "Modular Camera Color Science & 32-Bit Color Grading Studio (/hcolor).",
+  "Description": "v1.0.0 - Modular Camera Color Science & 32-Bit Color Grading Studio for FFXIV (Gameplay & GPose). Features 33 Curated Camera Profiles & Starter Looks (Hasselblad, Leica, Sony, Fujifilm, Canon, Nikon, Kodak), 2D Lift/Gamma/Gain Color Wheels, Click-Drag Monotone Spline Curves, Edge-Aware Clarity, Selective HSL, and 1-Click ReShade Enable via HelestheticStudioBridge v1.3.0+.",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "Tags": [ "gpose", "color", "grading", "camera", "shader", "reshade" ]
+}

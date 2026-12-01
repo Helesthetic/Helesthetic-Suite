@@ -1,0 +1,29 @@
+# Build outputs & intermediate artifacts
+bin/
+obj/
+out/
+Releases/
+*.dll
+*.pdb
+*.exe
+*.obj
+*.lib
+*.exp
+*.addon64
+*.deps.json
+
+# Keep README placeholders inside lib/ folders
+!**/lib/README.txt
+
+# IDE & OS metadata
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
+
+# Local NuGet caches
+**/nuget/
+NuGet.Config

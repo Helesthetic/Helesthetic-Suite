@@ -1,0 +1,1318 @@
+// ============================================================================
+//  Helesthetic_StudioLight.fx  (v1.2.2)
+//  Pure Plugin-Driven 8-Light Studio Lighting & Contact-Hardening Shadow Renderer
+//  for FFXIV GPose — 100% Controlled by HelestheticStudio Dalamud Plugin
+//
+//  Notes:
+//    - Zero ReShade UI sliders! All Lights, Material/Skin SSS, Shadows,
+//      Darkroom, Debug Views, and Presets are configured in-game via /hstudio.
+//    - v1.2.2: 4K/8K resolution-independent normal smoothing, shadow denoise,
+//      and grazing-angle shadow bias scaling for clean telephoto close-ups.
+//    - Outside GPose (or when plugin is paused/offline), all passes immediately
+//      passthrough the original game frame with zero visual/FPS impact.
+//    - Optional compile-time preprocessor for shadow buffer resolution:
+//      HELESTHETIC_STUDIO_SHADOW_SCALE: 0 = Full Res, 1 = Half Res (Default), 2 = Quarter Res
+// ============================================================================
+
+#include "ReShade.fxh"
+
+#ifndef HELESTHETIC_STUDIO_SHADOW_SCALE
+    // 0 = Full Res (Ultra GPose Screenshot), 1 = Half Res (Balanced - Default), 2 = Quarter Res (Fast Setup)
+    #define HELESTHETIC_STUDIO_SHADOW_SCALE 1
+#endif
+
+#if HELESTHETIC_STUDIO_SHADOW_SCALE == 0
+    #define HSL_SHAD_W BUFFER_WIDTH
+    #define HSL_SHAD_H BUFFER_HEIGHT
+#elif HELESTHETIC_STUDIO_SHADOW_SCALE == 2
+    #define HSL_SHAD_W (BUFFER_WIDTH  / 4)
+    #define HSL_SHAD_H (BUFFER_HEIGHT / 4)
+#else
+    #define HSL_SHAD_W (BUFFER_WIDTH  / 2)
+    #define HSL_SHAD_H (BUFFER_HEIGHT / 2)
+#endif
+
+#ifndef RESHADE_DEPTH_LINEARIZATION_FAR_PLANE
+    #define RESHADE_DEPTH_LINEARIZATION_FAR_PLANE 1000.0
+#endif
+
+#define HSL_PI         3.14159265359
+#define HSL_MAX_STEPS  48
+#define HSL_MAX_LIGHTS 8
+
+// ============================================================================
+//  HIDDEN BRIDGE UNIFORMS (100% Driven by HelestheticStudioBridge v1.2.0)
+// ============================================================================
+uniform int    HSB_Active           < hidden = true; > = 0; // 1 = Active GPose, 0/2 = Passthrough
+uniform float  HSB_FOV              < hidden = true; > = 55.0;
+uniform float  HSB_DepthScale       < hidden = true; > = 0.1;
+uniform float  HSB_SceneDimming     < hidden = true; > = 0.45;
+uniform float  HSB_BackdropDimming  < hidden = true; > = 0.25;
+uniform float  HSB_BackdropStart    < hidden = true; > = 1.5;
+uniform float  HSB_BackdropRange    < hidden = true; > = 4.0;
+uniform float  HSB_AnchorDepth      < hidden = true; > = 3.5;
+uniform float  HSB_StateHash        < hidden = true; > = 0.0;
+uniform float  HSB_ShowGizmos       < hidden = true; > = 0.0;
+uniform float  HSB_MasterExposureEV < hidden = true; > = 0.0;
+uniform int    HSB_SelectedLight    < hidden = true; > = 0;
+
+// Packed Material, Shadow Engine & Debug uniforms
+uniform float4 HSB_Mat0    < hidden = true; > = float4(0.45, 0.48, 0.22, 0.80);  // Specular, Roughness, WrapDiffuse, BacklightOcc
+uniform float4 HSB_Mat1    < hidden = true; > = float4(0.28, 0.95, 0.32, 0.16);  // SkinSSSStrength, SkinSSSColor.rgb
+uniform float4 HSB_Mat2    < hidden = true; > = float4(0.65, 1.40, 2.00, 0.00);  // HighlightRolloff, NormalSmoothRadius, NormalEdgePreserve, 0
+uniform int4   HSB_ShadInt < hidden = true; > = int4(1, 32, 18, 0);              // EnableProg, MaxAccumFrames, ShadowSteps, DebugView
+uniform float4 HSB_Shad0   < hidden = true; > = float4(1.00, 1.60, 0.16, 0.022); // PenumbraScale, MaxDist, Thickness, Bias
+uniform float4 HSB_Shad1   < hidden = true; > = float4(0.92, 1.50, 0.985, 0.50); // ShadowStrength, BlurRadius, SkyCutoff, SplitPos
+
+// Packed 8-Light Uniform Arrays (uploaded via set_uniform_value_* with array_index 0..7)
+uniform float4 HSB_PosInt[HSL_MAX_LIGHTS]  < hidden = true; >; // xyz = viewPos, w = intensity
+uniform float4 HSB_TgtSize[HSL_MAX_LIGHTS] < hidden = true; >; // xyz = viewTarget, w = emitterSize
+uniform float4 HSB_ColKelv[HSL_MAX_LIGHTS] < hidden = true; >; // rgb = gelTint, w = kelvin
+uniform float4 HSB_Params[HSL_MAX_LIGHTS]  < hidden = true; >; // x = range, y = spotAngle, z = spotSoftness
+uniform float4 HSB_ShadCfg[HSL_MAX_LIGHTS] < hidden = true; >; // x = shadowStrength, y = shadowSoftness, z = wrapSoftness
+uniform int4   HSB_Flags[HSL_MAX_LIGHTS]   < hidden = true; >; // x = enabled, y = type, z = gobo, w = castShadow
+
+namespace HelestheticStudioLight
+{
+    uniform uint FrameCount < source = "framecount"; >;
+
+    // ========================================================================
+    //  TEXTURES & SAMPLERS (Dual RGBA16F for 8 Independent Progressive Shadows)
+    // ========================================================================
+    texture TexNormalRaw { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
+    texture TexNormalH   { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
+    texture TexNormalV   { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
+
+    sampler sNormalRaw { Texture = TexNormalRaw; AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sNormalH   { Texture = TexNormalH;   AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sNormalV   { Texture = TexNormalV;   AddressU = CLAMP; AddressV = CLAMP; };
+
+    // A = Lights 0..3 (RGBA), B = Lights 4..7 (RGBA)
+    texture TexShadowRawA     { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowRawB     { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowAccumA   { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowAccumB   { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowHistA    { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowHistB    { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowMetaCur  { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA32F; };
+    texture TexShadowMetaHist { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA32F; };
+    texture TexShadowHA       { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowHB       { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowVA       { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+    texture TexShadowVB       { Width = HSL_SHAD_W; Height = HSL_SHAD_H; Format = RGBA16F; };
+
+    sampler sShadowRawA     { Texture = TexShadowRawA;     AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowRawB     { Texture = TexShadowRawB;     AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowAccumA   { Texture = TexShadowAccumA;   AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowAccumB   { Texture = TexShadowAccumB;   AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowHistA    { Texture = TexShadowHistA;    AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowHistB    { Texture = TexShadowHistB;    AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowMetaCur  { Texture = TexShadowMetaCur;  AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowMetaHist { Texture = TexShadowMetaHist; AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowHA       { Texture = TexShadowHA;       AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowHB       { Texture = TexShadowHB;       AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowVA       { Texture = TexShadowVA;       AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sShadowVB       { Texture = TexShadowVB;       AddressU = CLAMP; AddressV = CLAMP; };
+
+    // ========================================================================
+    //  UNPACKED BRIDGE PARAMETER ACCESSORS
+    // ========================================================================
+    float  GetFOV()              { return clamp(HSB_FOV, 10.0, 140.0); }
+    float  GetDepthScale()       { return max(HSB_DepthScale, 0.005); }
+
+    float  GetSpecularStrength()   { return HSB_Mat0.x; }
+    float  GetSurfaceRoughness()   { return HSB_Mat0.y; }
+    float  GetWrapDiffuse()        { return HSB_Mat0.z; }
+    float  GetBacklightOcclusion() { return HSB_Mat0.w; }
+    float  GetSkinSSSStrength()    { return HSB_Mat1.x; }
+    float3 GetSkinSSSColor()       { return HSB_Mat1.yzw; }
+    float  GetHighlightRolloff()   { return HSB_Mat2.x; }
+    float  GetNormalSmoothRadius() { return HSB_Mat2.y; }
+    float  GetNormalEdgePreserve() { return HSB_Mat2.z; }
+
+    bool   GetEnableProgShadows()  { return (HSB_ShadInt.x != 0); }
+    int    GetMaxAccumFrames()     { return clamp(HSB_ShadInt.y, 1, 64); }
+    int    GetShadowSteps()        { return clamp(HSB_ShadInt.z, 4, HSL_MAX_STEPS); }
+    int    GetDebugView()          { return HSB_ShadInt.w; }
+    float  GetPenumbraScale()      { return HSB_Shad0.x; }
+    float  GetShadowMaxDistance()  { return HSB_Shad0.y; }
+    float  GetShadowThickness()    { return HSB_Shad0.z; }
+    float  GetShadowBias()         { return HSB_Shad0.w; }
+    float  GetShadowStrength()     { return HSB_Shad1.x; }
+    float  GetShadowBlurRadius()   { return HSB_Shad1.y; }
+    float  GetSkyCutoff()          { return HSB_Shad1.z; }
+    float  GetSplitPosition()      { return HSB_Shad1.w; }
+
+    struct ResolvedLight
+    {
+        bool   enabled;
+        int    type;
+        int    gobo;
+        bool   castShadow;
+        float3 viewPos;
+        float3 viewTarget;
+        float3 colorTint;
+        float  kelvin;
+        float  intensity;
+        float  size;
+        float  range;
+        float  spotAngle;
+        float  spotSoftness;
+        float  shadowStrength;
+        float  shadowSoftness;
+        float  wrapSoftness;
+    };
+
+    ResolvedLight ResolveLight(int idx)
+    {
+        ResolvedLight r;
+        int4   fl = HSB_Flags[idx];
+        float4 pi = HSB_PosInt[idx];
+        float4 ts = HSB_TgtSize[idx];
+        float4 ck = HSB_ColKelv[idx];
+        float4 pr = HSB_Params[idx];
+        float4 sc = HSB_ShadCfg[idx];
+
+        r.enabled        = (fl.x != 0);
+        r.type           = fl.y;
+        r.gobo           = fl.z;
+        r.castShadow     = (fl.w != 0);
+        r.viewPos        = pi.xyz;
+        r.intensity      = pi.w;
+        r.viewTarget     = ts.xyz;
+        r.size           = ts.w;
+        r.colorTint      = ck.rgb;
+        r.kelvin         = ck.w;
+        r.range          = pr.x;
+        r.spotAngle      = pr.y;
+        r.spotSoftness   = pr.z;
+        r.shadowStrength = saturate(sc.x);
+        r.shadowSoftness = clamp(sc.y, 0.0, 2.0);
+        r.wrapSoftness   = saturate(sc.z);
+        return r;
+    }
+
+    // ========================================================================
+    //  COLOR, KELVIN & MATH HELPERS
+    // ========================================================================
+    float Luma(float3 c)
+    {
+        return dot(c, float3(0.2126, 0.7152, 0.0722));
+    }
+
+    float3 SRGBToLinear(float3 c)
+    {
+        c = max(c, 0.0);
+        return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
+    }
+
+    float3 LinearToSRGB(float3 c)
+    {
+        c = max(c, 0.0);
+        return lerp(c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055, step(0.0031308, c));
+    }
+
+    float3 KelvinToRGB(float kelvin)
+    {
+        float temp = clamp(kelvin, 1500.0, 12000.0) * 0.01;
+        float r, g, b;
+
+        if (temp <= 66.0)
+        {
+            r = 1.0;
+            g = saturate(0.390081578769 * log(max(temp, 1.0)) - 0.631841443788);
+        }
+        else
+        {
+            r = saturate(1.29293618606 * pow(max(temp - 60.0, 0.01), -0.1332047592));
+            g = saturate(1.12989086089 * pow(max(temp - 60.0, 0.01), -0.0755148492));
+        }
+
+        if (temp >= 66.0)
+            b = 1.0;
+        else if (temp <= 19.0)
+            b = 0.0;
+        else
+            b = saturate(0.54320678911 * log(max(temp - 10.0, 1.0)) - 1.19625408914);
+
+        float3 col = float3(r, g, b);
+        return col / max(Luma(col), 0.35);
+    }
+
+    float IGN(float2 p)
+    {
+        float3 m = float3(0.06711056, 0.00583715, 52.9829189);
+        return frac(m.z * frac(dot(p, m.xy)));
+    }
+
+    float3 GetViewPos(float2 uv, float linearDepth)
+    {
+        float z = max(linearDepth * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * GetDepthScale(), 0.01);
+        float tanHalfFov = tan(radians(GetFOV()) * 0.5);
+        float2 ndc = uv * 2.0 - 1.0;
+        float2 xy = float2(ndc.x * BUFFER_ASPECT_RATIO, -ndc.y) * tanHalfFov * z;
+        return float3(xy, z);
+    }
+
+    float2 ViewPosToUV(float3 viewPos)
+    {
+        float tanHalfFov = tan(radians(GetFOV()) * 0.5);
+        float z = max(viewPos.z, 0.001);
+        float2 ndc;
+        ndc.x =  viewPos.x / (BUFFER_ASPECT_RATIO * tanHalfFov * z);
+        ndc.y = -viewPos.y / (tanHalfFov * z);
+        return ndc * 0.5 + 0.5;
+    }
+
+    float GetResolutionScale()
+    {
+        return clamp(float(BUFFER_HEIGHT) / 1080.0, 1.0, 4.0);
+    }
+
+    float3 ReconstructNormal(float2 uv, float centerDepth, float3 centerPos)
+    {
+        float2 px = ReShade::PixelSize * GetResolutionScale();
+        float dL = ReShade::GetLinearizedDepth(uv + float2(-px.x, 0.0));
+        float dR = ReShade::GetLinearizedDepth(uv + float2( px.x, 0.0));
+        float dU = ReShade::GetLinearizedDepth(uv + float2( 0.0, -px.y));
+        float dD = ReShade::GetLinearizedDepth(uv + float2( 0.0,  px.y));
+
+        float diffL = abs(dL - centerDepth);
+        float diffR = abs(dR - centerDepth);
+        float diffU = abs(dU - centerDepth);
+        float diffD = abs(dD - centerDepth);
+
+        float3 dPdx = (diffL < diffR)
+            ? (centerPos - GetViewPos(uv + float2(-px.x, 0.0), dL))
+            : (GetViewPos(uv + float2(px.x, 0.0), dR) - centerPos);
+
+        float3 dPdy = (diffU < diffD)
+            ? (GetViewPos(uv + float2(0.0, -px.y), dU) - centerPos)
+            : (centerPos - GetViewPos(uv + float2(0.0, px.y), dD));
+
+        float3 c = cross(dPdy * 1000.0, dPdx * 1000.0);
+        float  cLen2 = dot(c, c);
+        float3 viewDir = normalize(-centerPos);
+        float3 n = (cLen2 > 1e-12) ? (c * rsqrt(cLen2)) : viewDir;
+        if (dot(n, viewDir) < 0.0)
+            n = -n;
+
+        float thinX = min(diffL, diffR) / max(centerDepth, 1e-4);
+        float thinY = min(diffU, diffD) / max(centerDepth, 1e-4);
+        float thinFactor = smoothstep(0.008, 0.035, max(thinX, thinY));
+        n = normalize(lerp(n, viewDir, thinFactor * 0.85));
+
+        return n;
+    }
+
+    // ========================================================================
+    //  PROGRESSIVE CONTACT-HARDENING AREA-LIGHT SHADOW TRACE
+    // ========================================================================
+    float TraceScreenSpaceShadow(
+        float3 viewPos,
+        float3 normal,
+        ResolvedLight Lgt,
+        float rayJitter,
+        float2 diskSample)
+    {
+        float effStrength = saturate(GetShadowStrength() * Lgt.shadowStrength);
+        if (effStrength <= 0.001)
+            return 1.0;
+
+        float3 toLight;
+        float maxDist = GetShadowMaxDistance();
+        float depthScale = GetDepthScale();
+        bool  enableProg = GetEnableProgShadows();
+        float perLightPenumbra = Lgt.shadowSoftness * GetPenumbraScale();
+
+        if (Lgt.type == 3)
+        {
+            float3 baseDir = normalize(Lgt.viewTarget + 1e-5);
+            if (enableProg && perLightPenumbra > 0.002)
+            {
+                float3 upRef     = (abs(baseDir.y) > 0.95) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+                float3 tangent   = normalize(cross(upRef, baseDir));
+                float3 bitangent = cross(baseDir, tangent);
+                float angSpread  = clamp(Lgt.size * 0.085 * perLightPenumbra, 0.0, 0.38);
+                baseDir = normalize(baseDir + (tangent * diskSample.x + bitangent * diskSample.y) * angSpread);
+            }
+            toLight = baseDir;
+        }
+        else
+        {
+            float3 emitterPos = Lgt.viewPos;
+
+            if (enableProg && perLightPenumbra > 0.002)
+            {
+                float3 toCenter  = normalize(Lgt.viewPos - viewPos + 1e-5);
+                float3 upRef     = (abs(toCenter.y) > 0.95) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+                float3 tangent   = normalize(cross(upRef, toCenter));
+                float3 bitangent = cross(toCenter, tangent);
+
+                float typeMult = (Lgt.type == 0) ? 0.55 : ((Lgt.type == 1) ? 0.28 : 0.22);
+                float emitterR = Lgt.size * typeMult * perLightPenumbra;
+                emitterPos += (tangent * diskSample.x + bitangent * diskSample.y) * emitterR;
+            }
+
+            float3 diff = emitterPos - viewPos;
+            float dist  = length(diff);
+            toLight = diff / max(dist, 1e-4);
+            maxDist = min(maxDist, dist);
+        }
+
+        if (dot(normal, toLight) < -0.82)
+            return 1.0;
+
+        float NdotL_ray = saturate(dot(normal, toLight));
+        float grazingScale = lerp(2.2, 1.0, smoothstep(0.0, 0.35, NdotL_ray));
+        float3 rayOrigin = viewPos + normal * (GetShadowBias() * max(viewPos.z * 0.10, 0.18) * grazingScale);
+        int   steps      = GetShadowSteps();
+        float invSteps   = rcp(float(max(steps, 1)));
+        float baseThick  = GetShadowThickness();
+        float occlusion  = 0.0;
+
+        float softFactor = clamp(Lgt.size * 0.20 * max(Lgt.shadowSoftness, 0.15), 0.03, 0.55);
+
+        [loop]
+        for (int i = 0; i < HSL_MAX_STEPS; ++i)
+        {
+            if (i >= steps)
+                break;
+
+            float u = (float(i) + rayJitter) * invSteps;
+            float t = maxDist * lerp(u, u * u, 0.72);
+            float3 samplePos = rayOrigin + toLight * t;
+
+            if (samplePos.z <= 0.05)
+                break;
+
+            float2 sampleUV = ViewPosToUV(samplePos);
+            if (any(sampleUV < 0.0) || any(sampleUV > 1.0))
+                break;
+
+            float sceneDepthLinear = ReShade::GetLinearizedDepth(sampleUV);
+            float sceneZ = sceneDepthLinear * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * depthScale;
+
+            float deltaZ = samplePos.z - sceneZ;
+
+            float nearMask   = smoothstep(0.0, 0.22, t);
+            float localBias  = (lerp(0.0045, 0.008, nearMask) + t * 0.012) * lerp(1.6, 1.0, smoothstep(0.0, 0.35, NdotL_ray));
+            float localThick = lerp(baseThick * 0.42, baseThick * (1.0 + t * softFactor), nearMask);
+
+            if (deltaZ > localBias && deltaZ < localThick)
+            {
+                float enterSpan = lerp(0.004, 0.010, nearMask);
+                float enterFade = smoothstep(localBias, localBias * 2.1 + enterSpan, deltaZ);
+                float exitFade  = 1.0 - smoothstep(localThick * 0.52, localThick, deltaZ);
+                float distFade  = 1.0 - smoothstep(maxDist * 0.65, maxDist, t);
+                occlusion = max(occlusion, enterFade * exitFade * distFade);
+                if (occlusion >= 0.99)
+                    break;
+            }
+        }
+
+        return saturate(1.0 - occlusion * effStrength);
+    }
+
+    // ========================================================================
+    //  STUDIO LIGHT EVALUATION (Softbox / Spotlight / Point / Directional + SSS)
+    // ========================================================================
+    float EvaluateGobo(float3 lightToPixel, float3 spotDir, int goboType, float coneCos)
+    {
+        if (goboType == 0)
+            return 1.0;
+
+        float3 upRef = (abs(spotDir.y) > 0.95) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+        float3 right = normalize(cross(upRef, spotDir));
+        float3 up    = cross(spotDir, right);
+
+        float projZ = max(dot(lightToPixel, spotDir), 1e-4);
+        float2 p = float2(dot(lightToPixel, right), dot(lightToPixel, up)) / projZ;
+
+        if (goboType == 1)
+            return smoothstep(-0.2, 0.25, sin(p.y * 28.0));
+        if (goboType == 2)
+            return smoothstep(-0.2, 0.25, sin(p.x * 28.0));
+        if (goboType == 3)
+        {
+            float r = length(p);
+            float maxR = sqrt(max(1.0 - coneCos * coneCos, 1e-4)) / max(coneCos, 1e-4);
+            float rn = r / max(maxR, 1e-4);
+            return smoothstep(0.25, 0.45, rn) * (1.0 - smoothstep(0.75, 0.98, rn));
+        }
+        return 1.0;
+    }
+
+    float3 EvaluateStudioLight(
+        float3 viewPos,
+        float3 normal,
+        float3 viewDir,
+        float3 pseudoAlbedo,
+        float  skinAffinity,
+        float  normalVar,
+        ResolvedLight Lgt,
+        float  shadowVis)
+    {
+        if (!Lgt.enabled || Lgt.intensity <= 0.001)
+            return float3(0.0, 0.0, 0.0);
+
+        float3 lightColor = SRGBToLinear(KelvinToRGB(Lgt.kelvin) * Lgt.colorTint);
+
+        float3 L;
+        float attenuation = 1.0;
+        float dist = 1.0;
+
+        if (Lgt.type == 3)
+        {
+            L = normalize(Lgt.viewTarget + 1e-5);
+        }
+        else
+        {
+            float3 diff = Lgt.viewPos - viewPos;
+            dist = length(diff);
+            L = diff / max(dist, 1e-4);
+
+            float effectiveSize = (Lgt.type == 0) ? max(Lgt.size, 0.2) : 0.25;
+            float invSq = 1.0 / (1.0 + (dist * dist) / (effectiveSize * effectiveSize + 1.5));
+            float rangeFade = saturate(1.0 - pow(dist / max(Lgt.range, 0.1), 4.0));
+            attenuation = invSq * rangeFade * rangeFade;
+        }
+
+        if (Lgt.type == 1)
+        {
+            float3 spotDir = normalize(Lgt.viewTarget - Lgt.viewPos + 1e-5);
+            float3 lightToPixel = -L;
+            float cosTheta = dot(lightToPixel, spotDir);
+            float outerCos = cos(radians(Lgt.spotAngle));
+            float innerCos = cos(radians(Lgt.spotAngle * (1.0 - Lgt.spotSoftness * 0.85)));
+            float cone = smoothstep(outerCos, max(innerCos, outerCos + 1e-4), cosTheta);
+            float gobo = EvaluateGobo(lightToPixel, spotDir, Lgt.gobo, outerCos);
+            attenuation *= cone * gobo;
+        }
+
+        if (attenuation <= 1e-4)
+            return float3(0.0, 0.0, 0.0);
+
+        float NdotL = dot(normal, L);
+        float NdotV = saturate(dot(normal, viewDir));
+        float backOcc = GetBacklightOcclusion();
+
+        float backness = smoothstep(0.05, 0.55, -dot(L, viewDir));
+        float silhouetteAllow = pow(saturate(1.0 - NdotV * 1.15), 1.35);
+        float backGate = lerp(1.0, silhouetteAllow, backness * backOcc);
+
+        float baseWrap  = GetWrapDiffuse() * (0.18 + 1.55 * Lgt.wrapSoftness);
+        float areaWrap  = (Lgt.type == 0) ? saturate(Lgt.size / max(dist + 0.5, 0.5) * 0.35 * (0.35 + 0.85 * Lgt.wrapSoftness)) : 0.0;
+        float totalWrap = saturate(baseWrap + areaWrap) * (1.0 - backness * 0.90 * backOcc);
+
+        float diffuseFactor = saturate((NdotL + totalWrap) / (1.0 + totalWrap));
+        diffuseFactor = pow(diffuseFactor, lerp(1.30, 1.02, Lgt.wrapSoftness));
+
+        float3 sssTerm = float3(0.0, 0.0, 0.0);
+        float sssStr = GetSkinSSSStrength();
+        if (sssStr > 0.001)
+        {
+            float sssDist = (NdotL - 0.08) / 0.32;
+            float sssBand = exp(-(sssDist * sssDist)) * smoothstep(-0.22, 0.15, NdotL);
+            float penumbraWarmth = 4.0 * shadowVis * (1.0 - shadowVis);
+            float sssWeight = (sssBand * shadowVis + penumbraWarmth * saturate(NdotL + 0.20) * 0.45);
+            float3 sssTint = SRGBToLinear(GetSkinSSSColor());
+            sssTerm = pseudoAlbedo * sssTint * sssWeight * sssStr * skinAffinity * 0.50;
+        }
+
+        float3 R = reflect(-viewDir, normal);
+        float3 specL = L;
+        float rough = GetSurfaceRoughness();
+        float alpha = saturate(max(rough * rough, 0.02) + normalVar * 0.45);
+        float alphaPrime = alpha;
+        float areaNorm = 1.0;
+
+        if (Lgt.type == 0)
+        {
+            float3 diff = Lgt.viewPos - viewPos;
+            float projR = max(dot(diff, R), 0.0);
+            float3 centerToRay = projR * R - diff;
+            float distToRay = length(centerToRay);
+
+            float tSoft = Lgt.size / sqrt(distToRay * distToRay + Lgt.size * Lgt.size + 1e-4);
+            float3 closestPoint = diff + centerToRay * tSoft;
+            specL = normalize(closestPoint + 1e-5);
+
+            alphaPrime = saturate(alpha + Lgt.size / max(2.0 * dist, 0.5));
+            areaNorm = (alpha * alpha) / max(alphaPrime * alphaPrime, 1e-4);
+        }
+
+        float3 H = normalize(specL + viewDir + 1e-5);
+        float NdotH = saturate(dot(normal, H));
+
+        float a2 = alphaPrime * alphaPrime;
+        float denom = (NdotH * NdotH * (a2 - 1.0) + 1.0);
+        float D = (a2 * areaNorm) / (HSL_PI * denom * denom + 1e-5);
+
+        float F = 0.04 + 0.96 * pow(1.0 - saturate(dot(H, viewDir)), 5.0);
+        float specMask = smoothstep(-0.15, 0.35, NdotL);
+        float spec = D * F * (0.25 / max(NdotV + 0.25, 0.25)) * GetSpecularStrength() * specMask;
+        spec = min(spec, 3.5);
+
+        float3 diffuseTerm  = pseudoAlbedo * diffuseFactor;
+        float3 specularTerm = float3(1.0, 1.0, 1.0) * spec;
+
+        return lightColor * Lgt.intensity * attenuation * backGate * (shadowVis * (diffuseTerm + specularTerm) + sssTerm);
+    }
+
+    // ========================================================================
+    //  PASS 0A..0E — FULL-RES NORMAL RECONSTRUCTION + 4-PASS A-TROUS SMOOTHING
+    // ========================================================================
+    float4 PS_Normals(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HSB_Active != 1)
+            return float4(0.0, 0.0, -1.0, 1.0);
+
+        float centerDepth = ReShade::GetLinearizedDepth(uv);
+        if (centerDepth >= GetSkyCutoff())
+            return float4(0.0, 0.0, -1.0, centerDepth);
+
+        float3 viewPos = GetViewPos(uv, centerDepth);
+        float3 normal  = ReconstructNormal(uv, centerDepth, viewPos);
+        return float4(normal, centerDepth);
+    }
+
+    float4 AtrousNormalPass(sampler texSamp, float2 uv, float stridePx, float planeTightness)
+    {
+        if (HSB_Active != 1)
+            return float4(0.0, 0.0, -1.0, 1.0);
+
+        float4 center = tex2Dlod(texSamp, float4(uv, 0, 0));
+        float smoothRad = GetNormalSmoothRadius();
+        float skyCut = GetSkyCutoff();
+        if (smoothRad <= 0.01 || center.a >= skyCut)
+            return center;
+
+        float3 centerN   = normalize(center.xyz + 1e-6);
+        float  centerD   = center.a;
+        float3 centerPos = GetViewPos(uv, centerD);
+
+        float2 stepUV     = ReShade::PixelSize * stridePx * GetResolutionScale();
+        float  planeScale = planeTightness / max(centerPos.z * 0.25, 0.30);
+        float  zSigmaInv  = 1.0 / max(centerPos.z * 0.055, 0.065);
+        float  normPower  = GetNormalEdgePreserve();
+
+        float3 nSum = centerN * 0.25;
+        float  wSum = 0.25;
+
+        static const float2 offsets[8] = {
+            float2(-1.0,  0.0), float2( 1.0,  0.0), float2( 0.0, -1.0), float2( 0.0,  1.0),
+            float2(-1.0, -1.0), float2( 1.0, -1.0), float2(-1.0,  1.0), float2( 1.0,  1.0)
+        };
+        static const float kWeights[8] = {
+            0.125, 0.125, 0.125, 0.125,
+            0.0625, 0.0625, 0.0625, 0.0625
+        };
+
+        [unroll]
+        for (int i = 0; i < 8; ++i)
+        {
+            float2 sampleUV = uv + offsets[i] * stepUV;
+            float4 s = tex2Dlod(texSamp, float4(sampleUV, 0, 0));
+
+            float skyMask = step(s.a, skyCut);
+
+            float3 sN   = normalize(s.xyz + 1e-6);
+            float3 sPos = GetViewPos(sampleUV, s.a);
+
+            float planeDist = abs(dot(sPos - centerPos, centerN));
+            float zDiffNorm = (sPos.z - centerPos.z) * zSigmaInv;
+
+            float wPlane = exp(-planeDist * planeScale);
+            float wDepth = exp(-zDiffNorm * zDiffNorm);
+            float wNorm  = pow(saturate(dot(centerN, sN) * 0.5 + 0.5), normPower);
+
+            float w = kWeights[i] * skyMask * wPlane * wDepth * wNorm;
+            nSum += sN * w;
+            wSum += w;
+        }
+
+        return float4(normalize(nSum / max(wSum, 1e-5)), centerD);
+    }
+
+    float4 PS_NormalAtrous1(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalRaw, uv, 1.0 * GetNormalSmoothRadius(), 75.0); }
+    float4 PS_NormalAtrous2(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalH,   uv, 2.0 * GetNormalSmoothRadius(), 55.0); }
+    float4 PS_NormalAtrous3(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalV,   uv, 4.0 * GetNormalSmoothRadius(), 38.0); }
+    float4 PS_NormalAtrous4(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalH,   uv, 8.0 * GetNormalSmoothRadius(), 26.0); }
+
+    // ========================================================================
+    //  PASS 1 — 8-LIGHT STOCHASTIC CONTACT-HARDENING SHADOWS (MRT)
+    // ========================================================================
+    float2 SampleUnitDisk(float2 u)
+    {
+        float r = sqrt(saturate(u.x));
+        float theta = u.y * (2.0 * HSL_PI);
+        return float2(cos(theta), sin(theta)) * r;
+    }
+
+    void PS_Shadows(
+        float4 pos : SV_Position,
+        float2 uv  : TEXCOORD,
+        out float4 oShadA : SV_Target0,
+        out float4 oShadB : SV_Target1)
+    {
+        if (HSB_Active != 1)
+        {
+            oShadA = float4(1.0, 1.0, 1.0, 1.0);
+            oShadB = float4(1.0, 1.0, 1.0, 1.0);
+            return;
+        }
+
+        float centerDepth = ReShade::GetLinearizedDepth(uv);
+        if (centerDepth >= GetSkyCutoff())
+        {
+            oShadA = float4(1.0, 1.0, 1.0, 1.0);
+            oShadB = float4(1.0, 1.0, 1.0, 1.0);
+            return;
+        }
+
+        float3 viewPos = GetViewPos(uv, centerDepth);
+        float3 normal  = normalize(tex2Dlod(sNormalV, float4(uv, 0, 0)).xyz + 1e-6);
+
+        float  tIdx  = GetEnableProgShadows() ? float(FrameCount % 256u) : 0.0;
+        float  baseJ = IGN(pos.xy);
+        float2 baseU = float2(IGN(pos.xy + float2(5.1, 13.7)), IGN(pos.xy + float2(29.3, 7.9)));
+        float2 r2Off = tIdx * float2(0.7548776662, 0.5698402909);
+
+        float s[8] = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+
+        [loop]
+        for (int i = 0; i < HSL_MAX_LIGHTS; ++i)
+        {
+            ResolvedLight RL = ResolveLight(i);
+            if (!RL.enabled || !RL.castShadow || RL.intensity <= 0.001)
+                continue;
+
+            float  rayJ = frac(baseJ + tIdx * 0.6180339887 + float(i) * 0.125);
+            float2 disk = SampleUnitDisk(frac(baseU + r2Off + float2(float(i) * 0.193, float(i) * 0.371)));
+            s[i] = TraceScreenSpaceShadow(viewPos, normal, RL, rayJ, disk);
+        }
+
+        oShadA = float4(s[0], s[1], s[2], s[3]);
+        oShadB = float4(s[4], s[5], s[6], s[7]);
+    }
+
+    // ========================================================================
+    //  PASS 2A & 2B — 8-CHANNEL PROGRESSIVE TEMPORAL ACCUMULATION (MRT)
+    // ========================================================================
+    void PS_ShadowTemporal(
+        float4 pos : SV_Position,
+        float2 uv  : TEXCOORD,
+        out float4 oShadA : SV_Target0,
+        out float4 oShadB : SV_Target1,
+        out float4 oMeta  : SV_Target2)
+    {
+        if (HSB_Active != 1)
+        {
+            oShadA = float4(1.0, 1.0, 1.0, 1.0);
+            oShadB = float4(1.0, 1.0, 1.0, 1.0);
+            oMeta  = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+
+        float4 currA    = tex2Dlod(sShadowRawA, float4(uv, 0, 0));
+        float4 currB    = tex2Dlod(sShadowRawB, float4(uv, 0, 0));
+        float  currD    = ReShade::GetLinearizedDepth(uv);
+        float  currLuma = Luma(SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb));
+        float  curHash  = HSB_StateHash;
+
+        if (!GetEnableProgShadows() || currD >= GetSkyCutoff())
+        {
+            oShadA = currA;
+            oShadB = currB;
+            oMeta  = float4(currD, currLuma, 0.0, curHash);
+            return;
+        }
+
+        float4 prevA    = tex2Dlod(sShadowHistA,    float4(uv, 0, 0));
+        float4 prevB    = tex2Dlod(sShadowHistB,    float4(uv, 0, 0));
+        float4 prevMeta = tex2Dlod(sShadowMetaHist, float4(uv, 0, 0));
+
+        float prevD    = prevMeta.r;
+        float prevLuma = prevMeta.g;
+        float prevConf = prevMeta.b;
+        float prevHash = prevMeta.a;
+
+        float invD       = rcp(currD + 0.0015);
+        float depthValid = 1.0 - smoothstep(0.002, 0.010, abs(currD - prevD) * invD);
+        float lumaValid  = 1.0 - smoothstep(0.025, 0.120, abs(currLuma - prevLuma) / (max(currLuma, prevLuma) + 0.10));
+        float hashValid  = step(abs(curHash - prevHash), 0.0005);
+
+        float valid = depthValid * lumaValid * hashValid * step(0.0001, prevD);
+
+        float maxF       = float(GetMaxAccumFrames());
+        float prevFrames = prevConf * maxF * valid;
+        float blend      = (prevFrames / (prevFrames + 1.0)) * valid;
+        float newConf    = min(prevFrames + 1.0, maxF) / maxF;
+
+        oShadA = lerp(currA, prevA, blend);
+        oShadB = lerp(currB, prevB, blend);
+        oMeta  = float4(currD, currLuma, newConf, curHash);
+    }
+
+    void PS_ShadowSaveHistory(
+        float4 pos : SV_Position,
+        float2 uv  : TEXCOORD,
+        out float4 oHistA : SV_Target0,
+        out float4 oHistB : SV_Target1,
+        out float4 oMeta  : SV_Target2)
+    {
+        if (HSB_Active != 1)
+        {
+            oHistA = float4(1.0, 1.0, 1.0, 1.0);
+            oHistB = float4(1.0, 1.0, 1.0, 1.0);
+            oMeta  = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+
+        oHistA = tex2Dlod(sShadowAccumA,  float4(uv, 0, 0));
+        oHistB = tex2Dlod(sShadowAccumB,  float4(uv, 0, 0));
+        oMeta  = tex2Dlod(sShadowMetaCur, float4(uv, 0, 0));
+    }
+
+    // ========================================================================
+    //  PASS 3A & 3B — ADAPTIVE PER-LIGHT DEPTH-AWARE BILATERAL BLUR (MRT)
+    // ========================================================================
+    float ComputeLightBlurWeight(int idx)
+    {
+        int4 fl = HSB_Flags[idx];
+        if (fl.x == 0 || fl.w == 0)
+            return 0.0;
+
+        float sz   = max(HSB_TgtSize[idx].w, 0.05);
+        float soft = clamp(HSB_ShadCfg[idx].y, 0.0, 2.0);
+        float typeMult = (fl.y == 0) ? 1.0 : ((fl.y == 1) ? 0.65 : 0.55);
+        float effPenumbra = sz * soft * typeMult * GetPenumbraScale();
+        return smoothstep(0.06, 0.55, effPenumbra);
+    }
+
+    void BilateralShadowBlurDual(
+        sampler sampA,
+        sampler sampB,
+        float2 uv,
+        float2 dir,
+        out float4 outA,
+        out float4 outB)
+    {
+        if (HSB_Active != 1)
+        {
+            outA = float4(1.0, 1.0, 1.0, 1.0);
+            outB = float4(1.0, 1.0, 1.0, 1.0);
+            return;
+        }
+
+        float4 cA   = tex2Dlod(sampA, float4(uv, 0, 0));
+        float4 cB   = tex2Dlod(sampB, float4(uv, 0, 0));
+        float4 meta = tex2Dlod(sShadowMetaCur, float4(uv, 0, 0));
+        float  cD   = meta.r;
+        float  blurRad = GetShadowBlurRadius();
+
+        if (blurRad <= 0.01 || cD >= GetSkyCutoff())
+        {
+            outA = cA;
+            outB = cB;
+            return;
+        }
+
+        float4 blurMaskA = float4(
+            ComputeLightBlurWeight(0),
+            ComputeLightBlurWeight(1),
+            ComputeLightBlurWeight(2),
+            ComputeLightBlurWeight(3));
+        float4 blurMaskB = float4(
+            ComputeLightBlurWeight(4),
+            ComputeLightBlurWeight(5),
+            ComputeLightBlurWeight(6),
+            ComputeLightBlurWeight(7));
+
+        if (all(blurMaskA < 0.01) && all(blurMaskB < 0.01))
+        {
+            outA = cA;
+            outB = cB;
+            return;
+        }
+
+        float conf = GetEnableProgShadows() ? meta.b : 0.0;
+        float effRadius = blurRad * lerp(1.0, 0.34, conf);
+
+        float2 texel = float2(1.0 / HSL_SHAD_W, 1.0 / HSL_SHAD_H) * effRadius * GetResolutionScale();
+        float4 sumA = cA;
+        float4 sumB = cB;
+        float  wSum = 1.0;
+
+        static const float weights[4] = { 0.85, 0.60, 0.35, 0.15 };
+
+        [unroll]
+        for (int i = 1; i <= 4; ++i)
+        {
+            float2 off = dir * texel * float(i);
+            float2 uvP = uv + off;
+            float2 uvN = uv - off;
+
+            float dP = tex2Dlod(sShadowMetaCur, float4(uvP, 0, 0)).r;
+            float dN = tex2Dlod(sShadowMetaCur, float4(uvN, 0, 0)).r;
+
+            float wP = weights[i - 1] * exp(-abs(dP - cD) / max(cD, 1e-4) * 55.0);
+            float wN = weights[i - 1] * exp(-abs(dN - cD) / max(cD, 1e-4) * 55.0);
+
+            sumA += tex2Dlod(sampA, float4(uvP, 0, 0)) * wP + tex2Dlod(sampA, float4(uvN, 0, 0)) * wN;
+            sumB += tex2Dlod(sampB, float4(uvP, 0, 0)) * wP + tex2Dlod(sampB, float4(uvN, 0, 0)) * wN;
+            wSum += wP + wN;
+        }
+
+        float invW = rcp(max(wSum, 1e-5));
+        outA = lerp(cA, sumA * invW, blurMaskA);
+        outB = lerp(cB, sumB * invW, blurMaskB);
+    }
+
+    void PS_ShadowBlurH(float4 pos : SV_Position, float2 uv : TEXCOORD, out float4 oA : SV_Target0, out float4 oB : SV_Target1)
+    {
+        BilateralShadowBlurDual(sShadowAccumA, sShadowAccumB, uv, float2(1.0, 0.0), oA, oB);
+    }
+
+    void PS_ShadowBlurV(float4 pos : SV_Position, float2 uv : TEXCOORD, out float4 oA : SV_Target0, out float4 oB : SV_Target1)
+    {
+        BilateralShadowBlurDual(sShadowHA, sShadowHB, uv, float2(0.0, 1.0), oA, oB);
+    }
+
+    // ========================================================================
+    //  3D VIEWPORT LIGHT WIREFRAME GIZMO OVERLAY
+    // ========================================================================
+    float3 GetGizmoPaletteColor(int idx)
+    {
+        if (idx == 0) return float3(1.00, 0.78, 0.15); // Gold
+        if (idx == 1) return float3(0.15, 0.85, 1.00); // Cyan
+        if (idx == 2) return float3(1.00, 0.25, 0.85); // Magenta
+        if (idx == 3) return float3(0.35, 1.00, 0.40); // Lime
+        if (idx == 4) return float3(1.00, 0.48, 0.15); // Orange
+        if (idx == 5) return float3(0.62, 0.40, 1.00); // Violet
+        if (idx == 6) return float3(0.20, 1.00, 0.80); // Mint
+        return float3(1.00, 0.35, 0.45);               // Coral
+    }
+
+    float DistToSegmentAspect(float2 uv, float2 uvA, float2 uvB)
+    {
+        float2 aspect = float2(BUFFER_ASPECT_RATIO, 1.0);
+        float2 p  = uv  * aspect;
+        float2 a  = uvA * aspect;
+        float2 b  = uvB * aspect;
+        float2 pa = p - a;
+        float2 ba = b - a;
+        float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6));
+        return length(pa - ba * h);
+    }
+
+    float Segment3DMask(float2 uv, float3 posA, float3 posB, float thickness)
+    {
+        float zNear = 0.12;
+        if (posA.z <= zNear && posB.z <= zNear)
+            return 0.0;
+
+        if (posA.z < zNear)
+        {
+            float t = (zNear - posA.z) / max(posB.z - posA.z, 1e-4);
+            posA = lerp(posA, posB, t);
+        }
+        else if (posB.z < zNear)
+        {
+            float t = (zNear - posB.z) / max(posA.z - posB.z, 1e-4);
+            posB = lerp(posB, posA, t);
+        }
+
+        float2 uvA = ViewPosToUV(posA);
+        float2 uvB = ViewPosToUV(posB);
+        float d = DistToSegmentAspect(uv, uvA, uvB);
+        return 1.0 - smoothstep(thickness * 0.5, thickness * 1.4, d);
+    }
+
+    float3 DrawLightGizmo(float3 color, float2 uv, ResolvedLight Lgt, float3 ringIDColor, bool isSelected)
+    {
+        if (!Lgt.enabled)
+            return color;
+
+        float3 lightPos  = Lgt.viewPos;
+        float3 markerCol = SRGBToLinear(saturate(KelvinToRGB(Lgt.kelvin) * Lgt.colorTint));
+        float3 ringCol   = SRGBToLinear(ringIDColor);
+        float  alphaMult = isSelected ? 1.0 : 0.42;
+        float  lineThick = max(ReShade::PixelSize.y * (isSelected ? 1.9 : 1.4), 0.0012);
+
+        float wireMask = 0.0;
+        float axisMask = 0.0;
+
+        if (Lgt.type == 1)
+        {
+            float3 targetPos = Lgt.viewTarget;
+            float3 diff      = targetPos - lightPos;
+            float  distT     = length(diff);
+            float3 spotDir   = diff / max(distT, 1e-4);
+
+            float3 upRef = (abs(spotDir.y) > 0.95) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+            float3 right = normalize(cross(upRef, spotDir));
+            float3 up    = cross(spotDir, right);
+
+            axisMask = max(axisMask, Segment3DMask(uv, lightPos, targetPos, lineThick * 1.05));
+
+            float coneLen  = clamp(distT * 0.55, 0.25, 2.2);
+            float coneRad  = coneLen * tan(radians(clamp(Lgt.spotAngle, 5.0, 78.0)));
+            float3 coneCtr = lightPos + spotDir * coneLen;
+
+            float3 rim[8];
+            static const float c45 = 0.70710678;
+            rim[0] = coneCtr + right * coneRad;
+            rim[1] = coneCtr + ( right * c45 + up * c45) * coneRad;
+            rim[2] = coneCtr + up * coneRad;
+            rim[3] = coneCtr + (-right * c45 + up * c45) * coneRad;
+            rim[4] = coneCtr - right * coneRad;
+            rim[5] = coneCtr + (-right * c45 - up * c45) * coneRad;
+            rim[6] = coneCtr - up * coneRad;
+            rim[7] = coneCtr + ( right * c45 - up * c45) * coneRad;
+
+            wireMask = max(wireMask, Segment3DMask(uv, lightPos, rim[0], lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, lightPos, rim[2], lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, lightPos, rim[4], lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, lightPos, rim[6], lineThick));
+
+            [unroll]
+            for (int i = 0; i < 8; ++i)
+            {
+                int j = (i + 1) % 8;
+                wireMask = max(wireMask, Segment3DMask(uv, rim[i], rim[j], lineThick));
+            }
+
+            if (targetPos.z > 0.12)
+            {
+                float2 tUV = ViewPosToUV(targetPos);
+                if (all(tUV > -0.05) && all(tUV < 1.05))
+                {
+                    float2 tDiff = (uv - tUV) * float2(BUFFER_ASPECT_RATIO, 1.0);
+                    float crossH = (1.0 - smoothstep(lineThick * 0.5, lineThick * 1.4, abs(tDiff.y))) * step(abs(tDiff.x), 0.014);
+                    float crossV = (1.0 - smoothstep(lineThick * 0.5, lineThick * 1.4, abs(tDiff.x))) * step(abs(tDiff.y), 0.014);
+                    axisMask = max(axisMask, max(crossH, crossV));
+                }
+            }
+        }
+        else if (Lgt.type == 3)
+        {
+            float3 travelDir = normalize(-Lgt.viewTarget + 1e-5);
+            float  arrowLen  = 0.85;
+            float3 tipPos    = lightPos + travelDir * arrowLen;
+
+            float3 upRef = (abs(travelDir.y) > 0.95) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+            float3 right = normalize(cross(upRef, travelDir));
+            float3 up    = cross(travelDir, right);
+
+            float  headLen  = arrowLen * 0.25;
+            float3 headBase = tipPos - travelDir * headLen;
+
+            axisMask = max(axisMask, Segment3DMask(uv, lightPos, tipPos, lineThick * 1.15));
+            wireMask = max(wireMask, Segment3DMask(uv, tipPos, headBase + right * (headLen * 0.55), lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, tipPos, headBase - right * (headLen * 0.55), lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, tipPos, headBase + up    * (headLen * 0.55), lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, tipPos, headBase - up    * (headLen * 0.55), lineThick));
+        }
+        else if (Lgt.type == 0)
+        {
+            float3 aimPt   = Lgt.viewTarget;
+            float3 toSubj  = normalize(aimPt - lightPos + 1e-5);
+            float3 tickEnd = lightPos + toSubj * min(length(aimPt - lightPos) * 0.35, 0.9);
+            wireMask = max(wireMask, Segment3DMask(uv, lightPos, tickEnd, lineThick));
+        }
+
+        color = lerp(color, ringCol, wireMask * 0.65 * alphaMult);
+        color = lerp(color, lerp(ringCol, float3(1.0, 1.0, 1.0), 0.35), axisMask * 0.85 * alphaMult);
+
+        if (lightPos.z > 0.05)
+        {
+            float2 lUV = ViewPosToUV(lightPos);
+            if (all(lUV > -0.05) && all(lUV < 1.05))
+            {
+                float2 aspectDiff = (uv - lUV) * float2(BUFFER_ASPECT_RATIO, 1.0);
+                float d = length(aspectDiff);
+
+                float dotMask  = 1.0 - smoothstep(0.006, 0.009, d);
+                float ringMask = smoothstep(0.012, 0.014, d) * (1.0 - smoothstep(0.017, 0.020, d));
+
+                color = lerp(color, markerCol * 0.95 + 0.05, dotMask * 0.92 * alphaMult);
+                color = lerp(color, ringCol, ringMask * 0.95 * alphaMult);
+            }
+        }
+
+        return color;
+    }
+
+    // ========================================================================
+    //  JOINT-BILATERAL UPSAMPLE FOR DUAL 8-LIGHT SHADOW BUFFERS
+    // ========================================================================
+    void SampleUpsampledShadowsDual(float2 uv, float fullDepth, out float4 outA, out float4 outB)
+    {
+#if HELESTHETIC_STUDIO_SHADOW_SCALE == 0
+        outA = tex2Dlod(sShadowVA, float4(uv, 0, 0));
+        outB = tex2Dlod(sShadowVB, float4(uv, 0, 0));
+#else
+        float2 lowRes  = float2(HSL_SHAD_W, HSL_SHAD_H);
+        float2 invLow  = rcp(lowRes);
+        float2 fCoord  = uv * lowRes - 0.5;
+        float2 baseIdx = floor(fCoord);
+        float2 fracUV  = saturate(fCoord - baseIdx);
+
+        float2 uv00 = (baseIdx + float2(0.5, 0.5)) * invLow;
+        float2 uv10 = (baseIdx + float2(1.5, 0.5)) * invLow;
+        float2 uv01 = (baseIdx + float2(0.5, 1.5)) * invLow;
+        float2 uv11 = (baseIdx + float2(1.5, 1.5)) * invLow;
+
+        float4 a00 = tex2Dlod(sShadowVA, float4(uv00, 0, 0));
+        float4 a10 = tex2Dlod(sShadowVA, float4(uv10, 0, 0));
+        float4 a01 = tex2Dlod(sShadowVA, float4(uv01, 0, 0));
+        float4 a11 = tex2Dlod(sShadowVA, float4(uv11, 0, 0));
+
+        float4 b00v = tex2Dlod(sShadowVB, float4(uv00, 0, 0));
+        float4 b10v = tex2Dlod(sShadowVB, float4(uv10, 0, 0));
+        float4 b01v = tex2Dlod(sShadowVB, float4(uv01, 0, 0));
+        float4 b11v = tex2Dlod(sShadowVB, float4(uv11, 0, 0));
+
+        float invD = rcp(fullDepth + 0.0015);
+        float d00 = abs(tex2Dlod(sShadowMetaCur, float4(uv00, 0, 0)).r - fullDepth) * invD;
+        float d10 = abs(tex2Dlod(sShadowMetaCur, float4(uv10, 0, 0)).r - fullDepth) * invD;
+        float d01 = abs(tex2Dlod(sShadowMetaCur, float4(uv01, 0, 0)).r - fullDepth) * invD;
+        float d11 = abs(tex2Dlod(sShadowMetaCur, float4(uv11, 0, 0)).r - fullDepth) * invD;
+
+        float f00 = (1.0 - fracUV.x) * (1.0 - fracUV.y);
+        float f10 = fracUV.x         * (1.0 - fracUV.y);
+        float f01 = (1.0 - fracUV.x) * fracUV.y;
+        float f11 = fracUV.x         * fracUV.y;
+
+        float w00 = f00 * exp(-d00 * 40.0);
+        float w10 = f10 * exp(-d10 * 40.0);
+        float w01 = f01 * exp(-d01 * 40.0);
+        float w11 = f11 * exp(-d11 * 40.0);
+
+        float wSum = w00 + w10 + w01 + w11;
+        if (wSum < 1e-4)
+        {
+            outA = a00; outB = b00v; float bestD = d00;
+            if (d10 < bestD) { bestD = d10; outA = a10; outB = b10v; }
+            if (d01 < bestD) { bestD = d01; outA = a01; outB = b01v; }
+            if (d11 < bestD) { outA = a11; outB = b11v; }
+            return;
+        }
+
+        float invW = rcp(wSum);
+        outA = (a00  * w00 + a10  * w10 + a01  * w01 + a11  * w11) * invW;
+        outB = (b00v * w00 + b10v * w10 + b01v * w01 + b11v * w11) * invW;
+#endif
+    }
+
+    // ========================================================================
+    //  PASS 4 — FULL-RES 8-LIGHT STUDIO COMPOSITE
+    // ========================================================================
+    float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        float3 origSRGB = tex2D(ReShade::BackBuffer, uv).rgb;
+        if (HSB_Active != 1)
+            return float4(origSRGB, 1.0);
+
+        float3 origLinear  = SRGBToLinear(origSRGB);
+        float  centerDepth = ReShade::GetLinearizedDepth(uv);
+        int    debugView   = GetDebugView();
+        float  skyCutoff   = GetSkyCutoff();
+
+        if (debugView == 4)
+        {
+            float splitPos = GetSplitPosition();
+            if (abs(uv.x - splitPos) < ReShade::PixelSize.x * 1.5)
+                return float4(1.0, 1.0, 1.0, 1.0);
+            if (uv.x < splitPos)
+                return float4(origSRGB, 1.0);
+        }
+
+        if (debugView == 5)
+        {
+            float conf = tex2Dlod(sShadowMetaCur, float4(uv, 0, 0)).b;
+            return float4(lerp(float3(0.08, 0.12, 0.30), float3(0.15, 0.95, 0.50), conf), 1.0);
+        }
+
+        float3 anchorPos   = float3(0.0, 0.0, max(HSB_AnchorDepth, 0.2));
+        float  effSceneDim = HSB_SceneDimming;
+        float  effBgDim    = HSB_BackdropDimming;
+        float  effBgStart  = HSB_BackdropStart;
+        float  effBgRange  = HSB_BackdropRange;
+        float  effExpEV    = HSB_MasterExposureEV;
+        bool   showGizmos  = (HSB_ShowGizmos > 0.5);
+
+        if (centerDepth >= skyCutoff)
+        {
+            float3 skyCol = origLinear * (1.0 - effSceneDim * 0.5) * (1.0 - effBgDim * 0.75);
+            if (debugView == 1) return float4(0.0, 0.0, 0.0, 1.0);
+            if (debugView == 2) return float4(1.0, 1.0, 1.0, 1.0);
+            if (debugView == 3) return float4(0.5, 0.5, 1.0, 1.0);
+
+            if (showGizmos)
+            {
+                [loop]
+                for (int g = 0; g < HSL_MAX_LIGHTS; ++g)
+                {
+                    ResolvedLight RL = ResolveLight(g);
+                    skyCol = DrawLightGizmo(skyCol, uv, RL, GetGizmoPaletteColor(g), g == HSB_SelectedLight);
+                }
+            }
+            return float4(LinearToSRGB(saturate(skyCol)), 1.0);
+        }
+
+        float3 viewPos   = GetViewPos(uv, centerDepth);
+        float3 viewDir   = normalize(-viewPos);
+        float3 normal    = normalize(tex2Dlod(sNormalV,   float4(uv, 0, 0)).xyz + 1e-6);
+        float3 rawNormal = normalize(tex2Dlod(sNormalRaw, float4(uv, 0, 0)).xyz + 1e-6);
+        float  normalVar = saturate((1.0 - saturate(dot(rawNormal, normal))) * 2.5);
+
+        float4 shadA, shadB;
+        SampleUpsampledShadowsDual(uv, centerDepth, shadA, shadB);
+
+        if (debugView == 2)
+            return float4(shadA.rgb, 1.0);
+        if (debugView == 3)
+            return float4(normal * 0.5 + 0.5, 1.0);
+
+        float lum = Luma(origLinear);
+        float3 pseudoAlbedo = origLinear / max(pow(lum + 0.12, 0.35), 0.15);
+        pseudoAlbedo = clamp(pseudoAlbedo, 0.0, 1.5);
+
+        float3 chroma = origLinear / max(lum, 0.02);
+        float skinMask = saturate((chroma.r - chroma.b) * 1.6) * saturate((chroma.r - chroma.g * 0.88) * 2.5);
+        float skinAffinity = lerp(0.18, 1.0, skinMask);
+
+        float shadArr[8] = { shadA.x, shadA.y, shadA.z, shadA.w, shadB.x, shadB.y, shadB.z, shadB.w };
+        float3 studioLight = float3(0.0, 0.0, 0.0);
+
+        [loop]
+        for (int i = 0; i < HSL_MAX_LIGHTS; ++i)
+        {
+            ResolvedLight RL = ResolveLight(i);
+            if (!RL.enabled || RL.intensity <= 0.001)
+                continue;
+
+            studioLight += EvaluateStudioLight(viewPos, normal, viewDir, pseudoAlbedo, skinAffinity, normalVar, RL, shadArr[i]);
+        }
+
+        studioLight *= exp2(effExpEV);
+        float rolloff = GetHighlightRolloff();
+
+        if (debugView == 1)
+        {
+            float3 onlyOut = studioLight / (1.0 + studioLight * rolloff * 0.5);
+            return float4(LinearToSRGB(onlyOut), 1.0);
+        }
+
+        float distBehindSubject = viewPos.z - anchorPos.z;
+        float bgMask = smoothstep(effBgStart, effBgStart + effBgRange, distBehindSubject);
+        float ambientMult = (1.0 - effSceneDim) * (1.0 - effBgDim * bgMask);
+
+        float3 baseScene = origLinear * ambientMult;
+        float3 combined  = baseScene + studioLight;
+
+        if (rolloff > 0.001)
+        {
+            float cLum = Luma(combined);
+            float compressed = cLum / (1.0 + max(cLum - 0.8, 0.0) * rolloff * 0.65);
+            combined *= compressed / max(cLum, 1e-5);
+        }
+
+        if (showGizmos)
+        {
+            [loop]
+            for (int g = 0; g < HSL_MAX_LIGHTS; ++g)
+            {
+                ResolvedLight RL = ResolveLight(g);
+                combined = DrawLightGizmo(combined, uv, RL, GetGizmoPaletteColor(g), g == HSB_SelectedLight);
+            }
+        }
+
+        return float4(LinearToSRGB(saturate(combined)), 1.0);
+    }
+
+    // ========================================================================
+    //  TECHNIQUE
+    // ========================================================================
+    technique Helesthetic_StudioLight <
+        ui_label = "Helesthetic Studio Light v1.2.2";
+        ui_tooltip = "v1.2.2 - Pure Plugin-Driven GPose Studio Renderer (4K/8K resolution-independent normal smoothing & shadow denoise, grazing-angle bias; control everything in-game via /hstudio). Zero-cost passthrough outside GPose.";
+    >
+    {
+        pass Normals
+        {
+            VertexShader = PostProcessVS;
+            PixelShader  = PS_Normals;
+            RenderTarget = TexNormalRaw;
+        }
+        pass NormalAtrous1
+        {
+            VertexShader = PostProcessVS;
+            PixelShader  = PS_NormalAtrous1;
+            RenderTarget = TexNormalH;
+        }
+        pass NormalAtrous2
+        {
+            VertexShader = PostProcessVS;
+            PixelShader  = PS_NormalAtrous2;
+            RenderTarget = TexNormalV;
+        }
+        pass NormalAtrous3
+        {
+            VertexShader = PostProcessVS;
+            PixelShader  = PS_NormalAtrous3;
+            RenderTarget = TexNormalH;
+        }
+        pass NormalAtrous4
+        {
+            VertexShader = PostProcessVS;
+            PixelShader  = PS_NormalAtrous4;
+            RenderTarget = TexNormalV;
+        }
+        pass Shadows
+        {
+            VertexShader  = PostProcessVS;
+            PixelShader   = PS_Shadows;
+            RenderTarget0 = TexShadowRawA;
+            RenderTarget1 = TexShadowRawB;
+        }
+        pass ShadowTemporal
+        {
+            VertexShader  = PostProcessVS;
+            PixelShader   = PS_ShadowTemporal;
+            RenderTarget0 = TexShadowAccumA;
+            RenderTarget1 = TexShadowAccumB;
+            RenderTarget2 = TexShadowMetaCur;
+        }
+        pass ShadowSaveHistory
+        {
+            VertexShader  = PostProcessVS;
+            PixelShader   = PS_ShadowSaveHistory;
+            RenderTarget0 = TexShadowHistA;
+            RenderTarget1 = TexShadowHistB;
+            RenderTarget2 = TexShadowMetaHist;
+        }
+        pass ShadowBlurH
+        {
+            VertexShader  = PostProcessVS;
+            PixelShader   = PS_ShadowBlurH;
+            RenderTarget0 = TexShadowHA;
+            RenderTarget1 = TexShadowHB;
+        }
+        pass ShadowBlurV
+        {
+            VertexShader  = PostProcessVS;
+            PixelShader   = PS_ShadowBlurV;
+            RenderTarget0 = TexShadowVA;
+            RenderTarget1 = TexShadowVB;
+        }
+        pass Composite
+        {
+            VertexShader = PostProcessVS;
+            PixelShader  = PS_Composite;
+        }
+    }
+}

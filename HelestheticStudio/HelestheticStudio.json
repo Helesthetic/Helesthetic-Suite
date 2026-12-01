@@ -1,0 +1,10 @@
+﻿{
+  "Author": "Helesthetic",
+  "Name": "Helesthetic Studio Light",
+  "InternalName": "HelestheticStudio",
+  "AssemblyVersion": "1.2.3.0",`r`n  "Punchline": "GPose 8-Light World-Space Studio Lighting & Contact Shadows (/hstudio).",
+  "Description": "v1.2.3 - All-in-One GPose World-Space Studio Lighting Suite (Live Shader/Bridge Status Indicator + 1-Click Enable, Camera Focus Spawn default aligned with Brio/Ktisis, 100% Plugin-Driven UI with Tabs for 8 Lights, Material & Skin SSS, Contact-Hardening Shadows, Darkroom & Debug, and Full Presets; zero-slider ReShade renderer).",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "Tags": [ "gpose", "lighting", "studio", "shader", "reshade" ]
+}

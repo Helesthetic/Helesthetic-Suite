@@ -1,0 +1,954 @@
+// ============================================================================
+//  HelestheticStudioBridge.cpp  (v1.3.0 — Unified Multi-Channel Bridge)
+//  GShade 5.x / ReShade 6.6+ Add-on Bridge for:
+//    - Channel 1: HelestheticStudio  (GPose 8-Light Studio Lighting IPC v4)
+//    - Channel 2: HelestheticColor   (Camera ISP & Color Grading Studio IPC v1)
+//
+//  Changelog:
+//    - v1.3.0: Unified Dual-Channel Bridge! Added independent Channel 2 for
+//              HelestheticColor plugin (Local\HelestheticColorIPC_v1 +
+//              Local\HelestheticColorStatus_v1 -> Helesthetic_ColorStudio.fx)
+//              with lazy 65-step Curve LUT uniform upload & 1-click Enable.
+//              100% backward compatible with HelestheticStudio v1.2.3.
+//    - v1.2.3: Real-time Shader & ReShade status reporting + 1-click Enable.
+//    - v1.2.0: IPC v4 (928 bytes) — 100% Plugin-driven StudioLight.
+// ============================================================================
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include <reshade.hpp>
+
+using namespace reshade::api;
+
+extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.3.0";
+extern "C" __declspec(dllexport) const char *DESCRIPTION =
+    "v1.3.0 - Unified Dual-Channel ReShade Bridge for HelestheticStudio (GPose Lighting IPC v4) and HelestheticColor (Universal Camera ISP + Color Grading Studio IPC v1). Both channels run independently with live status detection and 1-click Enable.";
+
+static constexpr uint32_t HS_BRIDGE_VERSION = 10300u; // v1.3.0
+
+// ============================================================================
+//  CHANNEL 1 — HELESTHETIC STUDIO LIGHT (IPC v4 + STATUS v1)
+// ============================================================================
+static constexpr uint32_t HS_IPC_MAGIC      = 0x48534C34u; // 'HSL4'
+static constexpr uint32_t HS_IPC_VERSION    = 4u;
+static constexpr int      HS_MAX_LIGHTS     = 8;
+static constexpr const wchar_t *HS_IPC_NAME = L"Local\\HelestheticStudioIPC_v4";
+
+static constexpr uint32_t HS_STATUS_MAGIC   = 0x48535331u; // 'HSS1'
+static constexpr uint32_t HS_STATUS_VERSION = 1u;
+static constexpr const wchar_t *HS_STATUS_NAME = L"Local\\HelestheticStudioStatus_v1";
+
+// ============================================================================
+//  CHANNEL 2 — HELESTHETIC COLOR STUDIO (IPC v1 + STATUS v1)
+// ============================================================================
+static constexpr uint32_t HC_IPC_MAGIC       = 0x48434C31u; // 'HCL1'
+static constexpr uint32_t HC_IPC_VERSION     = 1u;
+static constexpr int      HC_CALIB_BANDS     = 6;
+static constexpr int      HC_CURVE_SAMPLES   = 65;
+static constexpr const wchar_t *HC_IPC_NAME  = L"Local\\HelestheticColorIPC_v1";
+
+static constexpr uint32_t HC_STATUS_MAGIC    = 0x48435331u; // 'HCS1'
+static constexpr uint32_t HC_STATUS_VERSION  = 1u;
+static constexpr const wchar_t *HC_STATUS_NAME = L"Local\\HelestheticColorStatus_v1";
+
+#pragma pack(push, 4)
+
+// --- Channel 1 Structs (100% Unchanged for Backward Compatibility) ---
+struct HSBridgeLightV4
+{
+    int32_t enabled;
+    int32_t type;          // 0=Softbox, 1=Spotlight, 2=Point, 3=Directional
+    int32_t gobo;          // 0=None, 1=Blinds, 2=Slats, 3=Ring
+    int32_t castShadow;
+
+    float viewPos[3];
+    float intensity;
+
+    float viewTarget[3];
+    float size;
+
+    float color[3];
+    float kelvin;
+
+    float range;
+    float spotAngle;
+    float spotSoftness;
+    float _pad0;
+
+    float shadowStrength;
+    float shadowSoftness;
+    float wrapSoftness;
+    float _pad1;
+};
+
+struct HSBridgeDataV4
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sequence;
+    uint32_t active;           // 0 = Inactive/Passthrough, 1 = Active (GPose), 2 = Standby Passthrough
+
+    float fovDegrees;
+    float depthScale;
+    float sceneDimming;
+    float backdropDimming;
+
+    float backdropStart;
+    float backdropRange;
+    float anchorDepth;
+    float stateHash;
+
+    float showShaderGizmos;
+    float masterExposureEV;
+    int32_t selectedLightIdx;
+    int32_t lightCount;
+
+    float specularStrength;
+    float surfaceRoughness;
+    float wrapDiffuse;
+    float backlightOcclusion;
+
+    float skinSSSStrength;
+    float skinSSSColor[3];
+
+    float highlightRolloff;
+    float normalSmoothRadius;
+    float normalEdgePreserve;
+    uint32_t requestEnableSeq;
+
+    int32_t enableProgressiveShadows;
+    int32_t maxAccumFrames;
+    int32_t shadowSteps;
+    int32_t debugView;
+
+    float penumbraScale;
+    float shadowMaxDistance;
+    float shadowThickness;
+    float shadowBias;
+
+    float shadowStrength;
+    float shadowBlurRadius;
+    float skyCutoff;
+    float splitPosition;
+
+    HSBridgeLightV4 lights[HS_MAX_LIGHTS];
+};
+
+struct HSBridgeStatusV1
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t bridgeHeartbeat;
+    uint32_t shaderState;
+    uint32_t effectsEnabled;
+    uint32_t bridgeVersion;
+    uint32_t hasUniforms;
+    uint32_t pad;
+};
+
+// --- Channel 2 Structs (HelestheticColor IPC v1) ---
+struct HCBridgeDataV1
+{
+    // Header & Control (32 bytes)
+    uint32_t magic;             // 'HCL1'
+    uint32_t version;           // 1
+    uint32_t sequence;          // Heartbeat incremented each frame
+    uint32_t active;            // 0 = Disabled/Passthrough, 1 = Active Grading
+
+    uint32_t curveSequence;     // Increments only when CurveLUT changes
+    uint32_t requestEnableSeq;  // 1-click Enable ReShade + Helesthetic_ColorStudio
+    float    masterStrength;    // 0..1
+    float    _pad0;
+
+    // Diagnostics & Mode Flags (32 bytes)
+    int32_t  splitMode;         // 0=Off, 1=Vertical, 2=Horizontal, 3=Diagonal
+    int32_t  showClipping;      // 0/1
+    int32_t  curveMode;         // 0=Master Only, 1=RGB Only, 2=Master+RGB
+    int32_t  masterBlendMode;   // 0=Normal RGB, 1=sRGB Luma, 2=Oklab Perceptual L
+
+    float    splitPos;          // 0..1
+    float    clipShadow;        // e.g. 0.005
+    float    clipHighlight;     // e.g. 0.005
+    int32_t  enableDither;      // 0/1
+
+    // Stage 1 — Data-Driven Universal Camera ISP Engine (240 bytes)
+    float    camMat0[4];        // r0, r1, r2, profileStrength
+    float    camMat1[4];        // g0, g1, g2, skinProtect
+    float    camMat2[4];        // b0, b1, b2, colorDensity (Helmholtz-Kohlrausch)
+    float    camTone[4];        // kneeStart, rollOffStrength, highlightDesat, shadowToe
+    float    camBW[4];          // bwStrength, bwMixR, bwMixG, bwMixB
+    float    camOptics[4];      // microContrast, vignetteStrength, vignetteRadius, halationStrength
+    float    camHal0[4];        // halationThreshold, halationRadius, halationTintR, halationTintG
+    float    camHal1[4];        // shadowTintR, shadowTintG, shadowTintB, halationTintB
+    float    camTint[4];        // highlightTintR, highlightTintG, highlightTintB, camSatScale
+    float    camCalib[HC_CALIB_BANDS][4]; // 6 bands: (hueShift, satScale, density/luma, 0)
+
+    // Stage 2 — Primary Grading & Clarity (48 bytes)
+    float    prim0[4];          // temp, tint, exposure, contrast
+    float    prim1[4];          // contrastPivot, highlights, shadows, whites
+    float    prim2[4];          // blacks, clarity, clarityRadius, clarityEdgeProtect
+
+    // Stage 3 & 4 — 3-Way Wheels, Vibrance/Sat, User HSL, Filmic & Soft Light (176 bytes)
+    float    wheelLift[4];      // r, g, b, wheelsStrength
+    float    wheelGamma[4];     // r, g, b, vibrance
+    float    wheelGain[4];      // r, g, b, saturation
+
+    int32_t  enableUserHSL;     // 0/1
+    int32_t  tonemapMode;       // 0=None, 1=AgX, 2=ACES, 3=Neutral, 4=SoftPrint
+    float    tonemapBlend;      // 0..1
+    float    softLightOpacity;  // 0..1
+
+    float    softLightCfg[4];   // shadowProtect, highlightProtect, chromaControl, 0
+    float    userHSL[HC_CALIB_BANDS][4]; // 6 bands: (hue, sat, lum, 0)
+
+    // Stage 5 — Baked Freehand Spline Curve LUT (1,040 bytes)
+    float    curveLUT[HC_CURVE_SAMPLES][4]; // (R, G, B, Master)
+};
+
+struct HCBridgeStatusV1
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t bridgeHeartbeat;
+    uint32_t shaderState;       // 0 = Not Loaded, 1 = Loaded Disabled, 2 = Loaded & Enabled
+    uint32_t effectsEnabled;    // 0 = Global Off, 1 = On
+    uint32_t bridgeVersion;     // 10300 (v1.3.0)
+    uint32_t hasUniforms;       // 0 = HCB_Active not found, 1 = found
+    uint32_t pad;
+};
+
+#pragma pack(pop)
+
+// ============================================================================
+//  GLOBAL STATE — CHANNEL 1 (STUDIO LIGHT)
+// ============================================================================
+static HANDLE g_shmHandle = nullptr;
+static const HSBridgeDataV4 *g_shmView = nullptr;
+static uint32_t g_lastSeq = 0;
+static uint32_t g_staleFrames = 999;
+
+static HANDLE g_statusHandle = nullptr;
+static HSBridgeStatusV1 *g_statusView = nullptr;
+static uint32_t g_statusHeartbeat = 0;
+static uint32_t g_lastEnableReqSeq = 0;
+static bool     g_hasInitEnableReq = false;
+
+struct StudioUniforms
+{
+    effect_technique technique = { 0 };
+    effect_uniform_variable active = { 0 };
+    effect_uniform_variable fov = { 0 };
+    effect_uniform_variable depthScale = { 0 };
+    effect_uniform_variable sceneDimming = { 0 };
+    effect_uniform_variable backdropDimming = { 0 };
+    effect_uniform_variable backdropStart = { 0 };
+    effect_uniform_variable backdropRange = { 0 };
+    effect_uniform_variable anchorDepth = { 0 };
+    effect_uniform_variable stateHash = { 0 };
+    effect_uniform_variable showGizmos = { 0 };
+    effect_uniform_variable masterExposureEV = { 0 };
+    effect_uniform_variable selectedLightIdx = { 0 };
+
+    effect_uniform_variable mat0 = { 0 };
+    effect_uniform_variable mat1 = { 0 };
+    effect_uniform_variable mat2 = { 0 };
+    effect_uniform_variable shadInt = { 0 };
+    effect_uniform_variable shad0 = { 0 };
+    effect_uniform_variable shad1 = { 0 };
+
+    effect_uniform_variable arrPosInt = { 0 };
+    effect_uniform_variable arrTgtSize = { 0 };
+    effect_uniform_variable arrColKelv = { 0 };
+    effect_uniform_variable arrParams = { 0 };
+    effect_uniform_variable arrShadCfg = { 0 };
+    effect_uniform_variable arrFlags = { 0 };
+
+    bool resolved = false;
+};
+
+static StudioUniforms g_u;
+
+// ============================================================================
+//  GLOBAL STATE — CHANNEL 2 (COLOR STUDIO)
+// ============================================================================
+static HANDLE g_cShmHandle = nullptr;
+static const HCBridgeDataV1 *g_cShmView = nullptr;
+static uint32_t g_cLastSeq = 0;
+static uint32_t g_cStaleFrames = 999;
+static uint32_t g_cLastCurveSeq = 0xFFFFFFFFu;
+static bool     g_cCurveDirty = true;
+
+static HANDLE g_cStatusHandle = nullptr;
+static HCBridgeStatusV1 *g_cStatusView = nullptr;
+static uint32_t g_cStatusHeartbeat = 0;
+static uint32_t g_cLastEnableReqSeq = 0;
+static bool     g_cHasInitEnableReq = false;
+
+struct ColorUniforms
+{
+    effect_technique technique = { 0 };
+    effect_uniform_variable active = { 0 };
+    effect_uniform_variable masterStrength = { 0 };
+    effect_uniform_variable modesInt = { 0 };     // (splitMode, showClipping, curveMode, masterBlendMode)
+    effect_uniform_variable diagFloat = { 0 };    // (splitPos, clipShadow, clipHighlight, enableDither)
+
+    effect_uniform_variable camMat0 = { 0 };
+    effect_uniform_variable camMat1 = { 0 };
+    effect_uniform_variable camMat2 = { 0 };
+    effect_uniform_variable camTone = { 0 };
+    effect_uniform_variable camBW = { 0 };
+    effect_uniform_variable camOptics = { 0 };
+    effect_uniform_variable camHal0 = { 0 };
+    effect_uniform_variable camHal1 = { 0 };
+    effect_uniform_variable camTint = { 0 };
+    effect_uniform_variable camCalib = { 0 };
+
+    effect_uniform_variable prim0 = { 0 };
+    effect_uniform_variable prim1 = { 0 };
+    effect_uniform_variable prim2 = { 0 };
+
+    effect_uniform_variable wheelLift = { 0 };
+    effect_uniform_variable wheelGamma = { 0 };
+    effect_uniform_variable wheelGain = { 0 };
+
+    effect_uniform_variable finishInt = { 0 };    // (enableUserHSL, tonemapMode, 0, 0)
+    effect_uniform_variable finish0 = { 0 };      // (tonemapBlend, softLightOpacity, 0, 0)
+    effect_uniform_variable finish1 = { 0 };      // (shadowProtect, highlightProtect, chromaControl, 0)
+    effect_uniform_variable userHSL = { 0 };
+    effect_uniform_variable curveLUT = { 0 };
+
+    bool resolved = false;
+};
+
+static ColorUniforms g_cu;
+
+// ============================================================================
+//  SHARED MEMORY HELPERS — CHANNEL 1 (STUDIO LIGHT)
+// ============================================================================
+static bool TryOpenSharedMemory()
+{
+    if (g_shmView != nullptr)
+        return true;
+
+    g_shmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, HS_IPC_NAME);
+    if (g_shmHandle == nullptr)
+        return false;
+
+    g_shmView = static_cast<const HSBridgeDataV4 *>(
+        MapViewOfFile(g_shmHandle, FILE_MAP_READ, 0, 0, sizeof(HSBridgeDataV4)));
+
+    if (g_shmView == nullptr)
+    {
+        CloseHandle(g_shmHandle);
+        g_shmHandle = nullptr;
+        return false;
+    }
+
+    reshade::log::message(reshade::log::level::info,
+        "HelestheticUnifiedBridge v1.3.0: Connected to Channel 1 (HelestheticStudio IPC v4).");
+    return true;
+}
+
+static void CloseSharedMemory()
+{
+    if (g_shmView != nullptr) { UnmapViewOfFile(g_shmView); g_shmView = nullptr; }
+    if (g_shmHandle != nullptr) { CloseHandle(g_shmHandle); g_shmHandle = nullptr; }
+}
+
+static bool TryOpenStatusMemory()
+{
+    if (g_statusView != nullptr)
+        return true;
+
+    g_statusHandle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HSBridgeStatusV1), HS_STATUS_NAME);
+    if (g_statusHandle == nullptr)
+        return false;
+
+    g_statusView = static_cast<HSBridgeStatusV1 *>(
+        MapViewOfFile(g_statusHandle, FILE_MAP_WRITE, 0, 0, sizeof(HSBridgeStatusV1)));
+
+    if (g_statusView == nullptr)
+    {
+        CloseHandle(g_statusHandle);
+        g_statusHandle = nullptr;
+        return false;
+    }
+
+    std::memset(g_statusView, 0, sizeof(HSBridgeStatusV1));
+    return true;
+}
+
+static void CloseStatusMemory()
+{
+    if (g_statusView != nullptr)
+    {
+        std::memset(g_statusView, 0, sizeof(HSBridgeStatusV1));
+        UnmapViewOfFile(g_statusView);
+        g_statusView = nullptr;
+    }
+    if (g_statusHandle != nullptr) { CloseHandle(g_statusHandle); g_statusHandle = nullptr; }
+}
+
+// ============================================================================
+//  SHARED MEMORY HELPERS — CHANNEL 2 (COLOR STUDIO)
+// ============================================================================
+static bool TryOpenColorSharedMemory()
+{
+    if (g_cShmView != nullptr)
+        return true;
+
+    g_cShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, HC_IPC_NAME);
+    if (g_cShmHandle == nullptr)
+        return false;
+
+    g_cShmView = static_cast<const HCBridgeDataV1 *>(
+        MapViewOfFile(g_cShmHandle, FILE_MAP_READ, 0, 0, sizeof(HCBridgeDataV1)));
+
+    if (g_cShmView == nullptr)
+    {
+        CloseHandle(g_cShmHandle);
+        g_cShmHandle = nullptr;
+        return false;
+    }
+
+    g_cCurveDirty = true;
+    reshade::log::message(reshade::log::level::info,
+        "HelestheticUnifiedBridge v1.3.0: Connected to Channel 2 (HelestheticColor IPC v1).");
+    return true;
+}
+
+static void CloseColorSharedMemory()
+{
+    if (g_cShmView != nullptr) { UnmapViewOfFile(g_cShmView); g_cShmView = nullptr; }
+    if (g_cShmHandle != nullptr) { CloseHandle(g_cShmHandle); g_cShmHandle = nullptr; }
+}
+
+static bool TryOpenColorStatusMemory()
+{
+    if (g_cStatusView != nullptr)
+        return true;
+
+    g_cStatusHandle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HCBridgeStatusV1), HC_STATUS_NAME);
+    if (g_cStatusHandle == nullptr)
+        return false;
+
+    g_cStatusView = static_cast<HCBridgeStatusV1 *>(
+        MapViewOfFile(g_cStatusHandle, FILE_MAP_WRITE, 0, 0, sizeof(HCBridgeStatusV1)));
+
+    if (g_cStatusView == nullptr)
+    {
+        CloseHandle(g_cStatusHandle);
+        g_cStatusHandle = nullptr;
+        return false;
+    }
+
+    std::memset(g_cStatusView, 0, sizeof(HCBridgeStatusV1));
+    return true;
+}
+
+static void CloseColorStatusMemory()
+{
+    if (g_cStatusView != nullptr)
+    {
+        std::memset(g_cStatusView, 0, sizeof(HCBridgeStatusV1));
+        UnmapViewOfFile(g_cStatusView);
+        g_cStatusView = nullptr;
+    }
+    if (g_cStatusHandle != nullptr) { CloseHandle(g_cStatusHandle); g_cStatusHandle = nullptr; }
+}
+
+// ============================================================================
+//  UNIFORM RESOLUTION
+// ============================================================================
+static void ResolveStudioUniforms(effect_runtime *runtime)
+{
+    constexpr const char *FX = nullptr;
+
+    g_u.technique = runtime->find_technique(FX, "Helesthetic_StudioLight");
+    if (g_u.technique.handle == 0)
+    {
+        runtime->enumerate_techniques(FX, [](effect_runtime *rt, effect_technique tech) {
+            if (g_u.technique.handle != 0)
+                return;
+            char name[256] = {};
+            rt->get_technique_name(tech, name);
+            if (std::strstr(name, "Helesthetic_StudioLight") != nullptr)
+                g_u.technique = tech;
+        });
+    }
+
+    g_u.active           = runtime->find_uniform_variable(FX, "HSB_Active");
+    g_u.fov              = runtime->find_uniform_variable(FX, "HSB_FOV");
+    g_u.depthScale       = runtime->find_uniform_variable(FX, "HSB_DepthScale");
+    g_u.sceneDimming     = runtime->find_uniform_variable(FX, "HSB_SceneDimming");
+    g_u.backdropDimming  = runtime->find_uniform_variable(FX, "HSB_BackdropDimming");
+    g_u.backdropStart    = runtime->find_uniform_variable(FX, "HSB_BackdropStart");
+    g_u.backdropRange    = runtime->find_uniform_variable(FX, "HSB_BackdropRange");
+    g_u.anchorDepth      = runtime->find_uniform_variable(FX, "HSB_AnchorDepth");
+    g_u.stateHash        = runtime->find_uniform_variable(FX, "HSB_StateHash");
+    g_u.showGizmos       = runtime->find_uniform_variable(FX, "HSB_ShowGizmos");
+    g_u.masterExposureEV = runtime->find_uniform_variable(FX, "HSB_MasterExposureEV");
+    g_u.selectedLightIdx = runtime->find_uniform_variable(FX, "HSB_SelectedLight");
+
+    g_u.mat0             = runtime->find_uniform_variable(FX, "HSB_Mat0");
+    g_u.mat1             = runtime->find_uniform_variable(FX, "HSB_Mat1");
+    g_u.mat2             = runtime->find_uniform_variable(FX, "HSB_Mat2");
+    g_u.shadInt          = runtime->find_uniform_variable(FX, "HSB_ShadInt");
+    g_u.shad0            = runtime->find_uniform_variable(FX, "HSB_Shad0");
+    g_u.shad1            = runtime->find_uniform_variable(FX, "HSB_Shad1");
+
+    g_u.arrPosInt        = runtime->find_uniform_variable(FX, "HSB_PosInt");
+    g_u.arrTgtSize       = runtime->find_uniform_variable(FX, "HSB_TgtSize");
+    g_u.arrColKelv       = runtime->find_uniform_variable(FX, "HSB_ColKelv");
+    g_u.arrParams        = runtime->find_uniform_variable(FX, "HSB_Params");
+    g_u.arrShadCfg       = runtime->find_uniform_variable(FX, "HSB_ShadCfg");
+    g_u.arrFlags         = runtime->find_uniform_variable(FX, "HSB_Flags");
+
+    g_u.resolved = true;
+}
+
+static void ResolveColorUniforms(effect_runtime *runtime)
+{
+    constexpr const char *FX = nullptr;
+
+    g_cu.technique = runtime->find_technique(FX, "Helesthetic_ColorStudio");
+    if (g_cu.technique.handle == 0)
+    {
+        runtime->enumerate_techniques(FX, [](effect_runtime *rt, effect_technique tech) {
+            if (g_cu.technique.handle != 0)
+                return;
+            char name[256] = {};
+            rt->get_technique_name(tech, name);
+            if (std::strstr(name, "Helesthetic_ColorStudio") != nullptr)
+                g_cu.technique = tech;
+        });
+    }
+
+    g_cu.active         = runtime->find_uniform_variable(FX, "HCB_Active");
+    g_cu.masterStrength = runtime->find_uniform_variable(FX, "HCB_MasterStrength");
+    g_cu.modesInt       = runtime->find_uniform_variable(FX, "HCB_ModesInt");
+    g_cu.diagFloat      = runtime->find_uniform_variable(FX, "HCB_DiagFloat");
+
+    g_cu.camMat0        = runtime->find_uniform_variable(FX, "HCB_CamMat0");
+    g_cu.camMat1        = runtime->find_uniform_variable(FX, "HCB_CamMat1");
+    g_cu.camMat2        = runtime->find_uniform_variable(FX, "HCB_CamMat2");
+    g_cu.camTone        = runtime->find_uniform_variable(FX, "HCB_CamTone");
+    g_cu.camBW          = runtime->find_uniform_variable(FX, "HCB_CamBW");
+    g_cu.camOptics      = runtime->find_uniform_variable(FX, "HCB_CamOptics");
+    g_cu.camHal0        = runtime->find_uniform_variable(FX, "HCB_CamHal0");
+    g_cu.camHal1        = runtime->find_uniform_variable(FX, "HCB_CamHal1");
+    g_cu.camTint        = runtime->find_uniform_variable(FX, "HCB_CamTint");
+    g_cu.camCalib       = runtime->find_uniform_variable(FX, "HCB_CamCalib");
+
+    g_cu.prim0          = runtime->find_uniform_variable(FX, "HCB_Prim0");
+    g_cu.prim1          = runtime->find_uniform_variable(FX, "HCB_Prim1");
+    g_cu.prim2          = runtime->find_uniform_variable(FX, "HCB_Prim2");
+
+    g_cu.wheelLift      = runtime->find_uniform_variable(FX, "HCB_WheelLift");
+    g_cu.wheelGamma     = runtime->find_uniform_variable(FX, "HCB_WheelGamma");
+    g_cu.wheelGain      = runtime->find_uniform_variable(FX, "HCB_WheelGain");
+
+    g_cu.finishInt      = runtime->find_uniform_variable(FX, "HCB_FinishInt");
+    g_cu.finish0        = runtime->find_uniform_variable(FX, "HCB_Finish0");
+    g_cu.finish1        = runtime->find_uniform_variable(FX, "HCB_Finish1");
+    g_cu.userHSL        = runtime->find_uniform_variable(FX, "HCB_UserHSL");
+    g_cu.curveLUT       = runtime->find_uniform_variable(FX, "HCB_CurveLUT");
+
+    g_cu.resolved = true;
+    g_cCurveDirty = true;
+}
+
+static void OnReloadedEffects(effect_runtime *runtime)
+{
+    g_u = {};
+    g_cu = {};
+    ResolveStudioUniforms(runtime);
+    ResolveColorUniforms(runtime);
+}
+
+// ============================================================================
+//  UNIFORM SETTERS
+// ============================================================================
+static void SetFloat1(effect_runtime *rt, effect_uniform_variable v, float x)
+{
+    if (v.handle != 0) rt->set_uniform_value_float(v, &x, 1);
+}
+
+static void SetFloat4(effect_runtime *rt, effect_uniform_variable v, float x, float y, float z, float w)
+{
+    if (v.handle != 0)
+    {
+        const float vals[4] = { x, y, z, w };
+        rt->set_uniform_value_float(v, vals, 4);
+    }
+}
+
+static void SetFloat4Ptr(effect_runtime *rt, effect_uniform_variable v, const float vals[4])
+{
+    if (v.handle != 0) rt->set_uniform_value_float(v, vals, 4);
+}
+
+static void SetInt1(effect_runtime *rt, effect_uniform_variable v, int32_t x)
+{
+    if (v.handle != 0) rt->set_uniform_value_int(v, &x, 1);
+}
+
+static void SetInt4(effect_runtime *rt, effect_uniform_variable v, int32_t x, int32_t y, int32_t z, int32_t w)
+{
+    if (v.handle != 0)
+    {
+        const int32_t vals[4] = { x, y, z, w };
+        rt->set_uniform_value_int(v, vals, 4);
+    }
+}
+
+// ============================================================================
+//  PER-FRAME UPDATE: CHANNEL 1 (STUDIO LIGHT)
+// ============================================================================
+static void UpdateStudioChannel(effect_runtime *runtime, uint32_t frameTick)
+{
+    if (!g_u.resolved || (g_u.active.handle == 0 && (frameTick % 30u) == 0u) || (frameTick % 120u) == 0u)
+        ResolveStudioUniforms(runtime);
+
+    if (g_u.active.handle == 0)
+        return;
+
+    if (g_shmView == nullptr)
+    {
+        if ((frameTick % 30u) == 1u)
+            TryOpenSharedMemory();
+
+        if (g_shmView == nullptr)
+        {
+            SetInt1(runtime, g_u.active, 0);
+            return;
+        }
+    }
+
+    HSBridgeDataV4 snap;
+    std::memcpy(&snap, g_shmView, sizeof(HSBridgeDataV4));
+
+    if (snap.magic != HS_IPC_MAGIC || snap.version != HS_IPC_VERSION)
+    {
+        SetInt1(runtime, g_u.active, 0);
+        return;
+    }
+
+    if (snap.sequence != g_lastSeq)
+    {
+        g_lastSeq = snap.sequence;
+        g_staleFrames = 0;
+    }
+    else if (g_staleFrames < 1000)
+    {
+        ++g_staleFrames;
+    }
+
+    const int32_t bridgeState = (g_staleFrames < 90) ? static_cast<int32_t>(snap.active) : 0;
+    SetInt1(runtime, g_u.active, bridgeState);
+
+    if (bridgeState != 1)
+        return;
+
+    SetFloat1(runtime, g_u.fov,              snap.fovDegrees);
+    SetFloat1(runtime, g_u.depthScale,       snap.depthScale);
+    SetFloat1(runtime, g_u.sceneDimming,     snap.sceneDimming);
+    SetFloat1(runtime, g_u.backdropDimming,  snap.backdropDimming);
+    SetFloat1(runtime, g_u.backdropStart,    snap.backdropStart);
+    SetFloat1(runtime, g_u.backdropRange,    snap.backdropRange);
+    SetFloat1(runtime, g_u.anchorDepth,      snap.anchorDepth);
+    SetFloat1(runtime, g_u.stateHash,        snap.stateHash);
+    SetFloat1(runtime, g_u.showGizmos,       snap.showShaderGizmos);
+    SetFloat1(runtime, g_u.masterExposureEV, snap.masterExposureEV);
+    SetInt1  (runtime, g_u.selectedLightIdx, snap.selectedLightIdx);
+
+    SetFloat4(runtime, g_u.mat0,    snap.specularStrength, snap.surfaceRoughness, snap.wrapDiffuse, snap.backlightOcclusion);
+    SetFloat4(runtime, g_u.mat1,    snap.skinSSSStrength, snap.skinSSSColor[0], snap.skinSSSColor[1], snap.skinSSSColor[2]);
+    SetFloat4(runtime, g_u.mat2,    snap.highlightRolloff, snap.normalSmoothRadius, snap.normalEdgePreserve, 0.0f);
+    SetInt4  (runtime, g_u.shadInt, snap.enableProgressiveShadows, snap.maxAccumFrames, snap.shadowSteps, snap.debugView);
+    SetFloat4(runtime, g_u.shad0,   snap.penumbraScale, snap.shadowMaxDistance, snap.shadowThickness, snap.shadowBias);
+    SetFloat4(runtime, g_u.shad1,   snap.shadowStrength, snap.shadowBlurRadius, snap.skyCutoff, snap.splitPosition);
+
+    for (int i = 0; i < HS_MAX_LIGHTS; ++i)
+    {
+        const HSBridgeLightV4 &L = snap.lights[i];
+
+        const float   posInt[4]  = { L.viewPos[0], L.viewPos[1], L.viewPos[2], L.intensity };
+        const float   tgtSize[4] = { L.viewTarget[0], L.viewTarget[1], L.viewTarget[2], L.size };
+        const float   colKelv[4] = { L.color[0], L.color[1], L.color[2], L.kelvin };
+        const float   params[4]  = { L.range, L.spotAngle, L.spotSoftness, 0.0f };
+        const float   shadCfg[4] = { L.shadowStrength, L.shadowSoftness, L.wrapSoftness, 0.0f };
+        const int32_t flags[4]   = { (i < snap.lightCount) ? L.enabled : 0, L.type, L.gobo, L.castShadow };
+
+        if (g_u.arrPosInt.handle  != 0) runtime->set_uniform_value_float(g_u.arrPosInt,  posInt,  4, static_cast<size_t>(i));
+        if (g_u.arrTgtSize.handle != 0) runtime->set_uniform_value_float(g_u.arrTgtSize, tgtSize, 4, static_cast<size_t>(i));
+        if (g_u.arrColKelv.handle != 0) runtime->set_uniform_value_float(g_u.arrColKelv, colKelv, 4, static_cast<size_t>(i));
+        if (g_u.arrParams.handle  != 0) runtime->set_uniform_value_float(g_u.arrParams,  params,  4, static_cast<size_t>(i));
+        if (g_u.arrShadCfg.handle != 0) runtime->set_uniform_value_float(g_u.arrShadCfg, shadCfg, 4, static_cast<size_t>(i));
+        if (g_u.arrFlags.handle   != 0) runtime->set_uniform_value_int  (g_u.arrFlags,   flags,   4, static_cast<size_t>(i));
+    }
+}
+
+// ============================================================================
+//  PER-FRAME UPDATE: CHANNEL 2 (COLOR STUDIO)
+// ============================================================================
+static void UpdateColorChannel(effect_runtime *runtime, uint32_t frameTick)
+{
+    if (!g_cu.resolved || (g_cu.active.handle == 0 && (frameTick % 30u) == 0u) || (frameTick % 120u) == 0u)
+        ResolveColorUniforms(runtime);
+
+    if (g_cu.active.handle == 0)
+        return;
+
+    if (g_cShmView == nullptr)
+    {
+        if ((frameTick % 30u) == 15u)
+            TryOpenColorSharedMemory();
+
+        if (g_cShmView == nullptr)
+        {
+            SetInt1(runtime, g_cu.active, 0);
+            return;
+        }
+    }
+
+    HCBridgeDataV1 snap;
+    std::memcpy(&snap, g_cShmView, sizeof(HCBridgeDataV1));
+
+    if (snap.magic != HC_IPC_MAGIC || snap.version != HC_IPC_VERSION)
+    {
+        SetInt1(runtime, g_cu.active, 0);
+        return;
+    }
+
+    if (snap.sequence != g_cLastSeq)
+    {
+        g_cLastSeq = snap.sequence;
+        g_cStaleFrames = 0;
+    }
+    else if (g_cStaleFrames < 1000)
+    {
+        ++g_cStaleFrames;
+    }
+
+    // 0 = Offline or Disabled (zero-cost passthrough), 1 = Active Grading
+    const int32_t colorState = (g_cStaleFrames < 90) ? static_cast<int32_t>(snap.active) : 0;
+    SetInt1(runtime, g_cu.active, colorState);
+
+    if (colorState != 1)
+        return;
+
+    SetFloat1(runtime, g_cu.masterStrength, snap.masterStrength);
+    SetInt4  (runtime, g_cu.modesInt,  snap.splitMode, snap.showClipping, snap.curveMode, snap.masterBlendMode);
+    SetFloat4(runtime, g_cu.diagFloat, snap.splitPos, snap.clipShadow, snap.clipHighlight, snap.enableDither ? 1.0f : 0.0f);
+
+    // Stage 1: Universal Camera ISP
+    SetFloat4Ptr(runtime, g_cu.camMat0,   snap.camMat0);
+    SetFloat4Ptr(runtime, g_cu.camMat1,   snap.camMat1);
+    SetFloat4Ptr(runtime, g_cu.camMat2,   snap.camMat2);
+    SetFloat4Ptr(runtime, g_cu.camTone,   snap.camTone);
+    SetFloat4Ptr(runtime, g_cu.camBW,     snap.camBW);
+    SetFloat4Ptr(runtime, g_cu.camOptics, snap.camOptics);
+    SetFloat4Ptr(runtime, g_cu.camHal0,   snap.camHal0);
+    SetFloat4Ptr(runtime, g_cu.camHal1,   snap.camHal1);
+    SetFloat4Ptr(runtime, g_cu.camTint,   snap.camTint);
+
+    if (g_cu.camCalib.handle != 0)
+    {
+        for (int i = 0; i < HC_CALIB_BANDS; ++i)
+            runtime->set_uniform_value_float(g_cu.camCalib, snap.camCalib[i], 4, static_cast<size_t>(i));
+    }
+
+    // Stage 2: Primary Grading & Clarity
+    SetFloat4Ptr(runtime, g_cu.prim0, snap.prim0);
+    SetFloat4Ptr(runtime, g_cu.prim1, snap.prim1);
+    SetFloat4Ptr(runtime, g_cu.prim2, snap.prim2);
+
+    // Stage 3 & 4: Wheels, Vibrance/Sat, User HSL, Filmic & Soft Light
+    SetFloat4Ptr(runtime, g_cu.wheelLift,  snap.wheelLift);
+    SetFloat4Ptr(runtime, g_cu.wheelGamma, snap.wheelGamma);
+    SetFloat4Ptr(runtime, g_cu.wheelGain,  snap.wheelGain);
+
+    SetInt4  (runtime, g_cu.finishInt, snap.enableUserHSL, snap.tonemapMode, 0, 0);
+    SetFloat4(runtime, g_cu.finish0,   snap.tonemapBlend, snap.softLightOpacity, 0.0f, 0.0f);
+    SetFloat4Ptr(runtime, g_cu.finish1, snap.softLightCfg);
+
+    if (g_cu.userHSL.handle != 0)
+    {
+        for (int i = 0; i < HC_CALIB_BANDS; ++i)
+            runtime->set_uniform_value_float(g_cu.userHSL, snap.userHSL[i], 4, static_cast<size_t>(i));
+    }
+
+    // Stage 5: 65-Step Spline Curve LUT (uploaded lazily only when curveSequence changes or after reload)
+    if (g_cu.curveLUT.handle != 0 && (g_cCurveDirty || snap.curveSequence != g_cLastCurveSeq))
+    {
+        for (int i = 0; i < HC_CURVE_SAMPLES; ++i)
+            runtime->set_uniform_value_float(g_cu.curveLUT, snap.curveLUT[i], 4, static_cast<size_t>(i));
+        g_cLastCurveSeq = snap.curveSequence;
+        g_cCurveDirty = false;
+    }
+}
+
+static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_view, resource_view)
+{
+    static uint32_t frameTick = 0;
+    ++frameTick;
+
+    UpdateStudioChannel(runtime, frameTick);
+    UpdateColorChannel(runtime, frameTick);
+}
+
+// ============================================================================
+//  PRESENT CALLBACK — STATUS REPORTING & 1-CLICK ENABLE FOR BOTH CHANNELS
+// ============================================================================
+static void OnPresent(effect_runtime *runtime)
+{
+    static uint32_t presentTick = 0;
+    ++presentTick;
+
+    if (!g_u.resolved || (g_u.technique.handle == 0 && (presentTick % 30u) == 0u) || (presentTick % 120u) == 0u)
+        ResolveStudioUniforms(runtime);
+    if (!g_cu.resolved || (g_cu.technique.handle == 0 && (presentTick % 30u) == 15u) || (presentTick % 120u) == 60u)
+        ResolveColorUniforms(runtime);
+
+    if (g_shmView == nullptr && (presentTick % 30u) == 1u)
+        TryOpenSharedMemory();
+    if (g_cShmView == nullptr && (presentTick % 30u) == 16u)
+        TryOpenColorSharedMemory();
+
+    bool effectsOn = runtime->get_effects_state();
+
+    // --- Channel 1 (StudioLight) Status & 1-Click Enable ---
+    uint32_t studioShaderState = 0;
+    if (g_u.technique.handle != 0)
+        studioShaderState = runtime->get_technique_state(g_u.technique) ? 2u : 1u;
+
+    if (g_shmView != nullptr)
+    {
+        HSBridgeDataV4 snap;
+        std::memcpy(&snap, g_shmView, sizeof(HSBridgeDataV4));
+        if (snap.magic == HS_IPC_MAGIC && snap.version == HS_IPC_VERSION)
+        {
+            if (!g_hasInitEnableReq)
+            {
+                g_hasInitEnableReq = true;
+                g_lastEnableReqSeq = snap.requestEnableSeq;
+            }
+            else if (snap.requestEnableSeq != g_lastEnableReqSeq)
+            {
+                g_lastEnableReqSeq = snap.requestEnableSeq;
+                if (snap.requestEnableSeq != 0)
+                {
+                    if (!effectsOn) { runtime->set_effects_state(true); effectsOn = true; }
+                    if (g_u.technique.handle != 0 && studioShaderState == 1u)
+                    {
+                        runtime->set_technique_state(g_u.technique, true);
+                        studioShaderState = 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_statusView == nullptr && (presentTick % 30u) == 1u)
+        TryOpenStatusMemory();
+
+    if (g_statusView != nullptr)
+    {
+        HSBridgeStatusV1 st;
+        st.magic           = HS_STATUS_MAGIC;
+        st.version         = HS_STATUS_VERSION;
+        st.bridgeHeartbeat = ++g_statusHeartbeat;
+        st.shaderState     = studioShaderState;
+        st.effectsEnabled  = effectsOn ? 1u : 0u;
+        st.bridgeVersion   = HS_BRIDGE_VERSION;
+        st.hasUniforms     = (g_u.active.handle != 0) ? 1u : 0u;
+        st.pad             = 0u;
+        std::memcpy(g_statusView, &st, sizeof(HSBridgeStatusV1));
+    }
+
+    // --- Channel 2 (ColorStudio) Status & 1-Click Enable ---
+    uint32_t colorShaderState = 0;
+    if (g_cu.technique.handle != 0)
+        colorShaderState = runtime->get_technique_state(g_cu.technique) ? 2u : 1u;
+
+    if (g_cShmView != nullptr)
+    {
+        HCBridgeDataV1 csnap;
+        std::memcpy(&csnap, g_cShmView, sizeof(HCBridgeDataV1));
+        if (csnap.magic == HC_IPC_MAGIC && csnap.version == HC_IPC_VERSION)
+        {
+            if (!g_cHasInitEnableReq)
+            {
+                g_cHasInitEnableReq = true;
+                g_cLastEnableReqSeq = csnap.requestEnableSeq;
+            }
+            else if (csnap.requestEnableSeq != g_cLastEnableReqSeq)
+            {
+                g_cLastEnableReqSeq = csnap.requestEnableSeq;
+                if (csnap.requestEnableSeq != 0)
+                {
+                    if (!effectsOn) { runtime->set_effects_state(true); effectsOn = true; }
+                    if (g_cu.technique.handle != 0 && colorShaderState == 1u)
+                    {
+                        runtime->set_technique_state(g_cu.technique, true);
+                        colorShaderState = 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_cStatusView == nullptr && (presentTick % 30u) == 16u)
+        TryOpenColorStatusMemory();
+
+    if (g_cStatusView != nullptr)
+    {
+        HCBridgeStatusV1 cst;
+        cst.magic           = HC_STATUS_MAGIC;
+        cst.version         = HC_STATUS_VERSION;
+        cst.bridgeHeartbeat = ++g_cStatusHeartbeat;
+        cst.shaderState     = colorShaderState;
+        cst.effectsEnabled  = effectsOn ? 1u : 0u;
+        cst.bridgeVersion   = HS_BRIDGE_VERSION;
+        cst.hasUniforms     = (g_cu.active.handle != 0) ? 1u : 0u;
+        cst.pad             = 0u;
+        std::memcpy(g_cStatusView, &cst, sizeof(HCBridgeStatusV1));
+    }
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
+{
+    switch (fdwReason)
+    {
+    case DLL_PROCESS_ATTACH:
+        if (!reshade::register_addon(hModule))
+            return FALSE;
+        reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(OnReloadedEffects);
+        reshade::register_event<reshade::addon_event::reshade_begin_effects>(OnBeginEffects);
+        reshade::register_event<reshade::addon_event::reshade_present>(OnPresent);
+        TryOpenStatusMemory();
+        TryOpenSharedMemory();
+        TryOpenColorStatusMemory();
+        TryOpenColorSharedMemory();
+        break;
+
+    case DLL_PROCESS_DETACH:
+        reshade::unregister_event<reshade::addon_event::reshade_present>(OnPresent);
+        reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(OnBeginEffects);
+        reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(OnReloadedEffects);
+        CloseSharedMemory();
+        CloseStatusMemory();
+        CloseColorSharedMemory();
+        CloseColorStatusMemory();
+        reshade::unregister_addon(hModule);
+        break;
+    }
+    return TRUE;
+}
