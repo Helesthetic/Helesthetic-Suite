@@ -37,22 +37,23 @@ public struct HGBridgeStatusV1
 
 public sealed unsafe class SsgiBridgeIpc : IDisposable
 {
-    public const uint IpcMagic = 0x48534731u;    // 'HSG1'
-    public const uint IpcVersion = 1u;
-    public const string IpcName = "Local\\HelestheticSsgiIPC_v1";
+    public const uint IpcMagic = 0x48534732u;    // 'HSG2'
+    public const uint IpcVersion = 2u;
+    public static string IpcName { get; } = $@"Local\HelestheticSsgiIPC_v2_{Environment.ProcessId}";
 
-    public const uint StatusMagic = 0x48475331u; // 'HGS1'
-    public const uint StatusVersion = 1u;
-    public const string StatusName = "Local\\HelestheticSsgiStatus_v1";
+    public const uint StatusMagic = 0x48475332u; // 'HGS2'
+    public const uint StatusVersion = 2u;
+    public static string StatusName { get; } = $@"Local\HelestheticSsgiStatus_v2_{Environment.ProcessId}";
 
     private MemoryMappedFile? _mmf;
     private MemoryMappedViewAccessor? _accessor;
-    private uint _sequence;
+    private uint _sequence; // Always even when idle; odd during seqlock write
 
     private MemoryMappedFile? _statusMmf;
     private MemoryMappedViewAccessor? _statusAccessor;
     private uint _lastHeartbeat;
     private int _stalePolls = 999;
+    private int _statusRetryCooldown;
 
     public uint BridgeVersion { get; private set; }
     public bool IsReady => _accessor != null;
@@ -75,6 +76,13 @@ public sealed unsafe class SsgiBridgeIpc : IDisposable
     {
         if (_statusAccessor == null)
         {
+            if (_statusRetryCooldown > 0)
+            {
+                _statusRetryCooldown--;
+                return ShaderConnectionStatus.BridgeNotInstalled;
+            }
+            _statusRetryCooldown = 60;
+
             try
             {
                 _statusMmf = MemoryMappedFile.OpenExisting(StatusName, MemoryMappedFileRights.Read);
@@ -82,6 +90,7 @@ public sealed unsafe class SsgiBridgeIpc : IDisposable
             }
             catch
             {
+                CloseStatus();
                 BridgeVersion = 0;
                 return ShaderConnectionStatus.BridgeNotInstalled;
             }
@@ -170,10 +179,14 @@ public sealed unsafe class SsgiBridgeIpc : IDisposable
         float effFov = s.SyncLiveCameraFov ? Math.Clamp(liveFovDeg, 12f, 120f) : Math.Clamp(s.ManualFovDeg, 20f, 120f);
         float effMotion = s.UseCameraMotionRejection ? Math.Clamp(camMotionDelta, 0f, 1f) : 0f;
 
+        uint oddSeq = _sequence + 1u;
+        uint evenSeq = _sequence + 2u;
+        _sequence = evenSeq;
+
         HGBridgeDataV1 data = default;
         data.Magic = IpcMagic;
         data.Version = IpcVersion;
-        data.Sequence = ++_sequence;
+        data.Sequence = oddSeq;
         data.Active = active ? 1u : 0u;
         data.RequestEnableSeq = enableReqSeq;
 
@@ -214,7 +227,11 @@ public sealed unsafe class SsgiBridgeIpc : IDisposable
 
         try
         {
+            _accessor.Write(8, oddSeq);
+            Thread.MemoryBarrier();
             _accessor.Write(0, ref data);
+            Thread.MemoryBarrier();
+            _accessor.Write(8, evenSeq);
         }
         catch { }
     }
@@ -233,12 +250,20 @@ public sealed unsafe class SsgiBridgeIpc : IDisposable
         {
             try
             {
+                uint oddSeq = _sequence + 1u;
+                uint evenSeq = _sequence + 2u;
+                _sequence = evenSeq;
+
                 HGBridgeDataV1 off = default;
                 off.Magic = IpcMagic;
                 off.Version = IpcVersion;
-                off.Sequence = ++_sequence;
+                off.Sequence = oddSeq;
                 off.Active = 0;
+                _accessor.Write(8, oddSeq);
+                Thread.MemoryBarrier();
                 _accessor.Write(0, ref off);
+                Thread.MemoryBarrier();
+                _accessor.Write(8, evenSeq);
             }
             catch { }
         }

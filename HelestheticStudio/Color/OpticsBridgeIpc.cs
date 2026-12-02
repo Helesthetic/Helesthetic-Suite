@@ -38,22 +38,23 @@ public struct HOBridgeStatusV1
 
 public sealed unsafe class OpticsBridgeIpc : IDisposable
 {
-    private const uint IpcMagic = 0x484F4431u;     // 'HOD1'
-    private const uint IpcVersion = 1u;
-    private const string IpcMapName = @"Local\HelestheticOpticsIPC_v1";
+    private const uint IpcMagic = 0x484F4432u;     // 'HOD2'
+    private const uint IpcVersion = 2u;
+    private static readonly string IpcMapName = $@"Local\HelestheticOpticsIPC_v2_{Environment.ProcessId}";
 
-    private const uint StatusMagic = 0x484F5331u;  // 'HOS1'
-    private const uint StatusVersion = 1u;
-    private const string StatusMapName = @"Local\HelestheticOpticsStatus_v1";
+    private const uint StatusMagic = 0x484F5332u;  // 'HOS2'
+    private const uint StatusVersion = 2u;
+    private static readonly string StatusMapName = $@"Local\HelestheticOpticsStatus_v2_{Environment.ProcessId}";
 
     private readonly MemoryMappedFile? _mmf;
     private readonly MemoryMappedViewAccessor? _view;
-    private uint _sequence;
+    private uint _sequence; // Always even when idle; odd during seqlock write
 
     private MemoryMappedFile? _statusMmf;
     private MemoryMappedViewAccessor? _statusView;
     private uint _lastHeartbeat;
     private int _staleStatusFrames = 999;
+    private int _statusRetryCooldown;
 
     public uint BridgeVersion { get; private set; }
     public bool IsReady => _view != null;
@@ -84,10 +85,14 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         uint requestEnableSeq)
     {
         if (_view == null) return;
+        uint oddSeq = _sequence + 1u;
+        uint evenSeq = _sequence + 2u;
+        _sequence = evenSeq;
+
         HOBridgeDataV1 data = default;
         data.Magic            = IpcMagic;
         data.Version          = IpcVersion;
-        data.Sequence         = ++_sequence;
+        data.Sequence         = oddSeq;
         data.Active           = active ? 1u : 0u;
         data.RequestEnableSeq = requestEnableSeq;
 
@@ -101,13 +106,28 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         Set4F(data.Bokeh1, opt.HighlightThreshold, opt.EdgeBright, opt.CatEye, opt.ChromaticAberration);
         Set4I(data.BokehInt, opt.Blades, opt.UseJitter ? 1 : 0, opt.EnablePostFilter ? 1 : 0, 0);
 
-        _view.Write(0, ref data);
+        try
+        {
+            _view.Write(8, oddSeq);
+            Thread.MemoryBarrier();
+            _view.Write(0, ref data);
+            Thread.MemoryBarrier();
+            _view.Write(8, evenSeq);
+        }
+        catch { }
     }
 
     public ColorConnectionStatus PollStatus()
     {
         if (_statusView == null)
         {
+            if (_statusRetryCooldown > 0)
+            {
+                _statusRetryCooldown--;
+                return ColorConnectionStatus.BridgeNotInstalled;
+            }
+            _statusRetryCooldown = 60;
+
             try
             {
                 _statusMmf = MemoryMappedFile.OpenExisting(StatusMapName, MemoryMappedFileRights.Read);
@@ -115,11 +135,22 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
             }
             catch
             {
+                CloseStatus();
                 return ColorConnectionStatus.BridgeNotInstalled;
             }
         }
 
-        _statusView.Read(0, out HOBridgeStatusV1 st);
+        HOBridgeStatusV1 st;
+        try
+        {
+            _statusView.Read(0, out st);
+        }
+        catch
+        {
+            CloseStatus();
+            return ColorConnectionStatus.BridgeNotInstalled;
+        }
+
         if (st.Magic != StatusMagic || st.Version != StatusVersion)
             return ColorConnectionStatus.BridgeNotInstalled;
 
@@ -148,6 +179,14 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         return ColorConnectionStatus.ConnectedAndEnabled;
     }
 
+    private void CloseStatus()
+    {
+        try { _statusView?.Dispose(); } catch { }
+        try { _statusMmf?.Dispose(); } catch { }
+        _statusView = null;
+        _statusMmf = null;
+    }
+
     private static void Set4F(float* dst, float x, float y, float z, float w)
     {
         dst[0] = x; dst[1] = y; dst[2] = z; dst[3] = w;
@@ -164,18 +203,25 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         {
             try
             {
+                uint oddSeq = _sequence + 1u;
+                uint evenSeq = _sequence + 2u;
+                _sequence = evenSeq;
+
                 HOBridgeDataV1 off = default;
                 off.Magic = IpcMagic;
                 off.Version = IpcVersion;
-                off.Sequence = ++_sequence;
+                off.Sequence = oddSeq;
                 off.Active = 0;
+                _view.Write(8, oddSeq);
+                Thread.MemoryBarrier();
                 _view.Write(0, ref off);
+                Thread.MemoryBarrier();
+                _view.Write(8, evenSeq);
             }
             catch { }
         }
 
-        try { _statusView?.Dispose(); } catch { }
-        try { _statusMmf?.Dispose(); } catch { }
+        CloseStatus();
         try { _view?.Dispose(); } catch { }
         try { _mmf?.Dispose(); } catch { }
     }

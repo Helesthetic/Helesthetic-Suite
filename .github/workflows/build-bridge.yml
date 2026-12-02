@@ -1,0 +1,53 @@
+name: Build Bridge Add-on
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'Bridge/**'
+      - '.github/workflows/build-bridge.yml'
+  pull_request:
+    paths:
+      - 'Bridge/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-bridge:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile HelestheticStudioBridge.addon64
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (
+            echo Visual Studio C++ Build Tools not found.
+            exit /b 1
+          )
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          if not exist Bridge\out mkdir Bridge\out
+          cl /nologo /O2 /MT /std:c++17 /EHsc /LD /W4 /guard:cf ^
+            /external:IBridge\third_party\reshade\include /external:W0 ^
+            /IBridge\third_party\reshade\include ^
+            Bridge\HelestheticStudioBridge.cpp ^
+            /Fe:Bridge\out\HelestheticStudioBridge.addon64 ^
+            /Fo:Bridge\out\HelestheticStudioBridge.obj ^
+            /link /DLL /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF kernel32.lib user32.lib
+
+      - name: Print SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash "Bridge\out\HelestheticStudioBridge.addon64" -Algorithm SHA256).Hash
+          Write-Host "HelestheticStudioBridge.addon64 SHA-256: $hash"
+
+      - name: Upload Bridge Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HelestheticStudioBridge-x64
+          path: Bridge/out/HelestheticStudioBridge.addon64

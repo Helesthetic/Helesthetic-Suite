@@ -87,23 +87,23 @@ public enum ColorConnectionStatus
 
 public sealed unsafe class ColorBridgeIpc : IDisposable
 {
-    private const uint IpcMagic = 0x48434C31u;     // 'HCL1'
-    private const uint IpcVersion = 1u;
-    private const string IpcMapName = @"Local\HelestheticColorIPC_v1";
+    private const uint IpcMagic = 0x48434C32u;     // 'HCL2'
+    private const uint IpcVersion = 2u;
+    private static readonly string IpcMapName = $@"Local\HelestheticColorIPC_v2_{Environment.ProcessId}";
 
-    private const uint StatusMagic = 0x48435331u;  // 'HCS1'
-    private const uint StatusVersion = 1u;
-    private const string StatusMapName = @"Local\HelestheticColorStatus_v1";
+    private const uint StatusMagic = 0x48435332u;  // 'HCS2'
+    private const uint StatusVersion = 2u;
+    private static readonly string StatusMapName = $@"Local\HelestheticColorStatus_v2_{Environment.ProcessId}";
 
     private readonly MemoryMappedFile? _mmf;
     private readonly MemoryMappedViewAccessor? _view;
-    private uint _sequence;
-    private uint _lastPublishedCurveSeq;
+    private uint _sequence; // Always even when idle; odd during seqlock write
 
     private MemoryMappedFile? _statusMmf;
     private MemoryMappedViewAccessor? _statusView;
     private uint _lastHeartbeat;
     private int _staleStatusFrames = 999;
+    private int _statusRetryCooldown;
 
     public uint BridgeVersion { get; private set; }
     public bool IsReady => _view != null;
@@ -131,14 +131,16 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
         var look = state.ActiveLook;
         var cam = look.Camera;
 
-        bool curveChanged = state.CurveSequence != _lastPublishedCurveSeq;
+        uint oddSeq = _sequence + 1u;
+        uint evenSeq = _sequence + 2u;
+        _sequence = evenSeq;
+
         HCBridgeDataV1 data = default;
         data.Magic            = IpcMagic;
         data.Version          = IpcVersion;
-        data.Sequence         = ++_sequence;
+        data.Sequence         = oddSeq;
         data.Active           = active ? 1u : 0u;
-        // Write previous CurveSequence first so render thread never sees new seq with partial CurveLUT!
-        data.CurveSequence    = curveChanged ? _lastPublishedCurveSeq : state.CurveSequence;
+        data.CurveSequence    = state.CurveSequence;
         data.RequestEnableSeq = requestEnableSeq;
         data.MasterStrength   = Math.Clamp(look.MasterStrength, 0f, 1f);
 
@@ -206,20 +208,28 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
             data.CurveLUT[i * 4 + 3] = c.W;
         }
 
-        _view.Write(0, ref data);
-        if (curveChanged)
+        try
         {
+            _view.Write(8, oddSeq);
             Thread.MemoryBarrier();
-            uint newSeq = state.CurveSequence;
-            _view.Write(16, newSeq); // Commit CurveSequence AFTER full 65-entry CurveLUT is visible
-            _lastPublishedCurveSeq = newSeq;
+            _view.Write(0, ref data);
+            Thread.MemoryBarrier();
+            _view.Write(8, evenSeq);
         }
+        catch { }
     }
 
     public ColorConnectionStatus PollStatus()
     {
         if (_statusView == null)
         {
+            if (_statusRetryCooldown > 0)
+            {
+                _statusRetryCooldown--;
+                return ColorConnectionStatus.BridgeNotInstalled;
+            }
+            _statusRetryCooldown = 60;
+
             try
             {
                 _statusMmf = MemoryMappedFile.OpenExisting(StatusMapName, MemoryMappedFileRights.Read);
@@ -227,11 +237,22 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
             }
             catch
             {
+                CloseStatus();
                 return ColorConnectionStatus.BridgeNotInstalled;
             }
         }
 
-        _statusView.Read(0, out HCBridgeStatusV1 st);
+        HCBridgeStatusV1 st;
+        try
+        {
+            _statusView.Read(0, out st);
+        }
+        catch
+        {
+            CloseStatus();
+            return ColorConnectionStatus.BridgeNotInstalled;
+        }
+
         if (st.Magic != StatusMagic || st.Version != StatusVersion)
             return ColorConnectionStatus.BridgeNotInstalled;
 
@@ -260,6 +281,14 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
         return ColorConnectionStatus.ConnectedAndEnabled;
     }
 
+    private void CloseStatus()
+    {
+        try { _statusView?.Dispose(); } catch { }
+        try { _statusMmf?.Dispose(); } catch { }
+        _statusView = null;
+        _statusMmf = null;
+    }
+
     private static void Set4(float* dst, float x, float y, float z, float w)
     {
         dst[0] = x; dst[1] = y; dst[2] = z; dst[3] = w;
@@ -271,18 +300,25 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
         {
             try
             {
+                uint oddSeq = _sequence + 1u;
+                uint evenSeq = _sequence + 2u;
+                _sequence = evenSeq;
+
                 HCBridgeDataV1 off = default;
                 off.Magic = IpcMagic;
                 off.Version = IpcVersion;
-                off.Sequence = ++_sequence;
+                off.Sequence = oddSeq;
                 off.Active = 0;
+                _view.Write(8, oddSeq);
+                Thread.MemoryBarrier();
                 _view.Write(0, ref off);
+                Thread.MemoryBarrier();
+                _view.Write(8, evenSeq);
             }
             catch { }
         }
 
-        try { _statusView?.Dispose(); } catch { }
-        try { _statusMmf?.Dispose(); } catch { }
+        CloseStatus();
         try { _view?.Dispose(); } catch { }
         try { _mmf?.Dispose(); } catch { }
     }

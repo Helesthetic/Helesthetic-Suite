@@ -62,6 +62,7 @@ public sealed class ColorGradingSnapshot
     {
         ObjectCreationHandling = ObjectCreationHandling.Replace,
         Formatting = Formatting.Indented,
+        MaxDepth = 32,
     };
 
     public ColorGradingSnapshot DeepClone()
@@ -222,17 +223,45 @@ public sealed class ColorState
         static List<Vector2> SanitizeCurve(List<Vector2>? pts)
         {
             if (pts == null || pts.Count < 2) return SplineMath.CreateIdentityPoints();
-            var res = new List<Vector2>(pts.Count);
-            foreach (var p in pts)
+            const int MaxCurvePoints = 64;
+            int count = Math.Min(pts.Count, MaxCurvePoints);
+            var res = new List<Vector2>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var p = pts[i];
                 res.Add(new Vector2(ClampF(p.X, 0f, 1f, 0.5f), ClampF(p.Y, 0f, 1f, 0.5f)));
+            }
             return res;
         }
 
         if (s.Camera == null) s.Camera = new CameraProfile();
-        if (s.Camera.CalibBands == null || s.Camera.CalibBands.Length != 6)
-            s.Camera.CalibBands = new Vector3[6];
+        var cam = s.Camera;
+        cam.MatrixRow0        = ClampV3(cam.MatrixRow0, -4f, 4f, Vector3.UnitX);
+        cam.MatrixRow1        = ClampV3(cam.MatrixRow1, -4f, 4f, Vector3.UnitY);
+        cam.MatrixRow2        = ClampV3(cam.MatrixRow2, -4f, 4f, Vector3.UnitZ);
+        cam.DefaultStrength   = ClampF(cam.DefaultStrength, 0f, 1.5f, 0.90f);
+        cam.SkinProtect       = ClampF(cam.SkinProtect, 0f, 1.5f, 0.50f);
+        cam.ColorDensity      = ClampF(cam.ColorDensity, -1f, 2f, 0f);
+        cam.CamSatScale       = ClampF(cam.CamSatScale, 0f, 3f, 1f);
+        cam.KneeStart         = ClampF(cam.KneeStart, 0.05f, 1f, 0.65f);
+        cam.RollOffStrength   = ClampF(cam.RollOffStrength, 0f, 2f, 0f);
+        cam.HighlightDesat    = ClampF(cam.HighlightDesat, 0f, 1f, 0f);
+        cam.ShadowToe         = ClampF(cam.ShadowToe, -1f, 1f, 0f);
+        cam.ShadowTint        = ClampV3(cam.ShadowTint, -1f, 1f, Vector3.Zero);
+        cam.HighlightTint     = ClampV3(cam.HighlightTint, -1f, 1f, Vector3.Zero);
+        cam.BWStrength        = ClampF(cam.BWStrength, 0f, 1f, 0f);
+        cam.BWMix             = ClampV3(cam.BWMix, -1f, 2f, new Vector3(0.25f, 0.62f, 0.13f));
+        cam.MicroContrast     = ClampF(cam.MicroContrast, -1f, 1f, 0f);
+        cam.VignetteStrength  = ClampF(cam.VignetteStrength, 0f, 1.5f, 0f);
+        cam.VignetteRadius    = ClampF(cam.VignetteRadius, 0.1f, 2f, 0.85f);
+        cam.HalationStrength  = ClampF(cam.HalationStrength, 0f, 2f, 0f);
+        cam.HalationThreshold = ClampF(cam.HalationThreshold, 0.05f, 2f, 0.75f);
+        cam.HalationRadius    = ClampF(cam.HalationRadius, 0f, 6f, 1f);
+        cam.HalationTint      = ClampV3(cam.HalationTint, 0f, 2f, new Vector3(1f, 0.36f, 0.11f));
+        if (cam.CalibBands == null || cam.CalibBands.Length != 6)
+            cam.CalibBands = new Vector3[6];
         for (int i = 0; i < 6; i++)
-            s.Camera.CalibBands[i] = ClampV3(s.Camera.CalibBands[i], -1f, 1f, Vector3.Zero);
+            cam.CalibBands[i] = ClampV3(cam.CalibBands[i], -1f, 1f, Vector3.Zero);
 
         if (s.Optics == null)
             s.Optics = OpticsPresetCatalog.GetDefaultForCamera(s.CameraProfileId ?? "neutral_bypass");

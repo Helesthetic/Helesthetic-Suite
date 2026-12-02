@@ -23,6 +23,7 @@ public sealed class FullScenePresetDto
     {
         ObjectCreationHandling = ObjectCreationHandling.Replace,
         Formatting = Formatting.Indented,
+        MaxDepth = 32,
     };
 
     public static void SaveToFile(
@@ -61,7 +62,10 @@ public sealed class FullScenePresetDto
     {
         try
         {
-            var dto = JsonConvert.DeserializeObject<FullScenePresetDto>(File.ReadAllText(path), JsonSettings);
+            if (!SafeShellHelper.TryReadBoundedText(path, SafeShellHelper.MaxPresetJsonBytes, out string json))
+                return false;
+
+            var dto = JsonConvert.DeserializeObject<FullScenePresetDto>(json, JsonSettings);
             if (dto == null) return false;
 
             if (dto.Lighting != null)

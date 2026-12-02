@@ -955,8 +955,8 @@ public sealed class ColorView
         ImGui.SameLine();
         if (ImGui.Button("Open Folder"))
         {
-            try { Directory.CreateDirectory(_presetDir); Process.Start(new ProcessStartInfo("explorer.exe", _presetDir) { UseShellExecute = true }); }
-            catch { }
+            if (!SafeShellHelper.TryOpenDirectory(_presetDir, createIfMissing: true, out string err))
+                _statusToast = $"Could not open folder: {err}";
         }
 
         ImGui.Spacing();
@@ -1002,10 +1002,12 @@ public sealed class ColorView
         try
         {
             Directory.CreateDirectory(_presetDir);
-            var invalid = Path.GetInvalidFileNameChars();
-            string safe = new(rawName.Trim().Select(c => invalid.Contains(c) ? '_' : c).ToArray());
-            if (string.IsNullOrWhiteSpace(safe)) safe = "Helesthetic_Preset";
-            string path = Path.Combine(_presetDir, $"{safe}.json");
+            string safe = SafeShellHelper.SanitizePresetName(rawName, "Helesthetic_Preset");
+            if (!SafeShellHelper.TryResolveContainedPath(_presetDir, $"{safe}.json", out string path))
+            {
+                _statusToast = "Invalid preset name.";
+                return;
+            }
             File.WriteAllText(path, JsonConvert.SerializeObject(_state.Current, ColorGradingSnapshot.JsonSettings));
             RefreshPresetList();
             _statusToast = $"Saved preset: {safe}.json";
@@ -1017,8 +1019,12 @@ public sealed class ColorView
     {
         try
         {
-            var snap = JsonConvert.DeserializeObject<ColorGradingSnapshot>(
-                File.ReadAllText(path), ColorGradingSnapshot.JsonSettings);
+            if (!SafeShellHelper.TryReadBoundedText(path, SafeShellHelper.MaxPresetJsonBytes, out string json))
+            {
+                _statusToast = "Preset file is missing or exceeds 2 MB limit.";
+                return;
+            }
+            var snap = JsonConvert.DeserializeObject<ColorGradingSnapshot>(json, ColorGradingSnapshot.JsonSettings);
             if (snap != null)
             {
                 _state.LoadSnapshot(snap);

@@ -26,6 +26,9 @@ public sealed class SettingsView
 
     private double _confirmResetUntil = 0;
     private string _toast = string.Empty;
+    private string _shaderTargetDir = string.Empty;
+    private bool   _shaderTargetInit = false;
+    private bool   _forceOverwriteModified = false;
 
     public void DrawWorkspace(
         StudioConfig cfg,
@@ -35,6 +38,8 @@ public sealed class SettingsView
         Action drawUnifiedStatusBar,
         Action enableAllShaders,
         SharedCameraTracker cam,
+        EmbeddedBridgeLoader bridgeLoader,
+        ShaderInstaller shaderInstaller,
         uint bridgeVersion,
         ShaderConnectionStatus lightStatus,
         ColorConnectionStatus colorStatus,
@@ -46,6 +51,12 @@ public sealed class SettingsView
         string lightPresetDir,
         string colorPresetDir)
     {
+        if (!_shaderTargetInit)
+        {
+            _shaderTargetDir = shaderInstaller.DetectedTargetDir;
+            _shaderTargetInit = true;
+        }
+
         drawUnifiedStatusBar();
         ImGui.Separator();
         ImGui.Spacing();
@@ -60,6 +71,118 @@ public sealed class SettingsView
         Vector4 hdrAmber = new(1.00f, 0.80f, 0.30f, 1f);
         Vector4 hdrMint  = new(0.32f, 0.94f, 0.62f, 1f);
         bool dirty = false;
+
+        // ====================================================================
+        //  0. EMBEDDED BRIDGE & GUIDED SHADER SETUP (OPT-IN)
+        // ====================================================================
+        bool needsSetupAttention = bridgeLoader.State != BridgeHostState.Ready || shaderInstaller.AnyMissingOrOutdated;
+        var setupFlags = needsSetupAttention ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None;
+        if (ImGui.CollapsingHeader("ReShade Bridge & Guided Shader Setup", setupFlags))
+        {
+            ImGui.Indent(6f);
+
+            Vector4 colG = new(0.25f, 0.95f, 0.55f, 1f);
+            Vector4 colA = new(1.00f, 0.78f, 0.22f, 1f);
+            Vector4 colR = new(1.00f, 0.42f, 0.35f, 1f);
+
+            ImGui.TextColored(hdrCyan, "Embedded Bridge Auto-Loader:");
+            (string bLabel, Vector4 bCol) = bridgeLoader.State switch
+            {
+                BridgeHostState.Ready                   => ($"Active ({EmbeddedBridgeLoader.FormatVersion(bridgeLoader.EmbeddedBridgeVersion)} — auto-loaded from plugin folder)", colG),
+                BridgeHostState.UsingLegacyManualBridge => ("Active via Legacy Manual Bridge in game\\", colA),
+                BridgeHostState.NoReShade               => ("ReShade Not Detected", colR),
+                BridgeHostState.NoAddonSupport          => ("ReShade Without Add-on Support (or < 6.6)", colR),
+                BridgeHostState.GShadeIncompatible      => ("GShade Detected (Incompatible Add-on API)", colR),
+                BridgeHostState.BundledBinaryMissing    => ("Bundled Bridge Binary Missing", colA),
+                _                                       => ("Bridge Load Failed", colR),
+            };
+            ImGui.Bullet();
+            ImGui.TextUnformatted("Status:");
+            ImGui.SameLine(0, 6);
+            DrawColoredStatus(bLabel, bCol);
+
+            if (!string.IsNullOrEmpty(bridgeLoader.DetailMessage))
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.75f, 0.78f, 0.84f, 1f));
+                ImGui.PushTextWrapPos(0f);
+                ImGui.TextUnformatted(bridgeLoader.DetailMessage);
+                ImGui.PopTextWrapPos();
+                ImGui.PopStyleColor();
+            }
+
+            ImGui.Spacing();
+            ImGui.TextColored(hdrMint, "Opt-In Core Shaders Installer (Zero Auto-Overwrite):");
+
+            if (!shaderInstaller.HasBundledShaders)
+            {
+                ImGui.TextDisabled("BundledShaders\\ folder not present in this build.");
+            }
+            else
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.72f, 0.75f, 0.82f, 1f));
+                ImGui.TextUnformatted($"Path Source: {shaderInstaller.DetectionSource}");
+                ImGui.PopStyleColor();
+
+                if (shaderInstaller.CandidateDirs.Count > 1)
+                {
+                    int candIdx = shaderInstaller.CandidateDirs.FindIndex(d => d.Equals(_shaderTargetDir, StringComparison.OrdinalIgnoreCase));
+                    if (candIdx < 0) candIdx = 0;
+                    string[] cands = shaderInstaller.CandidateDirs.ToArray();
+                    ImGui.SetNextItemWidth(Math.Max(260f, ImGui.GetContentRegionAvail().X - 110f));
+                    if (ImGui.Combo("Detected Paths", ref candIdx, cands, cands.Length))
+                    {
+                        _shaderTargetDir = cands[candIdx];
+                        shaderInstaller.RefreshStatuses(_shaderTargetDir);
+                    }
+                }
+
+                ImGui.SetNextItemWidth(Math.Max(260f, ImGui.GetContentRegionAvail().X - 110f));
+                if (ImGui.InputText("Destination", ref _shaderTargetDir, 512))
+                    shaderInstaller.RefreshStatuses(_shaderTargetDir);
+
+                ImGui.Spacing();
+                foreach (var st in shaderInstaller.Statuses)
+                {
+                    (string tag, Vector4 tc) = st.State switch
+                    {
+                        ShaderInstallState.UpToDate        => ("Up-to-date", colG),
+                        ShaderInstallState.UpdateAvailable => ("Update available", hdrCyan),
+                        ShaderInstallState.UserModified    => ("Locally modified (protected)", colA),
+                        _                                  => ("Missing", colR),
+                    };
+                    ImGui.Bullet();
+                    ImGui.TextUnformatted(st.FileName);
+                    ImGui.SameLine(0, 8);
+                    DrawColoredStatus(tag, tc);
+                }
+
+                ImGui.Spacing();
+                ImGui.Checkbox("Force overwrite locally modified .fx files", ref _forceOverwriteModified);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Unchecked (Default): files you edited manually are NEVER overwritten.\nChecked: replaces all 4 core shaders with the version shipped in this plugin.");
+
+                if (ImGui.Button("Install / Update Core Shaders"))
+                {
+                    var res = shaderInstaller.InstallOrUpdate(_shaderTargetDir, _forceOverwriteModified);
+                    _toast = res.Message;
+                }
+                ImGui.SameLine(0, 6);
+                if (ImGui.Button("Re-Scan"))
+                {
+                    shaderInstaller.DetectSearchPaths(bridgeLoader.ReShadeBasePath);
+                    if (string.IsNullOrWhiteSpace(_shaderTargetDir))
+                        _shaderTargetDir = shaderInstaller.DetectedTargetDir;
+                    shaderInstaller.RefreshStatuses(_shaderTargetDir);
+                    _toast = "Re-scanned ReShade shader folder.";
+                }
+                ImGui.SameLine(0, 6);
+                if (ImGui.Button("Open Target"))
+                    OpenFolder(_shaderTargetDir, createIfMissing: false);
+            }
+
+            ImGui.Unindent(6f);
+            ImGui.Spacing();
+        }
 
         // ====================================================================
         //  1. STARTUP & GPOSE AUTOMATION
@@ -382,7 +505,12 @@ public sealed class SettingsView
         return 0;
     }
 
-    private static void DrawColoredStatus(string text, Vector4 color) => ImGui.TextColored(color, text);
+    private static void DrawColoredStatus(string text, Vector4 color)
+    {
+        ImGui.PushStyleColor(ImGuiCol.Text, color);
+        ImGui.TextUnformatted(text);
+        ImGui.PopStyleColor();
+    }
 
     private static Vector4 GetLightStatusColor(ShaderConnectionStatus s, Vector4 green, Vector4 amber, Vector4 red) => s switch
     {
@@ -418,16 +546,9 @@ public sealed class SettingsView
         _                                         => "Bridge Missing",
     };
 
-    private void OpenFolder(string dir)
+    private void OpenFolder(string dir, bool createIfMissing = true)
     {
-        try
-        {
-            Directory.CreateDirectory(dir);
-            Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            _toast = $"Could not open folder: {ex.Message}";
-        }
+        if (!SafeShellHelper.TryOpenDirectory(dir, createIfMissing, out string err))
+            _toast = $"Could not open folder: {err}";
     }
 }

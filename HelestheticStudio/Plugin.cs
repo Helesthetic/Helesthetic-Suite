@@ -25,16 +25,24 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ITargetManager _targetManager;
     private readonly IClientState _clientState;
     private readonly IChatGui _chatGui;
+    private readonly IPluginLog _log;
 
     // Shared 3D Camera & Target Tracker (1x/frame for all 4 channels!)
     private readonly SharedCameraTracker _cam = new();
 
-    // 4-Channel Bridge IPCs + Companion IES Photometric Manager
-    private readonly BridgeIpc _lightIpc;
-    private readonly ColorBridgeIpc _colorIpc;
-    private readonly OpticsBridgeIpc _opticsIpc;
-    private readonly SsgiBridgeIpc _ssgiIpc;
-    private readonly IesProfileManager _iesManager;
+    // 4-Channel Bridge IPCs + Companion IES Photometric Manager + Auto-Loaded Embedded Bridge & Opt-In Shader Installer
+    private readonly BridgeIpc? _lightIpc;
+    private readonly ColorBridgeIpc? _colorIpc;
+    private readonly OpticsBridgeIpc? _opticsIpc;
+    private readonly SsgiBridgeIpc? _ssgiIpc;
+    private readonly IesProfileManager? _iesManager;
+    private readonly EmbeddedBridgeLoader? _bridgeLoader;
+    private readonly ShaderInstaller? _shaderInstaller;
+    private readonly List<string> _registeredCommands = [];
+    private bool _eventsSubscribed;
+    private bool _disposed;
+    private long _lastUpdateErrorLogMs;
+    private long _lastDrawErrorLogMs;
 
     // Unified States
     private readonly StudioState _studioState = new();
@@ -86,7 +94,8 @@ public sealed class Plugin : IDalamudPlugin
         ITargetManager targetManager,
         IClientState clientState,
         IChatGui chatGui,
-        IKeyState keyState)
+        IKeyState keyState,
+        IPluginLog pluginLog)
     {
         _pluginInterface = pluginInterface;
         _commandManager = commandManager;
@@ -95,42 +104,62 @@ public sealed class Plugin : IDalamudPlugin
         _targetManager = targetManager;
         _clientState = clientState;
         _chatGui = chatGui;
+        _log = pluginLog;
 
-        _config = _pluginInterface.GetPluginConfig() as StudioConfig ?? new StudioConfig();
+        try
+        {
+            _config = _pluginInterface.GetPluginConfig() as StudioConfig ?? new StudioConfig();
 
-        _configRoot     = _pluginInterface.ConfigDirectory.FullName;
-        _lightPresetDir = Path.Combine(_configRoot, "Presets");
-        _colorPresetDir = Path.Combine(_configRoot, "ColorPresets");
-        _scenePresetDir = Path.Combine(_configRoot, "FullScenePresets");
-        Directory.CreateDirectory(_lightPresetDir);
-        Directory.CreateDirectory(_colorPresetDir);
-        Directory.CreateDirectory(_scenePresetDir);
-        RefreshScenePresetList();
+            _configRoot     = _pluginInterface.ConfigDirectory.FullName;
+            _lightPresetDir = Path.Combine(_configRoot, "Presets");
+            _colorPresetDir = Path.Combine(_configRoot, "ColorPresets");
+            _scenePresetDir = Path.Combine(_configRoot, "FullScenePresets");
+            Directory.CreateDirectory(_lightPresetDir);
+            Directory.CreateDirectory(_colorPresetDir);
+            Directory.CreateDirectory(_scenePresetDir);
+            RefreshScenePresetList();
 
-        _lightIpc  = new BridgeIpc();
-        _colorIpc  = new ColorBridgeIpc();
-        _opticsIpc = new OpticsBridgeIpc();
-        _ssgiIpc   = new SsgiBridgeIpc();
-        _iesManager = new IesProfileManager(Path.Combine(_configRoot, "IESProfiles"));
+            _lightIpc  = new BridgeIpc();
+            _colorIpc  = new ColorBridgeIpc();
+            _opticsIpc = new OpticsBridgeIpc();
+            _ssgiIpc   = new SsgiBridgeIpc();
+            _iesManager = new IesProfileManager(Path.Combine(_configRoot, "IESProfiles"));
 
-        _lightingView = new LightingView(_studioState, _ssgiState, _cam, _clientState, _targetManager, _objectTable, _lightPresetDir, _iesManager, keyState);
-        _colorView    = new ColorView(_colorState, _cameraCatalog, _cam, _clientState, _colorPresetDir);
+            // Auto-load bundled ReShade bridge from plugin folder (shadow-copied to pluginConfigs\...\bridge_cache\)
+            string pluginDir = _pluginInterface.AssemblyLocation.DirectoryName
+                            ?? Path.GetDirectoryName(typeof(Plugin).Assembly.Location)
+                            ?? AppContext.BaseDirectory;
+            _bridgeLoader = new EmbeddedBridgeLoader(pluginDir, _configRoot);
+            _bridgeLoader.Initialize();
+            _log.Info($"Bridge loader state: {_bridgeLoader.State} ({_bridgeLoader.DetailMessage})");
+            _shaderInstaller = new ShaderInstaller(pluginDir, _configRoot, _bridgeLoader.ReShadeBasePath);
 
-        ApplyConfigOnStartup();
-        RegisterCommands();
-        ApplyRuntimeUiSettings();
+            _lightingView = new LightingView(_studioState, _ssgiState, _cam, _clientState, _targetManager, _objectTable, _lightPresetDir, _iesManager, keyState);
+            _colorView    = new ColorView(_colorState, _cameraCatalog, _cam, _clientState, _colorPresetDir);
 
-        _wasInGpose = _clientState.IsGPosing;
-        _framework.Update += OnFrameworkUpdate;
-        _pluginInterface.UiBuilder.Draw += OnDrawUi;
-        _pluginInterface.UiBuilder.OpenMainUi += OnOpenUi;
-        _pluginInterface.UiBuilder.OpenConfigUi += OnOpenConfigUi;
+            ApplyConfigOnStartup();
+            RegisterCommands();
+            ApplyRuntimeUiSettings();
+
+            _wasInGpose = _clientState.IsGPosing;
+            _framework.Update += OnFrameworkUpdate;
+            _pluginInterface.UiBuilder.Draw += OnDrawUi;
+            _pluginInterface.UiBuilder.OpenMainUi += OnOpenUi;
+            _pluginInterface.UiBuilder.OpenConfigUi += OnOpenConfigUi;
+            _eventsSubscribed = true;
+        }
+        catch (Exception ex)
+        {
+            _log.Error(ex, "Helesthetic Studio failed during initialization; cleaning up partial resources.");
+            Dispose();
+            throw;
+        }
     }
 
     private void SaveConfig()
     {
         try { _pluginInterface.SavePluginConfig(_config); }
-        catch { }
+        catch (Exception ex) { _log.Warning(ex, "Failed to save StudioConfig."); }
     }
 
     private void ApplyRuntimeUiSettings()
@@ -179,11 +208,11 @@ public sealed class Plugin : IDalamudPlugin
             _colorState.RestrictToGposeOnly = _config.DefaultColorGposeOnly;
         }
 
-        if (!string.IsNullOrWhiteSpace(_config.AutoLoadGameplayPreset))
+        if (!string.IsNullOrWhiteSpace(_config.AutoLoadGameplayPreset) &&
+            SafeShellHelper.TryResolveContainedPath(_scenePresetDir, $"{_config.AutoLoadGameplayPreset}.json", out string autoPath) &&
+            File.Exists(autoPath))
         {
-            string autoPath = Path.Combine(_scenePresetDir, $"{_config.AutoLoadGameplayPreset}.json");
-            if (File.Exists(autoPath))
-                LoadFullScenePreset(autoPath);
+            LoadFullScenePreset(autoPath);
         }
 
         _prevLightOn = _studioState.BridgeActive;
@@ -217,17 +246,32 @@ public sealed class Plugin : IDalamudPlugin
         SaveConfig();
     }
 
+    private void TryRegisterCommand(string command, CommandInfo info)
+    {
+        try
+        {
+            if (_commandManager.AddHandler(command, info))
+                _registeredCommands.Add(command);
+            else
+                _log.Warning($"Could not register command '{command}' (already registered by another plugin).");
+        }
+        catch (Exception ex)
+        {
+            _log.Warning(ex, $"Exception while registering command '{command}'.");
+        }
+    }
+
     private void RegisterCommands()
     {
-        _commandManager.AddHandler(CmdStudio, new CommandInfo((_, _) => _windowOpen = !_windowOpen)
+        TryRegisterCommand(CmdStudio, new CommandInfo((_, _) => _windowOpen = !_windowOpen)
         {
             HelpMessage = "Open Helesthetic Studio (Hub / Lighting & GI / Camera & Color)."
         });
-        _commandManager.AddHandler(CmdAlt, new CommandInfo((_, _) => _windowOpen = !_windowOpen)
+        TryRegisterCommand(CmdAlt, new CommandInfo((_, _) => _windowOpen = !_windowOpen)
         {
             HelpMessage = "Open Helesthetic Studio."
         });
-        _commandManager.AddHandler(CmdLight, new CommandInfo((_, _) =>
+        TryRegisterCommand(CmdLight, new CommandInfo((_, _) =>
         {
             if (_windowOpen && _workspaceMode == 1) _windowOpen = false;
             else { _workspaceMode = 1; _windowOpen = true; }
@@ -235,7 +279,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             HelpMessage = "Open Helesthetic Studio directly in Lighting & GI mode."
         });
-        _commandManager.AddHandler(CmdColor, new CommandInfo((_, _) =>
+        TryRegisterCommand(CmdColor, new CommandInfo((_, _) =>
         {
             if (_windowOpen && _workspaceMode == 2) _windowOpen = false;
             else { _workspaceMode = 2; _windowOpen = true; }
@@ -243,7 +287,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             HelpMessage = "Open Helesthetic Studio directly in Camera & Color mode."
         });
-        _commandManager.AddHandler(CmdGrade, new CommandInfo((_, _) =>
+        TryRegisterCommand(CmdGrade, new CommandInfo((_, _) =>
         {
             if (_windowOpen && _workspaceMode == 2) _windowOpen = false;
             else { _workspaceMode = 2; _windowOpen = true; }
@@ -262,27 +306,43 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
-        static void SafeDispose(IDisposable? d) { try { d?.Dispose(); } catch { } }
+        if (_disposed) return;
+        _disposed = true;
 
-        try { PersistModuleStatesIfChanged(); SaveConfig(); } catch { }
+        static void SafeDispose(IDisposable? d) { try { d?.Dispose(); } catch { } }
 
         try
         {
-            _pluginInterface.UiBuilder.DisableGposeUiHide = false;
-            _pluginInterface.UiBuilder.DisableUserUiHide = false;
-            _pluginInterface.UiBuilder.Draw -= OnDrawUi;
-            _pluginInterface.UiBuilder.OpenMainUi -= OnOpenUi;
-            _pluginInterface.UiBuilder.OpenConfigUi -= OnOpenConfigUi;
-            _framework.Update -= OnFrameworkUpdate;
+            if (_config != null)
+            {
+                PersistModuleStatesIfChanged();
+                SaveConfig();
+            }
         }
         catch { }
 
-        try { _commandManager.RemoveHandler(CmdStudio); } catch { }
-        try { _commandManager.RemoveHandler(CmdAlt); } catch { }
-        try { _commandManager.RemoveHandler(CmdLight); } catch { }
-        try { _commandManager.RemoveHandler(CmdColor); } catch { }
-        try { _commandManager.RemoveHandler(CmdGrade); } catch { }
+        if (_eventsSubscribed)
+        {
+            try
+            {
+                _pluginInterface.UiBuilder.DisableGposeUiHide = false;
+                _pluginInterface.UiBuilder.DisableUserUiHide = false;
+                _pluginInterface.UiBuilder.Draw -= OnDrawUi;
+                _pluginInterface.UiBuilder.OpenMainUi -= OnOpenUi;
+                _pluginInterface.UiBuilder.OpenConfigUi -= OnOpenConfigUi;
+                _framework.Update -= OnFrameworkUpdate;
+            }
+            catch { }
+            _eventsSubscribed = false;
+        }
 
+        foreach (string cmd in _registeredCommands)
+        {
+            try { _commandManager.RemoveHandler(cmd); } catch { }
+        }
+        _registeredCommands.Clear();
+
+        SafeDispose(_bridgeLoader);
         SafeDispose(_iesManager);
         SafeDispose(_ssgiIpc);
         SafeDispose(_opticsIpc);
@@ -295,6 +355,29 @@ public sealed class Plugin : IDalamudPlugin
     // ========================================================================
     private void OnFrameworkUpdate(IFramework framework)
     {
+        if (_disposed || _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null)
+            return;
+
+        try
+        {
+            OnFrameworkUpdateCore();
+        }
+        catch (Exception ex)
+        {
+            long nowMs = Environment.TickCount64;
+            if (nowMs - _lastUpdateErrorLogMs >= 5000)
+            {
+                _lastUpdateErrorLogMs = nowMs;
+                _log.Error(ex, "Unhandled exception in OnFrameworkUpdate.");
+            }
+        }
+    }
+
+    private void OnFrameworkUpdateCore()
+    {
+        if (_lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null)
+            return;
+
         bool inGpose = _clientState.IsGPosing;
 
         // GPose Enter / Exit Automation
@@ -303,11 +386,11 @@ public sealed class Plugin : IDalamudPlugin
             if (_config.AutoOpenInGpose)
                 _windowOpen = true;
 
-            if (!string.IsNullOrWhiteSpace(_config.AutoLoadGposePreset))
+            if (!string.IsNullOrWhiteSpace(_config.AutoLoadGposePreset) &&
+                SafeShellHelper.TryResolveContainedPath(_scenePresetDir, $"{_config.AutoLoadGposePreset}.json", out string gposePath) &&
+                File.Exists(gposePath))
             {
-                string gposePath = Path.Combine(_scenePresetDir, $"{_config.AutoLoadGposePreset}.json");
-                if (File.Exists(gposePath))
-                    LoadFullScenePreset(gposePath);
+                LoadFullScenePreset(gposePath);
             }
         }
         else if (!inGpose && _wasInGpose)
@@ -385,6 +468,9 @@ public sealed class Plugin : IDalamudPlugin
 
     private void PublishStudioLightChannel(bool lightActive)
     {
+        if (_lightIpc == null || _iesManager == null)
+            return;
+
         if (!lightActive || !_cam.HasCamera)
         {
             _lightIpc.PublishStandby(_lightEnableReqSeq);
@@ -568,9 +654,20 @@ public sealed class Plugin : IDalamudPlugin
     // ========================================================================
     private void OnDrawUi()
     {
+        if (_disposed || _bridgeLoader == null || _shaderInstaller == null ||
+            _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null)
+            return;
+
         // Draw 3D ImGuizmo when active in GPose (optionally auto-hidden outside Lighting & GI workspace)
-        bool hideGizmoForTab = _config.AutoHideGizmosOutsideLighting && _workspaceMode != 1;
-        _lightingView.DrawViewportImGuizmo(_config.GizmoScale, hideGizmoForTab);
+        try
+        {
+            bool hideGizmoForTab = _config.AutoHideGizmosOutsideLighting && _workspaceMode != 1;
+            _lightingView.DrawViewportImGuizmo(_config.GizmoScale, hideGizmoForTab);
+        }
+        catch (Exception ex)
+        {
+            LogDrawException(ex);
+        }
 
         if (!_windowOpen)
             return;
@@ -579,69 +676,88 @@ public sealed class Plugin : IDalamudPlugin
         ImGui.SetNextWindowSize(new Vector2(580, 790), ImGuiCond.FirstUseEver);
         ImGui.SetNextWindowBgAlpha(Math.Clamp(_config.WindowBgAlpha, 0.35f, 1.00f));
         var winFlags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
-        if (!ImGui.Begin("Helesthetic Studio v1.1.0###HelestheticStudio", ref _windowOpen, winFlags))
+        bool open = ImGui.Begin("Helesthetic Studio v1.2.0###HelestheticStudio", ref _windowOpen, winFlags);
+        try
+        {
+            if (!open)
+                return;
+
+            // Persistent Top Mode Switcher (always locked at very top!)
+            bool lightLive = _lightingView.GetLightVisualState() == StudioIconButtons.ToggleVisualState.Active
+                          || _lightingView.GetSsgiVisualState()  == StudioIconButtons.ToggleVisualState.Active;
+            bool colorLive = _colorView.GetColorVisualState() == StudioIconButtons.ToggleVisualState.Active
+                          || _colorView.GetDofVisualState()   == StudioIconButtons.ToggleVisualState.Active;
+
+            int prevMode = _workspaceMode;
+            _workspaceMode = StudioIconButtons.DrawWorkspaceSwitcher(_workspaceMode, lightLive, colorLive);
+            if (_workspaceMode != prevMode && _workspaceMode <= 2)
+            {
+                _config.LastWorkspaceMode = _workspaceMode;
+                if (_config.StartupWorkspace == 3) SaveConfig();
+            }
+            ImGui.Spacing();
+
+            switch (_workspaceMode)
+            {
+                case 0:
+                    DrawStudioHub();
+                    break;
+                case 1:
+                    _lightingView.DrawWorkspace(DrawUnifiedBridgeStatusBar);
+                    break;
+                case 2:
+                    _colorView.DrawWorkspace(DrawUnifiedBridgeStatusBar, _lastEffectiveFocalMm);
+                    break;
+                case 3:
+                    uint bridgeVer = Math.Max(Math.Max(_lightIpc.BridgeVersion, _colorIpc.BridgeVersion),
+                                              Math.Max(_opticsIpc.BridgeVersion, _ssgiIpc.BridgeVersion));
+                    _settingsView.DrawWorkspace(
+                        _config,
+                        SaveConfig,
+                        ApplyRuntimeUiSettings,
+                        ApplyModuleDefaultsNow,
+                        DrawUnifiedBridgeStatusBar,
+                        () =>
+                        {
+                            _lightEnableReqSeq++;
+                            _colorEnableReqSeq++;
+                            _opticsEnableReqSeq++;
+                            _ssgiEnableReqSeq++;
+                        },
+                        _cam,
+                        _bridgeLoader,
+                        _shaderInstaller,
+                        bridgeVer,
+                        _lightStatus,
+                        _colorStatus,
+                        _opticsStatus,
+                        _ssgiStatus,
+                        _sceneFiles,
+                        _configRoot,
+                        _scenePresetDir,
+                        _lightPresetDir,
+                        _colorPresetDir);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDrawException(ex);
+        }
+        finally
         {
             ImGui.End();
-            return;
         }
+    }
 
-        // Persistent Top Mode Switcher (always locked at very top!)
-        bool lightLive = _lightingView.GetLightVisualState() == StudioIconButtons.ToggleVisualState.Active
-                      || _lightingView.GetSsgiVisualState()  == StudioIconButtons.ToggleVisualState.Active;
-        bool colorLive = _colorView.GetColorVisualState() == StudioIconButtons.ToggleVisualState.Active
-                      || _colorView.GetDofVisualState()   == StudioIconButtons.ToggleVisualState.Active;
-
-        int prevMode = _workspaceMode;
-        _workspaceMode = StudioIconButtons.DrawWorkspaceSwitcher(_workspaceMode, lightLive, colorLive);
-        if (_workspaceMode != prevMode && _workspaceMode <= 2)
+    private void LogDrawException(Exception ex)
+    {
+        long nowMs = Environment.TickCount64;
+        if (nowMs - _lastDrawErrorLogMs >= 5000)
         {
-            _config.LastWorkspaceMode = _workspaceMode;
-            if (_config.StartupWorkspace == 3) SaveConfig();
+            _lastDrawErrorLogMs = nowMs;
+            _log.Error(ex, "Unhandled exception in OnDrawUi.");
         }
-        ImGui.Spacing();
-
-        switch (_workspaceMode)
-        {
-            case 0:
-                DrawStudioHub();
-                break;
-            case 1:
-                _lightingView.DrawWorkspace(DrawUnifiedBridgeStatusBar);
-                break;
-            case 2:
-                _colorView.DrawWorkspace(DrawUnifiedBridgeStatusBar, _lastEffectiveFocalMm);
-                break;
-            case 3:
-                uint bridgeVer = Math.Max(Math.Max(_lightIpc.BridgeVersion, _colorIpc.BridgeVersion),
-                                          Math.Max(_opticsIpc.BridgeVersion, _ssgiIpc.BridgeVersion));
-                _settingsView.DrawWorkspace(
-                    _config,
-                    SaveConfig,
-                    ApplyRuntimeUiSettings,
-                    ApplyModuleDefaultsNow,
-                    DrawUnifiedBridgeStatusBar,
-                    () =>
-                    {
-                        _lightEnableReqSeq++;
-                        _colorEnableReqSeq++;
-                        _opticsEnableReqSeq++;
-                        _ssgiEnableReqSeq++;
-                    },
-                    _cam,
-                    bridgeVer,
-                    _lightStatus,
-                    _colorStatus,
-                    _opticsStatus,
-                    _ssgiStatus,
-                    _sceneFiles,
-                    _configRoot,
-                    _scenePresetDir,
-                    _lightPresetDir,
-                    _colorPresetDir);
-                break;
-        }
-
-        ImGui.End();
     }
 
     // ========================================================================
@@ -758,8 +874,8 @@ public sealed class Plugin : IDalamudPlugin
         ImGui.SameLine();
         if (ImGui.Button("Open Folder"))
         {
-            try { Directory.CreateDirectory(_scenePresetDir); Process.Start(new ProcessStartInfo("explorer.exe", _scenePresetDir) { UseShellExecute = true }); }
-            catch { }
+            if (!SafeShellHelper.TryOpenDirectory(_scenePresetDir, createIfMissing: true, out string err))
+                _sceneToast = $"Could not open folder: {err}";
         }
 
         ImGui.Spacing();
@@ -857,7 +973,17 @@ public sealed class Plugin : IDalamudPlugin
 
         if (ImGui.BeginChild("HubPatchNotesChild", Vector2.Zero, true))
         {
-            ImGui.TextColored(verCol, "v1.1.0 — 20 Lights, Plane & .IES Import, Spline/Tube/Ring, 3D Trackball & Settings");
+            ImGui.TextColored(verCol, "v1.2.0 — Zero-Step Embedded Bridge, Guided Shader Setup & Reliability/Security Hardening");
+            DrawWrappedBullet("Zero-Step Embedded ReShade Bridge: Automatically shadow-loads the bundled HelestheticStudioBridge.addon64 directly from the plugin folder — no manual copy to game\\ and no game restarts required on future updates (requires ReShade 6.6+ with full add-on support).");
+            DrawWrappedBullet("Opt-In Guided Shader Setup (Settings): Automatically detects EffectSearchPaths from ReShade.ini, tracks SHA-256 hashes, uses atomic file replacement, and never overwrites user-modified shaders unless explicitly forced.");
+            DrawWrappedBullet("Upgraded IPC v1.2.0 (Per-PID + Lock-Free Seqlock): Full multi-client FFXIV isolation, tear-free shared memory snapshots across all 4 channels + IES LUT, and strict GPU loop/float clamping inside the native bridge.");
+            DrawWrappedBullet("Reliability & Security Hardening: Safe render-thread callback draining & swapchain runtime tracking, stricter Havok skeleton pointer validation, 60-frame IPC retry throttling, IPluginLog diagnostics, safe folder launcher (supports spaces in paths), and hardened .ies/JSON preset validation.");
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            ImGui.TextColored(subCol, "v1.1.0 — 20 Lights, Plane & .IES Import, Spline/Tube/Ring, 3D Trackball & Settings");
             DrawWrappedBullet("Upgraded to 20 World-Space Studio Lights with 8 Dynamic Shadow Slots (zero extra VRAM or GPU overhead when using fewer lights!).");
             DrawWrappedBullet("3D Software-Style Viewport & Trackball Controls: Click numbered light badges (1-20) on screen (Shift+Click for Group), full Move / Rotate / Scale 3D ImGuizmo, plus Ktisis-style 3D Rotation Trackball with selectable X/Y/Z axis rings & RGB Pos/Rot/Scale inputs!");
             DrawWrappedBullet("New V-Ray Style Light Types: Plane Light (oriented W x H rectangular softbox + rectangular catchlights), IES Photometric Light (real IESNA LM-63 .ies file import + 6 built-in studio profiles + live polar curve preview!), Tube Light, Ring Light & Curved Spline Light (Arch / S-Curve / Closed Halo Loop).");
@@ -913,6 +1039,10 @@ public sealed class Plugin : IDalamudPlugin
     // ========================================================================
     private void DrawUnifiedBridgeStatusBar()
     {
+        if (_bridgeLoader == null || _shaderInstaller == null ||
+            _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null)
+            return;
+
         bool bridgeFound = _lightStatus  != ShaderConnectionStatus.BridgeNotInstalled ||
                            _colorStatus  != ColorConnectionStatus.BridgeNotInstalled ||
                            _opticsStatus != ColorConnectionStatus.BridgeNotInstalled ||
@@ -920,8 +1050,28 @@ public sealed class Plugin : IDalamudPlugin
 
         if (!bridgeFound)
         {
-            ImGui.TextColored(new Vector4(1.00f, 0.38f, 0.38f, 1f),
-                "● Quad-Channel Bridge v1.0.0 not detected (install HelestheticStudioBridge.addon64).");
+            Vector4 warnCol = _bridgeLoader.State is BridgeHostState.Ready or BridgeHostState.UsingLegacyManualBridge
+                ? new Vector4(1.00f, 0.78f, 0.22f, 1f)
+                : new Vector4(1.00f, 0.38f, 0.38f, 1f);
+            string diagLine = _bridgeLoader.State switch
+            {
+                BridgeHostState.NoReShade            => "● ReShade not detected — install ReShade 6.6+ (with full add-on support).",
+                BridgeHostState.NoAddonSupport       => "● ReShade without Add-on Support (or < 6.6) — ReShade 6.6+ with add-on support required.",
+                BridgeHostState.GShadeIncompatible   => "● GShade detected (add-on API disabled/incompatible) — ReShade 6.6+ recommended.",
+                BridgeHostState.Ready                => "● Connecting to embedded ReShade Bridge...",
+                BridgeHostState.UsingLegacyManualBridge => "● Connecting to legacy manual Bridge...",
+                BridgeHostState.BundledBinaryMissing => "● Bundled Bridge missing next to DLL (copy HelestheticStudioBridge.addon64 or reinstall).",
+                _                                    => $"● Bridge not connected: {_bridgeLoader.DetailMessage}",
+            };
+            ImGui.PushStyleColor(ImGuiCol.Text, warnCol);
+            ImGui.TextUnformatted(diagLine);
+            ImGui.PopStyleColor();
+            if (ImGui.IsItemHovered() && !string.IsNullOrEmpty(_bridgeLoader.DetailMessage))
+            {
+                ImGui.BeginTooltip();
+                ImGui.TextUnformatted(_bridgeLoader.DetailMessage);
+                ImGui.EndTooltip();
+            }
             return;
         }
 
@@ -950,6 +1100,17 @@ public sealed class Plugin : IDalamudPlugin
         Vector4 red   = new(1.00f, 0.42f, 0.35f, 1f);
 
         ImGui.TextColored(green, $"● v{ver / 10000}.{(ver / 100) % 100}.{ver % 100}");
+        if (_bridgeLoader.HasLegacyManualBridge)
+        {
+            ImGui.SameLine(0, 4);
+            ImGui.TextColored(amber, "[Manual]");
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.BeginTooltip();
+                ImGui.TextUnformatted(_bridgeLoader.DetailMessage);
+                ImGui.EndTooltip();
+            }
+        }
         ImGui.SameLine(); ImGui.TextDisabled("|"); ImGui.SameLine();
 
         // Compact 4-shader badges (click amber badge to 1-click enable!)
@@ -971,6 +1132,19 @@ public sealed class Plugin : IDalamudPlugin
         DrawCompactShaderBadge("Color",
             _colorStatus == ColorConnectionStatus.ConnectedAndEnabled ? 2 : (_colorStatus == ColorConnectionStatus.ShaderDisabled ? 1 : 0),
             "Helesthetic_ColorStudio.fx (Channel 2)", green, amber, red, () => _colorEnableReqSeq++);
+
+        bool anyMissingShader = _ssgiStatus == ShaderConnectionStatus.ShaderNotInstalled
+                             || _lightStatus == ShaderConnectionStatus.ShaderNotInstalled
+                             || _opticsStatus == ColorConnectionStatus.ShaderNotFound
+                             || _colorStatus == ColorConnectionStatus.ShaderNotFound;
+        if (anyMissingShader && _shaderInstaller.HasBundledShaders && _workspaceMode != 3)
+        {
+            ImGui.SameLine(0, 10);
+            if (ImGui.SmallButton("Install Shaders"))
+                _workspaceMode = 3;
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Open Settings → Guided Shader Setup to install the missing core .fx shaders.");
+        }
     }
 
     private static void DrawCompactShaderBadge(
@@ -998,15 +1172,17 @@ public sealed class Plugin : IDalamudPlugin
     {
         try
         {
-            var invalid = Path.GetInvalidFileNameChars();
-            string safe = new(rawName.Trim().Select(c => invalid.Contains(c) ? '_' : c).ToArray());
-            if (string.IsNullOrWhiteSpace(safe)) safe = "Helesthetic_Scene";
+            string safe = SafeShellHelper.SanitizePresetName(rawName, "Helesthetic_Scene");
+            if (!SafeShellHelper.TryResolveContainedPath(_scenePresetDir, $"{safe}.json", out string path))
+            {
+                _sceneToast = "Invalid scene preset name.";
+                return;
+            }
             if (!_cam.TryGetSubjectTransform(_studioState.SpawnAnchorMode, _targetManager, _objectTable, out var cPos, out var cFwd))
             {
                 cPos = Vector3.Zero;
                 cFwd = Vector3.UnitZ;
             }
-            string path = Path.Combine(_scenePresetDir, $"{safe}.json");
             FullScenePresetDto.SaveToFile(path, _studioState, _ssgiState, _colorState, cPos, cFwd);
             RefreshScenePresetList();
             _sceneToast = $"Saved full scene: {safe}.json";

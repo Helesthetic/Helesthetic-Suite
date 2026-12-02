@@ -766,14 +766,19 @@ public sealed class StudioState
         }
     }
 
+    private static readonly JsonSerializerSettings PresetReadSettings = new()
+    {
+        MaxDepth = 32,
+    };
+
     public bool LoadPresetFromFile(string filePath, Vector3 subjectChestWorld, Vector3 subjectForward, SsgiState? ssgiTarget = null)
     {
         try
         {
-            if (!File.Exists(filePath))
+            if (!SafeShellHelper.TryReadBoundedText(filePath, SafeShellHelper.MaxPresetJsonBytes, out string json))
                 return false;
 
-            var dto = JsonConvert.DeserializeObject<StudioPresetDto>(File.ReadAllText(filePath));
+            var dto = JsonConvert.DeserializeObject<StudioPresetDto>(json, PresetReadSettings);
             if (dto == null)
                 return false;
 

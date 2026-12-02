@@ -168,21 +168,21 @@ public enum ShaderConnectionStatus
 
 public sealed class BridgeIpc : IDisposable
 {
-    public const uint MagicValue = 0x48534C35u; // 'HSL5'
-    public const uint VersionValue = 5u;
+    public const uint MagicValue = 0x48534C36u; // 'HSL6'
+    public const uint VersionValue = 6u;
     public const int MaxLights = 20;
     public const int MaxShadowSlots = 8;
-    public const string MapName = @"Local\HelestheticStudioIPC_v5";
+    public static string MapName { get; } = $@"Local\HelestheticStudioIPC_v6_{Environment.ProcessId}";
 
-    public const uint StatusMagicValue = 0x48535331u; // 'HSS1'
-    public const uint StatusVersionValue = 1u;
-    public const string StatusMapName = @"Local\HelestheticStudioStatus_v1";
+    public const uint StatusMagicValue = 0x48535332u; // 'HSS2'
+    public const uint StatusVersionValue = 2u;
+    public static string StatusMapName { get; } = $@"Local\HelestheticStudioStatus_v2_{Environment.ProcessId}";
 
     private readonly MemoryMappedFile? _mmf;
     private readonly MemoryMappedViewAccessor? _view;
     private readonly MemoryMappedFile? _statusMmf;
     private readonly MemoryMappedViewAccessor? _statusView;
-    private uint _sequence;
+    private uint _sequence; // Always even when idle; odd during seqlock write
     private uint _lastBridgeHeartbeat;
     private int _bridgeStaleTicks = 999;
     public uint BridgeVersion { get; private set; }
@@ -231,7 +231,17 @@ public sealed class BridgeIpc : IDisposable
         if (_statusView == null)
             return ShaderConnectionStatus.BridgeNotInstalled;
 
-        _statusView.Read(0, out HSBridgeStatusV1 st);
+        HSBridgeStatusV1 st;
+        try
+        {
+            _statusView.Read(0, out st);
+        }
+        catch
+        {
+            BridgeVersion = 0;
+            return ShaderConnectionStatus.BridgeNotInstalled;
+        }
+
         if (st.Magic != StatusMagicValue || st.Version != StatusVersionValue)
             return ShaderConnectionStatus.BridgeNotInstalled;
 
@@ -265,13 +275,31 @@ public sealed class BridgeIpc : IDisposable
         return ShaderConnectionStatus.ShaderEnabled;
     }
 
-    public void Publish(ref HSBridgeDataV4 data)
+    private void WriteSeqlock(ref HSBridgeDataV4 data)
     {
         if (_view == null) return;
+        uint oddSeq = _sequence + 1u;
+        uint evenSeq = _sequence + 2u;
+        _sequence = evenSeq;
+
         data.Magic = MagicValue;
         data.Version = VersionValue;
-        data.Sequence = ++_sequence;
-        _view.Write(0, ref data);
+        data.Sequence = oddSeq;
+
+        try
+        {
+            _view.Write(8, oddSeq);
+            Thread.MemoryBarrier();
+            _view.Write(0, ref data);
+            Thread.MemoryBarrier();
+            _view.Write(8, evenSeq);
+        }
+        catch { }
+    }
+
+    public void Publish(ref HSBridgeDataV4 data)
+    {
+        WriteSeqlock(ref data);
     }
 
     public void PublishStandby(uint requestEnableSeq = 0)
@@ -279,15 +307,12 @@ public sealed class BridgeIpc : IDisposable
         if (_view == null) return;
         var standby = new HSBridgeDataV4
         {
-            Magic = MagicValue,
-            Version = VersionValue,
-            Sequence = ++_sequence,
             Active = 2,
             SelectedLightIdx = -1,
             LightCount = 0,
             RequestEnableSeq = requestEnableSeq,
         };
-        _view.Write(0, ref standby);
+        WriteSeqlock(ref standby);
     }
 
     public void PublishInactive()
@@ -295,14 +320,11 @@ public sealed class BridgeIpc : IDisposable
         if (_view == null) return;
         var empty = new HSBridgeDataV4
         {
-            Magic = MagicValue,
-            Version = VersionValue,
-            Sequence = ++_sequence,
             Active = 0,
             SelectedLightIdx = -1,
             LightCount = 0,
         };
-        _view.Write(0, ref empty);
+        WriteSeqlock(ref empty);
     }
 
     public void Dispose()

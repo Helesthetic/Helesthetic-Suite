@@ -32,9 +32,9 @@ public sealed class IesProfileManager : IDisposable
 {
     public const int MaxSlots = 4;
     public const int SampleCount = 32;
-    private const uint IpcMagic = 0x48494553u;
-    private const uint IpcVersion = 1u;
-    private const string IpcName = @"Local\HelestheticIesIPC_v1";
+    private const uint IpcMagic = 0x48494532u; // 'HIE2'
+    private const uint IpcVersion = 2u;
+    private static readonly string IpcName = $@"Local\HelestheticIesIPC_v2_{Environment.ProcessId}";
 
     public string IesDirectory { get; }
     public List<IesProfileEntry> Profiles { get; } = [];
@@ -42,7 +42,7 @@ public sealed class IesProfileManager : IDisposable
     private readonly MemoryMappedFile? _mmf;
     private readonly MemoryMappedViewAccessor? _accessor;
     private readonly string[] _slotProfileIds = new string[MaxSlots];
-    private uint _sequence = 1;
+    private uint _sequence; // Always even when idle; odd during seqlock write
     private bool _dirty = true;
     private bool _disposed;
 
@@ -57,7 +57,13 @@ public sealed class IesProfileManager : IDisposable
             _mmf = MemoryMappedFile.CreateOrOpen(IpcName, size, MemoryMappedFileAccess.ReadWrite);
             _accessor = _mmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.Write);
         }
-        catch { }
+        catch
+        {
+            try { _accessor?.Dispose(); } catch { }
+            try { _mmf?.Dispose(); } catch { }
+            _accessor = null;
+            _mmf = null;
+        }
 
         RefreshProfiles();
     }
@@ -156,11 +162,15 @@ public sealed class IesProfileManager : IDisposable
 
         unsafe
         {
+            uint oddSeq = _sequence + 1u;
+            uint evenSeq = _sequence + 2u;
+            _sequence = evenSeq;
+
             var data = new HSIesDataV1
             {
                 Magic = IpcMagic,
                 Version = IpcVersion,
-                Sequence = ++_sequence,
+                Sequence = oddSeq,
                 ActiveMask = (uint)((1 << Math.Min(usedIds.Count, MaxSlots)) - 1),
             };
 
@@ -168,10 +178,21 @@ public sealed class IesProfileManager : IDisposable
             {
                 var prof = GetProfileOrDefault(_slotProfileIds[s]);
                 for (int k = 0; k < SampleCount; k++)
-                    data.Lut[s * SampleCount + k] = Math.Clamp(prof.PolarLut32[k], 0f, 1f);
+                {
+                    float v = prof.PolarLut32[k];
+                    data.Lut[s * SampleCount + k] = float.IsFinite(v) ? Math.Clamp(v, 0f, 1f) : 0f;
+                }
             }
 
-            _accessor.Write(0, ref data);
+            try
+            {
+                _accessor.Write(8, oddSeq);
+                Thread.MemoryBarrier();
+                _accessor.Write(0, ref data);
+                Thread.MemoryBarrier();
+                _accessor.Write(8, evenSeq);
+            }
+            catch { }
         }
     }
 
@@ -255,10 +276,12 @@ public sealed class IesProfileManager : IDisposable
         polarLut32 = new float[SampleCount];
         try
         {
-            string[] lines = File.ReadAllLines(filePath);
+            if (!SafeShellHelper.TryReadBoundedLines(filePath, SafeShellHelper.MaxIesFileBytes, SafeShellHelper.MaxIesFileLines, out var lines))
+                return false;
+
             int tiltLine = -1;
             string tiltValue = string.Empty;
-            for (int i = 0; i < lines.Length; i++)
+            for (int i = 0; i < lines.Count; i++)
             {
                 string trimmed = lines[i].Trim();
                 if (trimmed.StartsWith("TILT=", StringComparison.OrdinalIgnoreCase))
@@ -270,16 +293,21 @@ public sealed class IesProfileManager : IDisposable
             }
             if (tiltLine < 0) return false;
 
-            // Collect all numeric tokens after TILT= line
+            // Collect all finite numeric tokens after TILT= line
             var tokens = new List<float>(512);
             char[] seps = [' ', '\t', ',', ';'];
-            for (int i = tiltLine + 1; i < lines.Length; i++)
+            const int MaxTokens = 1_200_000;
+            for (int i = tiltLine + 1; i < lines.Count; i++)
             {
                 var parts = lines[i].Split(seps, StringSplitOptions.RemoveEmptyEntries);
                 foreach (var part in parts)
                 {
                     if (float.TryParse(part, NumberStyles.Float, CultureInfo.InvariantCulture, out float val))
+                    {
+                        if (!float.IsFinite(val)) return false;
+                        if (tokens.Count >= MaxTokens) return false;
                         tokens.Add(val);
+                    }
                 }
             }
 
@@ -304,14 +332,23 @@ public sealed class IesProfileManager : IDisposable
             if (cursor + numV + numH + numV * numH > tokens.Count) return false;
 
             var vAngles = new float[numV];
-            for (int v = 0; v < numV; v++) vAngles[v] = tokens[cursor++];
+            for (int v = 0; v < numV; v++)
+            {
+                float ang = tokens[cursor++];
+                if (!float.IsFinite(ang)) return false;
+                vAngles[v] = ang;
+            }
             cursor += numH; // Skip hAngles (we average azimuthally for smooth radial photometric profile)
 
             var avgCandela = new float[numV];
             for (int h = 0; h < numH; h++)
             {
                 for (int v = 0; v < numV; v++)
-                    avgCandela[v] += MathF.Max(0f, tokens[cursor++]);
+                {
+                    float c = tokens[cursor++];
+                    if (float.IsFinite(c) && c > 0f)
+                        avgCandela[v] += c;
+                }
             }
             for (int v = 0; v < numV; v++)
                 avgCandela[v] /= numH;
@@ -335,13 +372,14 @@ public sealed class IesProfileManager : IDisposable
                     float t = (a1 - a0) > 1e-4f ? Math.Clamp((deg - a0) / (a1 - a0), 0f, 1f) : 0f;
                     val = avgCandela[idx] * (1f - t) + avgCandela[idx + 1] * t;
                 }
+                if (!float.IsFinite(val) || val < 0f) val = 0f;
                 polarLut32[i] = val;
                 if (val > maxC) maxC = val;
             }
 
-            if (maxC <= 1e-5f) return false;
+            if (!float.IsFinite(maxC) || maxC <= 1e-5f) return false;
             for (int i = 0; i < SampleCount; i++)
-                polarLut32[i] /= maxC;
+                polarLut32[i] = Math.Clamp(polarLut32[i] / maxC, 0f, 1f);
 
             return true;
         }

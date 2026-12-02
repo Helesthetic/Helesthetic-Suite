@@ -10,7 +10,7 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <AssemblyTitle>HelestheticStudio</AssemblyTitle>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
@@ -46,6 +46,26 @@
 
   <ItemGroup>
     <None Update="HelestheticStudio.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\Bridge\out\HelestheticStudioBridge.addon64" Condition="Exists('..\Bridge\out\HelestheticStudioBridge.addon64')">
+      <Link>HelestheticStudioBridge.addon64</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\Shaders\Helesthetic_StudioLight.fx" Condition="Exists('..\Shaders\Helesthetic_StudioLight.fx')">
+      <Link>BundledShaders\Helesthetic_StudioLight.fx</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\Shaders\Helesthetic_SSGI_Studio.fx" Condition="Exists('..\Shaders\Helesthetic_SSGI_Studio.fx')">
+      <Link>BundledShaders\Helesthetic_SSGI_Studio.fx</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\Shaders\Helesthetic_ColorStudio.fx" Condition="Exists('..\Shaders\Helesthetic_ColorStudio.fx')">
+      <Link>BundledShaders\Helesthetic_ColorStudio.fx</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\Shaders\Helesthetic_OpticsDOF.fx" Condition="Exists('..\Shaders\Helesthetic_OpticsDOF.fx')">
+      <Link>BundledShaders\Helesthetic_OpticsDOF.fx</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

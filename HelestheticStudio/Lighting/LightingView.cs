@@ -909,12 +909,7 @@ public sealed class LightingView
 
         if (ImGui.Button("Open IES Folder"))
         {
-            try
-            {
-                Directory.CreateDirectory(_iesManager.IesDirectory);
-                Process.Start(new ProcessStartInfo("explorer.exe", _iesManager.IesDirectory) { UseShellExecute = true });
-            }
-            catch { }
+            SafeShellHelper.TryOpenDirectory(_iesManager.IesDirectory, createIfMissing: true, out _);
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Drop any standard IESNA LM-63 (.ies) file into this folder, then click Refresh .IES!");
@@ -1311,10 +1306,10 @@ public sealed class LightingView
         ImGui.BeginDisabled(!canSave);
         if (ImGui.Button("Save Preset"))
         {
-            var safe = string.Concat(_newPresetName.Trim().Split(Path.GetInvalidFileNameChars()));
-            if (!string.IsNullOrWhiteSpace(safe) && _cam.TryGetSubjectTransform(_studio.SpawnAnchorMode, _targetManager, _objectTable, out var cPos, out var cFwd))
+            string safe = SafeShellHelper.SanitizePresetName(_newPresetName, "Helesthetic_Light");
+            if (SafeShellHelper.TryResolveContainedPath(_presetDir, safe + ".json", out string path) &&
+                _cam.TryGetSubjectTransform(_studio.SpawnAnchorMode, _targetManager, _objectTable, out var cPos, out var cFwd))
             {
-                var path = Path.Combine(_presetDir, safe + ".json");
                 if (_studio.SavePresetToFile(path, cPos, cFwd, _ssgi.Settings))
                 {
                     _newPresetName = string.Empty;
@@ -1332,8 +1327,8 @@ public sealed class LightingView
         ImGui.SameLine();
         if (ImGui.Button("Open Folder"))
         {
-            try { Directory.CreateDirectory(_presetDir); Process.Start(new ProcessStartInfo("explorer.exe", _presetDir) { UseShellExecute = true }); }
-            catch { }
+            if (!SafeShellHelper.TryOpenDirectory(_presetDir, createIfMissing: true, out string err))
+                _presetStatus = $"Could not open folder: {err}";
         }
 
         ImGui.Spacing();

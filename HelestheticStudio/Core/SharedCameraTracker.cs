@@ -169,21 +169,30 @@ public sealed unsafe class SharedCameraTracker
         return true;
     }
 
+    private static bool IsFiniteVec3(Vector3 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+    private static bool IsFiniteQuat(Quaternion q) =>
+        float.IsFinite(q.X) && float.IsFinite(q.Y) && float.IsFinite(q.Z) && float.IsFinite(q.W);
+
     private static Vector3 GetVisualForward(IGameObject actor)
     {
-        if (actor.Address != nint.Zero)
+        if (actor.IsValid() && actor.Address != nint.Zero)
         {
             var csObj = (CSGameObject*)actor.Address;
-            var drawObj = csObj->DrawObject;
-            if (drawObj != null)
+            if (csObj != null && csObj->IsReadyToDraw())
             {
-                Vector3 fwd = Vector3.Transform(Vector3.UnitZ, drawObj->Rotation);
-                fwd.Y = 0f;
-                if (fwd.LengthSquared() > 1e-4f && float.IsFinite(fwd.X) && float.IsFinite(fwd.Z))
-                    return Vector3.Normalize(fwd);
+                var drawObj = csObj->DrawObject;
+                if (drawObj != null && IsFiniteQuat(drawObj->Rotation))
+                {
+                    Vector3 fwd = Vector3.Transform(Vector3.UnitZ, drawObj->Rotation);
+                    fwd.Y = 0f;
+                    if (fwd.LengthSquared() > 1e-4f && float.IsFinite(fwd.X) && float.IsFinite(fwd.Z))
+                        return Vector3.Normalize(fwd);
+                }
             }
         }
-        float rot = actor.Rotation;
+        float rot = float.IsFinite(actor.Rotation) ? actor.Rotation : 0f;
         return new Vector3(MathF.Sin(rot), 0f, MathF.Cos(rot));
     }
 
@@ -257,12 +266,13 @@ public sealed unsafe class SharedCameraTracker
     private static bool TryGetDrawObjectWorldPos(IGameObject actor, out Vector3 worldPos)
     {
         worldPos = Vector3.Zero;
-        if (actor.Address == nint.Zero) return false;
+        if (!actor.IsValid() || actor.Address == nint.Zero) return false;
         var csObj = (CSGameObject*)actor.Address;
+        if (csObj == null || !csObj->IsReadyToDraw()) return false;
         var drawObj = csObj->DrawObject;
         if (drawObj == null) return false;
         Vector3 p = drawObj->Position;
-        if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) return false;
+        if (!IsFiniteVec3(p)) return false;
         worldPos = p;
         return true;
     }
@@ -275,23 +285,29 @@ public sealed unsafe class SharedCameraTracker
     private static bool TryGetLiveHeadBoneWorldPos(IGameObject actor, out Vector3 worldHead)
     {
         worldHead = Vector3.Zero;
-        if (actor.Address == nint.Zero) return false;
+        if (!actor.IsValid() || actor.Address == nint.Zero) return false;
 
         try
         {
             var csObj = (CSGameObject*)actor.Address;
+            if (csObj == null || !csObj->IsReadyToDraw())
+                return false;
+
             var drawObj = csObj->DrawObject;
             if (drawObj == null || drawObj->GetObjectType() != ObjectType.CharacterBase)
                 return false;
 
             var charBase = (CharacterBase*)drawObj;
             var skel = charBase->Skeleton;
-            if (skel == null || skel->PartialSkeletons == null || skel->PartialSkeletonCount == 0)
+            if (skel == null || skel->PartialSkeletons == null ||
+                skel->PartialSkeletonCount <= 0 || skel->PartialSkeletonCount > 64)
                 return false;
 
             Vector3 basePos = charBase->Position;
             Quaternion baseRot = charBase->Rotation;
             Vector3 baseScale = charBase->Scale;
+            if (!IsFiniteVec3(basePos) || !IsFiniteQuat(baseRot) || !IsFiniteVec3(baseScale))
+                return false;
 
             int partialCount = Math.Min((int)skel->PartialSkeletonCount, 4);
             bool foundNeck = false;
@@ -301,29 +317,40 @@ public sealed unsafe class SharedCameraTracker
             {
                 var partial = &skel->PartialSkeletons[p];
                 var poses = partial->HavokPoses;
-                if (poses.Length == 0) continue;
+                if (poses.Length <= 0) continue;
 
                 ulong poseAddr = poses[0];
-                if (poseAddr == 0) continue;
+                if (poseAddr < 0x10000UL) continue;
 
                 var pose = (hkaPose*)poseAddr;
                 var hkaSkel = pose->Skeleton;
                 if (hkaSkel == null) continue;
 
-                int count = Math.Min(hkaSkel->Bones.Length, pose->ModelPose.Length);
-                if (count <= 0 || count > 512) continue;
+                if (hkaSkel->Bones.Data == null || pose->ModelPose.Data == null)
+                    continue;
+
+                int bonesLen = hkaSkel->Bones.Length;
+                int poseLen = pose->ModelPose.Length;
+                if (bonesLen <= 0 || poseLen <= 0 || bonesLen > 1024 || poseLen > 1024)
+                    continue;
+
+                int count = Math.Min(Math.Min(bonesLen, poseLen), 512);
 
                 for (int b = 0; b < count; b++)
                 {
-                    string? boneName = hkaSkel->Bones[b].Name.String;
+                    var namePtr = hkaSkel->Bones[b].Name;
+                    if (((nuint)namePtr.StringAndFlag & ~(nuint)1) < 0x10000) continue;
+                    string? boneName = namePtr.String;
                     if (string.IsNullOrEmpty(boneName)) continue;
 
                     if (string.Equals(boneName, "j_kao", StringComparison.Ordinal))
                     {
                         var t = pose->ModelPose[b].Translation;
+                        if (!float.IsFinite(t.X) || !float.IsFinite(t.Y) || !float.IsFinite(t.Z))
+                            continue;
                         Vector3 localPos = new(t.X, t.Y + 0.05f, t.Z); // Center of face/eyes
                         Vector3 world = basePos + Vector3.Transform(localPos * baseScale, baseRot);
-                        if (float.IsFinite(world.X) && float.IsFinite(world.Y) && float.IsFinite(world.Z))
+                        if (IsFiniteVec3(world))
                         {
                             worldHead = world;
                             return true;
@@ -332,6 +359,8 @@ public sealed unsafe class SharedCameraTracker
                     else if (!foundNeck && string.Equals(boneName, "j_kubi", StringComparison.Ordinal))
                     {
                         var t = pose->ModelPose[b].Translation;
+                        if (!float.IsFinite(t.X) || !float.IsFinite(t.Y) || !float.IsFinite(t.Z))
+                            continue;
                         neckLocal = new Vector3(t.X, t.Y + 0.12f, t.Z);
                         foundNeck = true;
                     }
@@ -341,7 +370,7 @@ public sealed unsafe class SharedCameraTracker
             if (foundNeck)
             {
                 Vector3 world = basePos + Vector3.Transform(neckLocal * baseScale, baseRot);
-                if (float.IsFinite(world.X) && float.IsFinite(world.Y) && float.IsFinite(world.Z))
+                if (IsFiniteVec3(world))
                 {
                     worldHead = world;
                     return true;
@@ -350,7 +379,7 @@ public sealed unsafe class SharedCameraTracker
         }
         catch
         {
-            // Fall back cleanly if skeleton is mid-reload
+            // Fall back cleanly on managed exceptions if skeleton is mid-reload
         }
 
         return false;
@@ -370,7 +399,13 @@ public sealed unsafe class SharedCameraTracker
         var renderCam = sceneCam->RenderCamera;
         Vector3 scenePos = sceneCam->Position;
         Vector3 sceneLook = sceneCam->LookAtVector;
-        NearPlane = renderCam->NearPlane > 0.001f ? renderCam->NearPlane : 0.1f;
+        float rawNear = renderCam->NearPlane;
+        NearPlane = (float.IsFinite(rawNear) && rawNear > 0.001f) ? rawNear : 0.1f;
+
+        float safeRenderFov = float.IsFinite(renderCam->FoV) ? Math.Clamp(renderCam->FoV, 0.15f, 2.4f) : 0.785398f;
+        float safeRenderAspect = (float.IsFinite(renderCam->AspectRatio) && renderCam->AspectRatio > 0.1f)
+            ? Math.Clamp(renderCam->AspectRatio, 0.25f, 8.0f)
+            : (16f / 9f);
 
         bool extracted = false;
 
@@ -417,8 +452,8 @@ public sealed unsafe class SharedCameraTracker
                 CamRight = vRight;
                 CamUp = vUp;
                 CamForward = vFwd;
-                FovRad = Math.Clamp(renderCam->FoV, 0.15f, 2.4f);
-                Aspect = renderCam->AspectRatio > 0.1f ? renderCam->AspectRatio : (16f / 9f);
+                FovRad = safeRenderFov;
+                Aspect = safeRenderAspect;
                 BasisSource = "SceneV";
                 extracted = true;
             }
@@ -426,12 +461,13 @@ public sealed unsafe class SharedCameraTracker
 
         if (!extracted)
         {
+            if (!IsFiniteVec3(scenePos) || !IsFiniteVec3(sceneLook)) return false;
             var diff = sceneLook - scenePos;
             if (diff.LengthSquared() < 1e-6f) return false;
 
             var fwd = Vector3.Normalize(diff);
             Vector3 rawUp = sceneCam->Vector_1;
-            if (rawUp.LengthSquared() < 1e-4f) rawUp = Vector3.UnitY;
+            if (!IsFiniteVec3(rawUp) || rawUp.LengthSquared() < 1e-4f) rawUp = Vector3.UnitY;
             rawUp = Vector3.Normalize(rawUp);
 
             var right = Vector3.Cross(fwd, rawUp);
@@ -444,18 +480,19 @@ public sealed unsafe class SharedCameraTracker
             CamForward = fwd;
             CamRight = right;
             CamUp = up;
-            FovRad = Math.Clamp(renderCam->FoV, 0.15f, 2.4f);
-            Aspect = renderCam->AspectRatio > 0.1f ? renderCam->AspectRatio : (16f / 9f);
+            FovRad = safeRenderFov;
+            Aspect = safeRenderAspect;
             BasisSource = "LookAt";
         }
 
-        CamLookAt = (sceneLook - CamPos).LengthSquared() > 1e-4f
+        CamLookAt = (IsFiniteVec3(sceneLook) && (sceneLook - CamPos).LengthSquared() > 1e-4f)
             ? sceneLook
             : (CamPos + CamForward * 3.0f);
 
         float upProj = Vector3.Dot(Vector3.UnitY, CamUp);
         float rightProj = Vector3.Dot(Vector3.UnitY, CamRight);
-        RollDeg = MathF.Atan2(rightProj, upProj) * (180f / MathF.PI);
+        float rollDeg = MathF.Atan2(rightProj, upProj) * (180f / MathF.PI);
+        RollDeg = float.IsFinite(rollDeg) ? rollDeg : 0f;
 
         return true;
     }
