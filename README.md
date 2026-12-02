@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="images/icon.png" alt="Helesthetic Studio Logo" width="96" height="96">
+</p>
+
 # Helesthetic Studio — FFXIV All-in-One Virtual Photography Ecosystem (`v1.0.1`)
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
