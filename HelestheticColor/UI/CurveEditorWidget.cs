@@ -27,7 +27,7 @@ public sealed class CurveEditorWidget
         var activePoints = GetPoints(look, activeChannel);
 
         Vector2 origin = ImGui.GetCursorScreenPos();
-        Vector2 size = new(width, height);
+        Vector2 size = new(MathF.Max(32f, width), MathF.Max(32f, height));
         Vector2 maxPos = origin + size;
 
         ImGui.InvisibleButton("##helesthetic_curve_canvas", size);

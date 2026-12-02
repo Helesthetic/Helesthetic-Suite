@@ -52,6 +52,7 @@ public sealed class StarterLookRecipe
             CameraProfileId = cam.Id,
             Camera = cam.Clone(),
             ProfileStrength = cam.DefaultStrength,
+            Optics = OpticsPresetCatalog.GetDefaultForCamera(cam.Id),
 
             Temperature = Temp,
             Tint = Tint,

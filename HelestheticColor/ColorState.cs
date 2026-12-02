@@ -8,10 +8,11 @@ public sealed class ColorGradingSnapshot
     public string ActiveStarterLook { get; set; } = "None";
     public float MasterStrength { get; set; } = 1.0f;
 
-    // Stage 1: Camera ISP
+    // Stage 1: Camera ISP & Matched Lens Optics (DoF)
     public string CameraProfileId { get; set; } = "neutral_bypass";
     public CameraProfile Camera { get; set; } = new();
     public float ProfileStrength { get; set; } = 0.0f;
+    public OpticsDofSettings Optics { get; set; } = new();
 
     // Stage 2: Primary & Clarity
     public float Temperature { get; set; } = 0.0f;
@@ -77,6 +78,12 @@ public sealed class ColorState
     // Default OFF on startup as requested: accessible outside GPose, user explicitly toggles Enable/Disable
     public bool GradingEnabled { get; set; } = false;
     public bool RestrictToGposeOnly { get; set; } = false;
+
+    // Independent Lens & DoF controls (default OFF & GPose-Only for 0% FPS hit in Gameplay!)
+    public bool DoFEnabled { get; set; } = false;
+    public bool DoFGposeOnly { get; set; } = true;
+    public bool AutoSyncLensWithCamera { get; set; } = false;
+    public int DoFDebugMode { get; set; } = 0; // 0=Off, 1=CoC Map, 2=AF Reticle, 3=Focus Peaking
 
     // Live diagnostics (not part of preset look)
     public int SplitMode { get; set; } = 0;      // 0=Off, 1=Vertical, 2=Horizontal, 3=Diagonal
@@ -159,6 +166,15 @@ public sealed class ColorState
         Current.CameraProfileId = profile.Id;
         Current.Camera = profile.Clone();
         Current.ProfileStrength = profile.DefaultStrength;
+        if (AutoSyncLensWithCamera)
+            OpticsPresetCatalog.ApplyLensToExisting(Current.Optics, profile.Id);
+        ViewingSnapshotB = false;
+    }
+
+    public void ResetOpticsToCurrentCamera()
+    {
+        PushUndo();
+        OpticsPresetCatalog.ApplyLensToExisting(Current.Optics, Current.CameraProfileId);
         ViewingSnapshotB = false;
     }
 
@@ -203,6 +219,8 @@ public sealed class ColorState
         if (s.Camera == null) s.Camera = new CameraProfile();
         if (s.Camera.CalibBands == null || s.Camera.CalibBands.Length != 6)
             s.Camera.CalibBands = new Vector3[6];
+        if (s.Optics == null)
+            s.Optics = OpticsPresetCatalog.GetDefaultForCamera(s.CameraProfileId ?? "neutral_bypass");
         if (s.UserHSL == null || s.UserHSL.Length != 6)
             s.UserHSL = new Vector3[6];
         if (s.MasterCurve == null || s.MasterCurve.Count < 2) s.MasterCurve = SplineMath.CreateIdentityPoints();

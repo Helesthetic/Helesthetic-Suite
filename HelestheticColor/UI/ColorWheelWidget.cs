@@ -12,6 +12,7 @@ public static class ColorWheelWidget
     public static bool Draw(string id, string label, ref Vector3 color, float radius, Action? onBeforeEdit = null)
     {
         bool changed = false;
+        radius = MathF.Max(16f, radius);
         float diameter = radius * 2f;
 
         ImGui.BeginGroup();

@@ -1,0 +1,633 @@
+// ============================================================================
+//  Helesthetic_OpticsDOF.fx  (v1.0.0)
+//  Pure Plugin-Driven Physically-Based Camera Optics & Depth of Field Renderer
+//  for FFXIV — 100% Controlled by HelestheticColor Dalamud Plugin (/hcolor)
+//  via HelestheticStudioBridge.addon64 v1.4.0+ (Channel 3: HelestheticOpticsIPC_v1)
+//
+//  Features (Zero UI Sliders, Zero External Textures):
+//    - Half-Resolution 2-Layer Near/Far Bokeh Gather + Full-Res Sharp Composite
+//    - 2-Pass Separable Foreground-Only CoC Dilation (bleed-free foreground blur)
+//    - Karis-Weighted Linear Prefilter + 4-Tap Bilinear Tent Post-Filter
+//    - Real Camera Sensor Width (53.7mm Medium Format / 36mm FF / 23.5mm APS-C)
+//      + Live GPose FOV-to-FocalLength Sync + 3D Target Face/Eye-AF Tracking
+//    - Aperture Blades & Curvature, Anamorphic Oval Bokeh, Cat-Eye Vignetting,
+//      Spherical Aberration Edge Ring, Energy-Preserving LoCA, Focus Peaking
+//    - Zero-cost passthrough outside GPose or when disabled in /hcolor!
+//
+//  Recommended ReShade Pipeline Placement:
+//    FFKeepUI -> SSGI/GTAO -> StudioLight -> Fog/GodRays -> [Helesthetic_OpticsDOF]
+//    -> Soft_Glow -> Helesthetic_HDRBloom -> [Helesthetic_ColorStudio]
+//    -> Helesthetic_AA -> Helesthetic_FinishingSuite -> FFRestoreUI
+// ============================================================================
+
+#include "ReShade.fxh"
+
+uniform float frametime < source = "frametime"; >;
+
+// ============================================================================
+//  HIDDEN BRIDGE UNIFORMS (100% Driven by HelestheticStudioBridge v1.4.0+)
+// ============================================================================
+uniform int    HDB_Active   < hidden = true; > = 0;                                // 0 = Passthrough, 1 = Active DoF
+uniform float4 HDB_Lens0    < hidden = true; > = float4(85.0, 2.0, 36.0, 120.0);   // focalLength, fNumber, sensorWidth, farMeters
+uniform float4 HDB_Lens1    < hidden = true; > = float4(0.50, 36.0, 3.0, 6.0);     // blurScale, maxBlur, focusDistance, focusSpeed
+uniform float4 HDB_Focus0   < hidden = true; > = float4(0.50, 0.45, 0.008, 0.0);   // focusPointX, focusPointY, autoFocusRadius, 0
+uniform int4   HDB_FocusInt < hidden = true; > = int4(1, 0, 0, 56);                // autoFocus, autoFocusMode, debugMode, samples
+uniform float4 HDB_Bokeh0   < hidden = true; > = float4(0.0, 0.35, 1.0, 8.0);      // bladeRotDeg, bladeCurve, anamorphicRatio, highlightBoost
+uniform float4 HDB_Bokeh1   < hidden = true; > = float4(0.55, 0.15, 0.25, 0.08);   // highlightThresh, edgeBright, catEye, chromAb
+uniform int4   HDB_BokehInt < hidden = true; > = int4(9, 1, 1, 0);                 // blades, useJitter, enablePostFilter, 0
+
+namespace HelestheticOpticsDOF
+{
+    texture FocusTex { Width = 1; Height = 1; Format = R16F; };
+    sampler sFocus
+    {
+        Texture = FocusTex;
+        MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
+    };
+
+    texture FocusPrevTex { Width = 1; Height = 1; Format = R16F; };
+    sampler sFocusPrev
+    {
+        Texture = FocusPrevTex;
+        MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
+    };
+
+    texture FullCoCTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = R16F; };
+    sampler sFullCoC
+    {
+        Texture = FullCoCTex;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
+    };
+
+    texture HalfColorTex
+    {
+        Width  = BUFFER_WIDTH / 2;
+        Height = BUFFER_HEIGHT / 2;
+        Format = RGBA16F;
+    };
+    sampler sHalfColor
+    {
+        Texture = HalfColorTex;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+    };
+
+    texture FgDilateTempTex
+    {
+        Width  = BUFFER_WIDTH / 4;
+        Height = BUFFER_HEIGHT / 4;
+        Format = R16F;
+    };
+    sampler sFgDilateTemp
+    {
+        Texture = FgDilateTempTex;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+    };
+
+    texture FgDilateTex
+    {
+        Width  = BUFFER_WIDTH / 4;
+        Height = BUFFER_HEIGHT / 4;
+        Format = R16F;
+    };
+    sampler sFgDilate
+    {
+        Texture = FgDilateTex;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+    };
+
+    texture HalfBokehTex
+    {
+        Width  = BUFFER_WIDTH / 2;
+        Height = BUFFER_HEIGHT / 2;
+        Format = RGBA16F;
+    };
+    sampler sHalfBokeh
+    {
+        Texture = HalfBokehTex;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+    };
+
+    texture HalfSmoothTex
+    {
+        Width  = BUFFER_WIDTH / 2;
+        Height = BUFFER_HEIGHT / 2;
+        Format = RGBA16F;
+    };
+    sampler sHalfSmooth
+    {
+        Texture = HalfSmoothTex;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+    };
+
+    static const float3 LUMA_W      = float3(0.2126, 0.7152, 0.0722);
+    static const float  TWO_PI      = 6.28318531;
+    static const float  GOLDEN_ANG  = 2.39996323;
+
+    float3 SRGBToLinear(float3 c)
+    {
+        return pow(max(c, 0.0), 2.2);
+    }
+
+    float3 LinearToSRGB(float3 c)
+    {
+        return pow(max(c, 0.0), 1.0 / 2.2);
+    }
+
+    float GetFocusMeters()
+    {
+        return tex2Dlod(sFocus, float4(0.5, 0.5, 0.0, 0.0)).x;
+    }
+
+    float IGN(float2 pixelPos)
+    {
+        return frac(52.9829189 * frac(dot(pixelPos, float2(0.06711056, 0.00583715))));
+    }
+
+    // ========================================================================
+    //  PASS 1 — AUTOFOCUS (Supports 3D Target-Tracked Screen Point & Manual)
+    // ========================================================================
+    float4 PS_Focus(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1)
+            return float4(max(HDB_Lens1.z, 0.3), 0.0, 0.0, 1.0);
+
+        float farMeters     = max(HDB_Lens0.w, 5.0);
+        float focusDistance = max(HDB_Lens1.z, 0.3);
+        float focusSpeed    = max(HDB_Lens1.w, 0.5);
+        float2 focusPt      = saturate(HDB_Focus0.xy);
+        float afRadius      = clamp(HDB_Focus0.z, 0.001, 0.12);
+        bool  autoFocus     = (HDB_FocusInt.x != 0);
+        int   afMode        = HDB_FocusInt.y;
+
+        float target = focusDistance;
+
+        if (autoFocus)
+        {
+            float2 aspectR = float2(afRadius, afRadius * BUFFER_ASPECT_RATIO);
+
+            float s[9];
+            s[0] = ReShade::GetLinearizedDepth(focusPt);
+            s[1] = ReShade::GetLinearizedDepth(saturate(focusPt + float2( aspectR.x, 0.0)));
+            s[2] = ReShade::GetLinearizedDepth(saturate(focusPt + float2(-aspectR.x, 0.0)));
+            s[3] = ReShade::GetLinearizedDepth(saturate(focusPt + float2(0.0,  aspectR.y)));
+            s[4] = ReShade::GetLinearizedDepth(saturate(focusPt + float2(0.0, -aspectR.y)));
+            s[5] = ReShade::GetLinearizedDepth(saturate(focusPt + aspectR * 0.7071));
+            s[6] = ReShade::GetLinearizedDepth(saturate(focusPt - aspectR * 0.7071));
+            s[7] = ReShade::GetLinearizedDepth(saturate(focusPt + float2( aspectR.x, -aspectR.y) * 0.7071));
+            s[8] = ReShade::GetLinearizedDepth(saturate(focusPt + float2(-aspectR.x,  aspectR.y) * 0.7071));
+
+            float chosenDepth = s[0];
+
+            if (afMode == 0)
+            {
+                // Nearest Subject (locks onto character face/body without slipping to sky)
+                float minD = s[0];
+                [unroll]
+                for (int i = 1; i < 9; i++)
+                {
+                    if (s[i] > 0.0001)
+                        minD = min(minD, s[i]);
+                }
+                chosenDepth = minD;
+            }
+            else if (afMode == 1)
+            {
+                // Center-Weighted Sky-Safe
+                float centerD = s[0];
+                float sumD = centerD * 4.0;
+                float sumW = 4.0;
+                [unroll]
+                for (int i = 1; i < 9; i++)
+                {
+                    float w = exp(-abs(s[i] - centerD) * 25.0);
+                    sumD += s[i] * w;
+                    sumW += w;
+                }
+                chosenDepth = sumD / sumW;
+            }
+            else
+            {
+                // 9-Point Average
+                float sumD = 0.0;
+                [unroll]
+                for (int i = 0; i < 9; i++)
+                    sumD += s[i];
+                chosenDepth = sumD / 9.0;
+            }
+
+            target = max(chosenDepth * farMeters, 0.3);
+        }
+
+        float prev = tex2Dlod(sFocusPrev, float4(0.5, 0.5, 0.0, 0.0)).x;
+        if (prev < 0.05) prev = target;
+
+        float t = autoFocus ? (1.0 - exp(-frametime * 0.001 * focusSpeed)) : 1.0;
+        return float4(lerp(prev, target, t), 0.0, 0.0, 1.0);
+    }
+
+    // ========================================================================
+    //  PASS 2 — FOCUS HISTORY COPY
+    // ========================================================================
+    float4 PS_FocusCopy(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1)
+            discard;
+        return float4(GetFocusMeters(), 0.0, 0.0, 1.0);
+    }
+
+    // ========================================================================
+    //  PASS 3 — FULL-RES SIGNED CIRCLE OF CONFUSION (Thin-Lens Optics)
+    // ========================================================================
+    float4 PS_CoC(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1)
+            discard;
+
+        float focalLength = clamp(HDB_Lens0.x, 12.0, 300.0);
+        float fNumber     = clamp(HDB_Lens0.y, 0.7, 22.0);
+        float sensorWidth = clamp(HDB_Lens0.z, 8.0, 70.0);
+        float farMeters   = max(HDB_Lens0.w, 5.0);
+        float blurScale   = clamp(HDB_Lens1.x, 0.05, 2.0);
+        float maxBlur     = clamp(HDB_Lens1.y, 4.0, 80.0);
+
+        float depth = ReShade::GetLinearizedDepth(uv);
+
+        float f  = focalLength;
+        float S1 = max(GetFocusMeters() * 1000.0, f + 1.0);
+        float S2 = max(depth * farMeters * 1000.0, 50.0);
+
+        float cMM = (f * f) / (fNumber * (S1 - f)) * abs(S2 - S1) / S2;
+        float cPx = min((cMM / sensorWidth) * BUFFER_WIDTH * blurScale, maxBlur);
+        float sgn = (S2 < S1) ? -1.0 : 1.0;
+
+        return float4(cPx * sgn, 0.0, 0.0, 1.0);
+    }
+
+    // ========================================================================
+    //  PASS 4 — HALF-RES KARIS-WEIGHTED LINEAR PREFILTER
+    // ========================================================================
+    float4 PS_Prefilter(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1)
+            discard;
+
+        float2 ht = ReShade::PixelSize * 0.5;
+        float2 uv0 = uv + float2(-ht.x, -ht.y);
+        float2 uv1 = uv + float2( ht.x, -ht.y);
+        float2 uv2 = uv + float2(-ht.x,  ht.y);
+        float2 uv3 = uv + float2( ht.x,  ht.y);
+
+        float3 c0 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv0, 0, 0)).rgb);
+        float3 c1 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv1, 0, 0)).rgb);
+        float3 c2 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv2, 0, 0)).rgb);
+        float3 c3 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv3, 0, 0)).rgb);
+
+        float coc0 = tex2Dlod(sFullCoC, float4(uv0, 0, 0)).x;
+        float coc1 = tex2Dlod(sFullCoC, float4(uv1, 0, 0)).x;
+        float coc2 = tex2Dlod(sFullCoC, float4(uv2, 0, 0)).x;
+        float coc3 = tex2Dlod(sFullCoC, float4(uv3, 0, 0)).x;
+
+        float w0 = 1.0 / (1.0 + max(c0.r, max(c0.g, c0.b)));
+        float w1 = 1.0 / (1.0 + max(c1.r, max(c1.g, c1.b)));
+        float w2 = 1.0 / (1.0 + max(c2.r, max(c2.g, c2.b)));
+        float w3 = 1.0 / (1.0 + max(c3.r, max(c3.g, c3.b)));
+
+        float3 avgColor = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
+
+        float minCoC = min(min(coc0, coc1), min(coc2, coc3));
+        float maxCoC = max(max(coc0, coc1), max(coc2, coc3));
+        float repCoC = (abs(minCoC) > abs(maxCoC)) ? minCoC : maxCoC;
+
+        return float4(avgColor, repCoC);
+    }
+
+    // ========================================================================
+    //  PASS 5a & 5b — SEPARABLE FOREGROUND-ONLY COC DILATION
+    // ========================================================================
+    float4 PS_DilateFgH(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1)
+            discard;
+
+        float maxBlur = clamp(HDB_Lens1.y, 4.0, 80.0);
+        float stepU   = ReShade::PixelSize.x * max(4.0, maxBlur / 10.0);
+
+        float maxFg = 0.0;
+        [unroll]
+        for (int i = -10; i <= 10; i++)
+        {
+            float sCoC = tex2Dlod(sHalfColor, float4(uv.x + (float)i * stepU, uv.y, 0, 0)).a;
+            maxFg = max(maxFg, max(-sCoC, 0.0));
+        }
+
+        return float4(maxFg, 0.0, 0.0, 1.0);
+    }
+
+    float4 PS_DilateFgV(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1)
+            discard;
+
+        float maxBlur = clamp(HDB_Lens1.y, 4.0, 80.0);
+        float stepV   = ReShade::PixelSize.y * max(4.0, maxBlur / 10.0);
+
+        float maxFg = 0.0;
+        [unroll]
+        for (int i = -10; i <= 10; i++)
+        {
+            float sFg = tex2Dlod(sFgDilateTemp, float4(uv.x, uv.y + (float)i * stepV, 0, 0)).x;
+            maxFg = max(maxFg, sFg);
+        }
+
+        return float4(maxFg, 0.0, 0.0, 1.0);
+    }
+
+    // ========================================================================
+    //  PASS 6 — HALF-RES 2-LAYER NEAR/FAR BOKEH GATHER
+    // ========================================================================
+    float4 PS_BokehGather(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1)
+            discard;
+
+        float4 center    = tex2Dlod(sHalfColor, float4(uv, 0, 0));
+        float  centerCoC = center.a;
+        float  cR        = abs(centerCoC);
+        float  fgDilated = tex2Dlod(sFgDilate, float4(uv, 0, 0)).x;
+
+        float searchRadius = max(cR, fgDilated);
+        if (searchRadius < 0.5)
+            return float4(center.rgb, 0.0);
+
+        float maxBlur        = clamp(HDB_Lens1.y, 4.0, 80.0);
+        int   samples        = clamp(HDB_FocusInt.w, 16, 192);
+        float bladeRotRad    = HDB_Bokeh0.x * 0.0174532925;
+        float bladeCurvature = saturate(HDB_Bokeh0.y);
+        float anamorphic     = clamp(HDB_Bokeh0.z, 1.0, 2.5);
+        float hlBoost        = max(HDB_Bokeh0.w, 0.0);
+        float hlThresh       = saturate(HDB_Bokeh1.x);
+        float edgeBright     = saturate(HDB_Bokeh1.y);
+        float catEye         = saturate(HDB_Bokeh1.z);
+        float chromAb        = saturate(HDB_Bokeh1.w);
+        int   blades         = clamp(HDB_BokehInt.x, 0, 12);
+        bool  useJitter      = (HDB_BokehInt.y != 0);
+
+        float centerLuma = dot(center.rgb, LUMA_W);
+        float wc = 1.0 + (hlBoost * smoothstep(hlThresh, 1.0, centerLuma)) / (1.0 + centerLuma * 0.25);
+
+        float3 farAcc  = (centerCoC >= 0.0) ? (center.rgb * wc) : float3(0.0, 0.0, 0.0);
+        float  farW    = (centerCoC >= 0.0) ? wc : 0.0;
+        float3 nearAcc = (centerCoC <  0.0) ? (center.rgb * wc) : float3(0.0, 0.0, 0.0);
+        float  nearW   = (centerCoC <  0.0) ? wc : 0.0;
+        float  nearCov = (centerCoC <  0.0) ? 1.0 : 0.0;
+
+        float2 fromCenterPx = (uv - 0.5) * float2(BUFFER_WIDTH, BUFFER_HEIGHT);
+        float2 dirR = fromCenterPx / max(length(fromCenterPx), 1e-4);
+        float  cat  = saturate(length((uv - 0.5) * 2.0) * 0.7071);
+
+        float noise      = useJitter ? (IGN(pos.xy) * TWO_PI) : 0.0;
+        float seg        = (blades >= 3) ? (TWO_PI / (float)blades) : 0.0;
+        float cosHalfSeg = (blades >= 3) ? cos(seg * 0.5) : 1.0;
+
+        float centerBgCoC = max(centerCoC, 0.0);
+
+        [loop]
+        for (int i = 0; i < samples; i++)
+        {
+            float r = sqrt((i + 0.5) / (float)samples);
+            float theta = (float)i * GOLDEN_ANG + noise;
+
+            float shape = 1.0;
+            if (blades >= 3)
+            {
+                float polyAngle = theta - bladeRotRad;
+                float a = polyAngle - seg * floor(polyAngle / seg) - seg * 0.5;
+                float polyR = cosHalfSeg / max(cos(a), 0.1);
+                shape = lerp(polyR, 1.0, bladeCurvature);
+            }
+
+            float2 o = float2(cos(theta), sin(theta)) * r * shape;
+            o.x /= anamorphic;
+
+            float radComp = dot(o, dirR);
+            o = (o - dirR * radComp) + dirR * radComp * (1.0 - catEye * cat);
+
+            float2 suv = uv + (o * searchRadius) * ReShade::PixelSize;
+
+            float4 s    = tex2Dlod(sHalfColor, float4(suv, 0, 0));
+            float3 sl   = s.rgb;
+            float  sCoC = s.a;
+            float  sAbs = abs(sCoC);
+
+            float distShape  = r * searchRadius;
+            float edge       = lerp(1.0, 0.25 + smoothstep(0.35, 1.0, r) * 1.75, edgeBright);
+            float sampleLuma = dot(sl, LUMA_W);
+            float hl         = 1.0 + (hlBoost * smoothstep(hlThresh, 1.0, sampleLuma)) / (1.0 + sampleLuma * 0.25);
+
+            if (chromAb > 0.001)
+            {
+                float caStrength = chromAb * smoothstep(0.4, 1.0, r) * saturate(sAbs / maxBlur);
+                float3 caTint = (sCoC < 0.0)
+                    ? float3(1.0 + caStrength, 1.0 - caStrength * 0.5, 1.0 + caStrength)
+                    : float3(1.0 - caStrength * 0.5, 1.0 + caStrength, 1.0 - caStrength * 0.25);
+                caTint /= max(dot(caTint, LUMA_W), 1e-4);
+                sl *= caTint;
+            }
+
+            float optWeight = edge * hl;
+
+            if (sCoC >= 0.0)
+            {
+                float wBg = saturate(min(centerBgCoC, sCoC) - distShape + 1.0);
+                float w = wBg * optWeight;
+                farAcc += sl * w;
+                farW += w;
+            }
+            else
+            {
+                float wFg = saturate(sAbs - distShape + 1.0);
+                float w = wFg * optWeight;
+                nearAcc += sl * w;
+                nearW += w;
+                nearCov += wFg;
+            }
+        }
+
+        float3 farColor  = (farW > 1e-5)  ? (farAcc / farW)   : center.rgb;
+        float3 nearColor = (nearW > 1e-5) ? (nearAcc / nearW) : farColor;
+
+        float nearAlpha = saturate((nearCov / (float)(samples + 1)) * 2.0) * saturate(fgDilated / 1.5);
+        float bgFactor  = smoothstep(0.5, 2.0, centerCoC);
+        float3 outColor = (nearW > 1e-5)
+            ? lerp(nearColor, lerp(farColor, nearColor, nearAlpha), bgFactor)
+            : farColor;
+
+        return float4(outColor, nearAlpha);
+    }
+
+    // ========================================================================
+    //  PASS 7 — HALF-RES 4-TAP BILINEAR TENT POST-FILTER
+    // ========================================================================
+    float4 PS_PostFilter(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1)
+            discard;
+
+        float4 center = tex2Dlod(sHalfBokeh, float4(uv, 0, 0));
+        if (HDB_BokehInt.z == 0)
+            return center;
+
+        float2 d  = ReShade::PixelSize;
+        float4 s0 = tex2Dlod(sHalfBokeh, float4(uv + float2(-d.x, -d.y), 0, 0));
+        float4 s1 = tex2Dlod(sHalfBokeh, float4(uv + float2( d.x, -d.y), 0, 0));
+        float4 s2 = tex2Dlod(sHalfBokeh, float4(uv + float2(-d.x,  d.y), 0, 0));
+        float4 s3 = tex2Dlod(sHalfBokeh, float4(uv + float2( d.x,  d.y), 0, 0));
+
+        float4 filtered  = (s0 + s1 + s2 + s3) * 0.25;
+        float  cR        = abs(tex2Dlod(sHalfColor, float4(uv, 0, 0)).a);
+        float  fgDilated = tex2Dlod(sFgDilate, float4(uv, 0, 0)).x;
+        float  smoothAmt = smoothstep(0.75, 2.5, max(cR, fgDilated));
+
+        return lerp(center, filtered, smoothAmt);
+    }
+
+    // ========================================================================
+    //  PASS 8 — FULL-RES COMPOSITE & DIAGNOSTIC OVERLAYS
+    // ========================================================================
+    float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        float3 sharpSRGB = tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb;
+
+        // Zero-cost passthrough outside GPose or when DoF is disabled in /hcolor
+        if (HDB_Active != 1)
+            return float4(sharpSRGB, 1.0);
+
+        float fullCoC = tex2Dlod(sFullCoC, float4(uv, 0, 0)).x;
+        float cR      = abs(fullCoC);
+        float maxBlur = clamp(HDB_Lens1.y, 4.0, 80.0);
+        int   dbgMode = HDB_FocusInt.z;
+
+        // Debug 1: CoC Depth Map (Red = Near, Green = Sharp Focus Plane, Blue = Far)
+        if (dbgMode == 1)
+        {
+            float k = saturate(cR / maxBlur);
+            float3 dbg = (cR < 0.5) ? float3(0.1, 0.85, 0.25)
+                       : (fullCoC < 0.0 ? float3(1.0, 0.2, 0.2) * (0.3 + k) : float3(0.2, 0.45, 1.0) * (0.3 + k));
+            return float4(dbg, 1.0);
+        }
+
+        float4 bokeh    = tex2Dlod(sHalfSmooth, float4(uv, 0, 0));
+        float3 sharpLin = SRGBToLinear(sharpSRGB);
+
+        float bgBlend = smoothstep(0.5, 2.0, fullCoC);
+        float fgBlend = max(bokeh.a, smoothstep(0.5, 2.0, -fullCoC));
+        float blend   = lerp(fgBlend, 1.0, bgBlend);
+
+        float3 finalColor = LinearToSRGB(lerp(sharpLin, bokeh.rgb, blend));
+
+        // Debug 2: AF Point & Target-Lock Reticle Overlay
+        if (dbgMode == 2)
+        {
+            float2 focusPt   = saturate(HDB_Focus0.xy);
+            float  afRadius  = clamp(HDB_Focus0.z, 0.001, 0.12);
+            bool   autoFocus = (HDB_FocusInt.x != 0);
+
+            float2 dPx = abs(uv - focusPt) * float2(BUFFER_WIDTH, BUFFER_HEIGHT);
+            bool crosshair = (dPx.x < 1.5 && dPx.y < 14.0) || (dPx.y < 1.5 && dPx.x < 14.0);
+
+            float2 normDiff = (uv - focusPt) / float2(1.0, BUFFER_ASPECT_RATIO);
+            bool ring = autoFocus && (abs(length(normDiff) - afRadius) < ReShade::PixelSize.x * 1.5);
+
+            if (crosshair || ring)
+                return float4(0.15, 1.0, 0.45, 1.0);
+        }
+
+        // Debug 3: Focus Peaking (highlights sharp in-focus edges in green)
+        if (dbgMode == 3)
+        {
+            float inFocusMask = 1.0 - smoothstep(0.25, 1.25, cR);
+            if (inFocusMask > 0.01)
+            {
+                float2 px = ReShade::PixelSize;
+                float lL = dot(tex2Dlod(ReShade::BackBuffer, float4(uv - float2(px.x, 0.0), 0, 0)).rgb, LUMA_W);
+                float lR = dot(tex2Dlod(ReShade::BackBuffer, float4(uv + float2(px.x, 0.0), 0, 0)).rgb, LUMA_W);
+                float lU = dot(tex2Dlod(ReShade::BackBuffer, float4(uv - float2(0.0, px.y), 0, 0)).rgb, LUMA_W);
+                float lD = dot(tex2Dlod(ReShade::BackBuffer, float4(uv + float2(0.0, px.y), 0, 0)).rgb, LUMA_W);
+                float edge = length(float2(lR - lL, lD - lU));
+                float peak = smoothstep(0.06, 0.18, edge) * inFocusMask;
+                finalColor = lerp(finalColor, float3(0.1, 1.0, 0.35), peak * 0.85);
+            }
+        }
+
+        return float4(finalColor, 1.0);
+    }
+}
+
+// ============================================================================
+//  TECHNIQUE
+// ============================================================================
+technique Helesthetic_OpticsDOF <
+    ui_label = "Helesthetic Optics DOF v1.0 (Plugin-Driven)";
+    ui_tooltip = "100% Plugin-Driven Camera Optics Depth of Field controlled via /hcolor (HelestheticColor + HelestheticStudioBridge v1.4.0+). Features Camera Sensor Sync, Live FOV Focal Length, 3D Target Eye-AF, and zero-cost passthrough outside GPose.";
+>
+{
+    pass Focus
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_Focus;
+        RenderTarget = HelestheticOpticsDOF::FocusTex;
+    }
+    pass FocusCopy
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_FocusCopy;
+        RenderTarget = HelestheticOpticsDOF::FocusPrevTex;
+    }
+    pass CoC
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_CoC;
+        RenderTarget = HelestheticOpticsDOF::FullCoCTex;
+    }
+    pass Prefilter
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_Prefilter;
+        RenderTarget = HelestheticOpticsDOF::HalfColorTex;
+    }
+    pass DilateFgH
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_DilateFgH;
+        RenderTarget = HelestheticOpticsDOF::FgDilateTempTex;
+    }
+    pass DilateFgV
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_DilateFgV;
+        RenderTarget = HelestheticOpticsDOF::FgDilateTex;
+    }
+    pass BokehGather
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_BokehGather;
+        RenderTarget = HelestheticOpticsDOF::HalfBokehTex;
+    }
+    pass PostFilter
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_PostFilter;
+        RenderTarget = HelestheticOpticsDOF::HalfSmoothTex;
+    }
+    pass Composite
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_Composite;
+    }
+}

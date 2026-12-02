@@ -20,9 +20,13 @@ public sealed class Plugin : IDalamudPlugin
     private readonly ICommandManager _commandManager;
     private readonly IFramework _framework;
     private readonly IClientState _clientState;
+    private readonly IObjectTable _objectTable;
+    private readonly ITargetManager _targetManager;
     private readonly IChatGui _chatGui;
 
     private readonly ColorBridgeIpc _ipc;
+    private readonly OpticsBridgeIpc _opticsIpc;
+    private readonly CameraTracker _cameraTracker = new();
     private readonly ColorState _state = new();
     private readonly CameraCatalog _cameraCatalog;
     private readonly CurveEditorWidget _curveEditor = new();
@@ -31,15 +35,39 @@ public sealed class Plugin : IDalamudPlugin
 
     private bool _windowOpen = false;
     private ColorConnectionStatus _status = ColorConnectionStatus.BridgeNotInstalled;
+    private ColorConnectionStatus _opticsStatus = ColorConnectionStatus.BridgeNotInstalled;
     private uint _requestEnableSeq = 0;
+    private uint _opticsEnableReqSeq = 0;
+    private float _lastEffectiveFocalMm = 50f;
+    private Vector2 _lastEffectiveFocusUV = new(0.5f, 0.45f);
 
     // UI local selections
+    private int _activeTab = 0;          // 0=Camera, 1=Lens/DoF, 2=Tone, 3=Wheels/HSL, 4=Curves, 5=Presets
     private int _activeCurveChannel = 0; // 0=Master, 1=R, 2=G, 3=B
     private string _newPresetName = string.Empty;
     private string _statusToast = string.Empty;
     private string[] _presetFiles = [];
 
     private static readonly string[] SplitModes = ["Off", "Vertical", "Horizontal", "Diagonal"];
+    private static readonly string[] FocusModes =
+    [
+        "3D Target Face/Eye-AF (Auto-Track)",
+        "Screen Point AF (Custom X/Y)",
+        "Manual Focus Distance (Meters)",
+    ];
+    private static readonly string[] AfMeteringModes =
+    [
+        "Nearest Subject (Recommended)",
+        "Center-Weighted (Sky-Safe)",
+        "Classic 9-Point Average",
+    ];
+    private static readonly string[] DofDebugModes =
+    [
+        "Off (Final Bokeh Output)",
+        "CoC Depth Map (Red=Near, Green=Focus, Blue=Far)",
+        "AF Target Reticle Overlay",
+        "Focus Peaking (Sharp Edge Highlight)",
+    ];
     private static readonly string[] CurveModes = ["Master Only", "RGB Channels Only", "Master + RGB"];
     private static readonly string[] MasterBlendModes =
     [
@@ -75,12 +103,16 @@ public sealed class Plugin : IDalamudPlugin
         ICommandManager commandManager,
         IFramework framework,
         IClientState clientState,
+        IObjectTable objectTable,
+        ITargetManager targetManager,
         IChatGui chatGui)
     {
         _pluginInterface = pluginInterface;
         _commandManager = commandManager;
         _framework = framework;
         _clientState = clientState;
+        _objectTable = objectTable;
+        _targetManager = targetManager;
         _chatGui = chatGui;
 
         _presetDir = Path.Combine(_pluginInterface.ConfigDirectory.FullName, "Presets");
@@ -88,18 +120,21 @@ public sealed class Plugin : IDalamudPlugin
 
         _cameraCatalog = new CameraCatalog();
         _ipc = new ColorBridgeIpc();
+        _opticsIpc = new OpticsBridgeIpc();
 
         // Start cleanly disabled (zero visual change until user explicitly toggles Enable)
         _state.GradingEnabled = false;
+        _state.DoFEnabled = false;
+        _state.DoFGposeOnly = true;
         RefreshPresetList();
 
         _commandManager.AddHandler(CommandMain, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle Helesthetic Color Studio v1.0 (Gameplay & GPose)."
+            HelpMessage = "Toggle Helesthetic Color Studio v1.1 (Camera ISP, Lens DoF & Grading)."
         });
         _commandManager.AddHandler(CommandAlt, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Toggle Helesthetic Color Studio v1.0 (Gameplay & GPose)."
+            HelpMessage = "Toggle Helesthetic Color Studio v1.1 (Camera ISP, Lens DoF & Grading)."
         });
 
         _pluginInterface.UiBuilder.DisableGposeUiHide = true;
@@ -131,6 +166,24 @@ public sealed class Plugin : IDalamudPlugin
             _chatGui.Print($"[HelestheticColor] Grading {(_state.GradingEnabled ? "ENABLED" : "DISABLED")}.");
             return;
         }
+        if (arg == "dof on")
+        {
+            _state.DoFEnabled = true;
+            _chatGui.Print("[HelestheticColor] Lens DoF ENABLED.");
+            return;
+        }
+        if (arg == "dof off")
+        {
+            _state.DoFEnabled = false;
+            _chatGui.Print("[HelestheticColor] Lens DoF DISABLED (Passthrough).");
+            return;
+        }
+        if (arg == "dof" || arg == "dof toggle")
+        {
+            _state.DoFEnabled = !_state.DoFEnabled;
+            _chatGui.Print($"[HelestheticColor] Lens DoF {(_state.DoFEnabled ? "ENABLED" : "DISABLED")}.");
+            return;
+        }
 
         _windowOpen = !_windowOpen;
     }
@@ -139,10 +192,32 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnFrameworkUpdate(IFramework framework)
     {
+        bool inGpose = _clientState.IsGPosing;
+
+        // Channel 2: Color Studio IPC
         _status = _ipc.PollStatus();
-        bool allowedNow = !_state.RestrictToGposeOnly || _clientState.IsGPosing;
-        bool active = _state.GradingEnabled && allowedNow;
-        _ipc.Publish(_state, active, _requestEnableSeq);
+        bool colorAllowed = !_state.RestrictToGposeOnly || inGpose;
+        bool colorActive = _state.GradingEnabled && colorAllowed;
+        _ipc.Publish(_state, colorActive, _requestEnableSeq);
+
+        // Channel 3: Camera Optics / DoF IPC
+        _opticsStatus = _opticsIpc.PollStatus();
+        bool dofAllowed = !_state.DoFGposeOnly || inGpose;
+        bool dofActive = _state.DoFEnabled && dofAllowed;
+
+        var opt = _state.ActiveLook.Optics;
+        if (dofActive || _windowOpen)
+            _cameraTracker.Update(_targetManager, _objectTable, opt.TargetHeadOffsetY);
+
+        _lastEffectiveFocalMm = (opt.SyncFocalLengthToCamera && _cameraTracker.HasCamera)
+            ? _cameraTracker.ComputeLiveFocalLengthMm(opt.SensorWidth)
+            : opt.FocalLength;
+
+        _lastEffectiveFocusUV = (opt.FocusMode == 0 && _cameraTracker.HasTargetTrack)
+            ? _cameraTracker.TrackedScreenUV
+            : new Vector2(opt.FocusPointX, opt.FocusPointY);
+
+        _opticsIpc.Publish(opt, dofActive, _lastEffectiveFocalMm, _lastEffectiveFocusUV, _state.DoFDebugMode, _opticsEnableReqSeq);
     }
 
     private void OnDraw()
@@ -150,47 +225,42 @@ public sealed class Plugin : IDalamudPlugin
         if (!_windowOpen)
             return;
 
-        ImGui.SetNextWindowSize(new Vector2(540, 740), ImGuiCond.FirstUseEver);
-        if (!ImGui.Begin("Helesthetic Color Studio v1.0  (/hcolor)", ref _windowOpen))
+        ImGui.SetNextWindowSizeConstraints(new Vector2(380, 360), new Vector2(1400, 1400));
+        ImGui.SetNextWindowSize(new Vector2(560, 760), ImGuiCond.FirstUseEver);
+        var winFlags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
+        if (!ImGui.Begin("Helesthetic Color Studio v1.1###HelestheticColorStudio", ref _windowOpen, winFlags))
         {
             ImGui.End();
             return;
         }
 
+        // Sticky top area (locked; never scrolls away)
         DrawTopControlBar();
         DrawBridgeStatusBar();
         DrawActiveSensorIndicator();
         ImGui.Separator();
 
-        if (ImGui.BeginTabBar("HelestheticColorTabs"))
+        int prevTab = _activeTab;
+        _activeTab = StudioIconButtons.DrawStudioTabBar(_activeTab);
+        ImGui.Spacing();
+
+        // Scrollable content area strictly below the tab bar
+        if (ImGui.BeginChild("##StudioTabScrollContent", Vector2.Zero, false))
         {
-            if (ImGui.BeginTabItem("1. Camera ISP"))
+            if (_activeTab != prevTab)
+                ImGui.SetScrollY(0f);
+
+            switch (_activeTab)
             {
-                DrawCameraTab();
-                ImGui.EndTabItem();
+                case 0: DrawCameraTab(); break;
+                case 1: DrawLensDofTab(); break;
+                case 2: DrawToneTab(); break;
+                case 3: DrawWheelsAndHslTab(); break;
+                case 4: DrawCurvesTab(); break;
+                case 5: DrawPresetsTab(); break;
             }
-            if (ImGui.BeginTabItem("2. Tone & Finish"))
-            {
-                DrawToneTab();
-                ImGui.EndTabItem();
-            }
-            if (ImGui.BeginTabItem("3. Wheels & HSL"))
-            {
-                DrawWheelsAndHslTab();
-                ImGui.EndTabItem();
-            }
-            if (ImGui.BeginTabItem("4. Curves"))
-            {
-                DrawCurvesTab();
-                ImGui.EndTabItem();
-            }
-            if (ImGui.BeginTabItem("5. Presets"))
-            {
-                DrawPresetsTab();
-                ImGui.EndTabItem();
-            }
-            ImGui.EndTabBar();
         }
+        ImGui.EndChild();
 
         ImGui.End();
     }
@@ -198,79 +268,172 @@ public sealed class Plugin : IDalamudPlugin
     // ========================================================================
     //  TOP WORKFLOW & STATUS BARS
     // ========================================================================
+    private StudioIconButtons.ToggleVisualState GetColorVisualState()
+    {
+        if (!_state.GradingEnabled)
+            return StudioIconButtons.ToggleVisualState.Off;
+        if (_state.RestrictToGposeOnly && !_clientState.IsGPosing)
+            return StudioIconButtons.ToggleVisualState.Standby;
+        return StudioIconButtons.ToggleVisualState.Active;
+    }
+
+    private StudioIconButtons.ToggleVisualState GetDofVisualState()
+    {
+        if (!_state.DoFEnabled)
+            return StudioIconButtons.ToggleVisualState.Off;
+        if (_state.DoFGposeOnly && !_clientState.IsGPosing)
+            return StudioIconButtons.ToggleVisualState.Standby;
+        return StudioIconButtons.ToggleVisualState.Active;
+    }
+
     private void DrawTopControlBar()
     {
-        bool enabled = _state.GradingEnabled;
-        if (enabled)
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.18f, 0.62f, 0.34f, 1f));
-        else
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.42f, 0.24f, 0.22f, 1f));
+        Vector2 iconSize = new(40f, 34f);
+        float rowStartY = ImGui.GetCursorPosY();
+        float centerOffsetY = MathF.Max(0f, (iconSize.Y - ImGui.GetFrameHeight()) * 0.5f);
 
-        if (ImGui.Button(enabled ? "Grading: ON  (Click to Disable)" : "Grading: OFF (Click to Enable)", new Vector2(225, 26)))
-            _state.GradingEnabled = !enabled;
-        ImGui.PopStyleColor();
+        var colorState = GetColorVisualState();
+        string colorTip = colorState switch
+        {
+            StudioIconButtons.ToggleVisualState.Active  => "Color Grading: ON (LIVE)\nClick to disable (Passthrough).",
+            StudioIconButtons.ToggleVisualState.Standby => "Color Grading: STANDBY (GPose Only)\nClick to disable.",
+            _                                           => "Color Grading: OFF (Passthrough)\nClick to enable RGB Color Studio.",
+        };
+        if (StudioIconButtons.DrawRgbGradingButton("##top_rgb_toggle", colorState, iconSize, colorTip))
+            _state.GradingEnabled = !_state.GradingEnabled;
 
-        ImGui.SameLine();
+        ImGui.SameLine(0, 6);
+        ImGui.SetCursorPosY(rowStartY);
+
+        var dofState = GetDofVisualState();
+        var opt = _state.ActiveLook.Optics;
+        string dofTip = dofState switch
+        {
+            StudioIconButtons.ToggleVisualState.Active  => $"Lens Optics DoF: ON (LIVE)\n{opt.LensLabel} ({_lastEffectiveFocalMm:F0}mm f/{opt.FNumber:F1})\nClick to disable.",
+            StudioIconButtons.ToggleVisualState.Standby => $"Lens Optics DoF: STANDBY (GPose Only)\n{opt.LensLabel}\nClick to disable.",
+            _                                           => $"Lens Optics DoF: OFF\n{opt.LensLabel}\nClick to enable Camera Depth of Field.",
+        };
+        if (StudioIconButtons.DrawCameraDofButton("##top_dof_toggle", dofState, iconSize, dofTip))
+            _state.DoFEnabled = !_state.DoFEnabled;
+
+        // Pixel-exact vertical alignment for Color GPose, DoF GPose, and LIVE status badge
+        float ctrlY = rowStartY + centerOffsetY;
+
+        ImGui.SameLine(0, 12);
+        ImGui.SetCursorPosY(ctrlY);
         bool gposeOnly = _state.RestrictToGposeOnly;
-        if (ImGui.Checkbox("GPose Only", ref gposeOnly))
+        if (ImGui.Checkbox("Color GPose", ref gposeOnly))
             _state.RestrictToGposeOnly = gposeOnly;
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("When checked, grading auto-pauses outside GPose.\nUnchecked = active in both Gameplay & GPose.");
+            ImGui.SetTooltip("Restrict Color Grading to GPose only.\nUnchecked = active in both Gameplay & GPose.");
 
-        ImGui.SameLine();
-        if (_state.GradingEnabled && _state.RestrictToGposeOnly && !_clientState.IsGPosing)
-            ImGui.TextColored(new Vector4(1.0f, 0.78f, 0.25f, 1f), "(Standby)");
-        else if (_state.GradingEnabled)
+        ImGui.SameLine(0, 10);
+        ImGui.SetCursorPosY(ctrlY);
+        bool dofGpose = _state.DoFGposeOnly;
+        if (ImGui.Checkbox("DoF GPose", ref dofGpose))
+            _state.DoFGposeOnly = dofGpose;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Restrict Lens DoF to GPose only (recommended: 0% FPS cost in Gameplay).");
+
+        ImGui.SameLine(0, 10);
+        ImGui.SetCursorPosY(ctrlY);
+        ImGui.AlignTextToFramePadding();
+        if (colorState == StudioIconButtons.ToggleVisualState.Active || dofState == StudioIconButtons.ToggleVisualState.Active)
             ImGui.TextColored(new Vector4(0.25f, 0.95f, 0.55f, 1f), _clientState.IsGPosing ? "LIVE (GPose)" : "LIVE");
+        else if (colorState == StudioIconButtons.ToggleVisualState.Standby || dofState == StudioIconButtons.ToggleVisualState.Standby)
+            ImGui.TextColored(new Vector4(1.00f, 0.78f, 0.25f, 1f), "STANDBY");
         else
-            ImGui.TextDisabled("PASSTHROUGH");
+            ImGui.TextDisabled("OFF");
 
-        // Row 2: Undo / Redo / A-B / Split / Clipping / Reset
-        ImGui.BeginDisabled(!_state.CanUndo);
-        if (ImGui.Button("Undo")) _state.Undo();
-        ImGui.EndDisabled();
+        // Advance cleanly below the 34px icon buttons
+        ImGui.SetCursorPosY(rowStartY + iconSize.Y + ImGui.GetStyle().ItemSpacing.Y);
 
-        ImGui.SameLine();
-        ImGui.BeginDisabled(!_state.CanRedo);
-        if (ImGui.Button("Redo")) _state.Redo();
-        ImGui.EndDisabled();
+        // Row 2: Compact Studio Vector Utility Toolbar
+        Vector2 toolSize = new(28f, 24f);
+        float row2Y = ImGui.GetCursorPosY();
+        float rightEdgeX = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
 
-        ImGui.SameLine();
-        if (ImGui.Button("Store B")) _state.CaptureSnapshotB();
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Store current look into Snapshot B for A/B comparison.");
+        if (StudioIconButtons.DrawToolUndoButton("##tb_undo", _state.CanUndo, toolSize,
+            _state.CanUndo ? "Undo last edit" : "Undo (nothing to undo)"))
+            _state.Undo();
 
-        ImGui.SameLine();
+        ImGui.SameLine(0, 4);
+        if (StudioIconButtons.DrawToolRedoButton("##tb_redo", _state.CanRedo, toolSize,
+            _state.CanRedo ? "Redo last edit" : "Redo (nothing to redo)"))
+            _state.Redo();
+
+        StudioIconButtons.DrawToolbarDivider(toolSize.Y);
+
+        ImGui.SameLine(0, 6);
+        bool hasB = _state.SnapshotB != null;
+        if (StudioIconButtons.DrawToolStoreBButton("##tb_storeb", hasB, toolSize,
+            hasB ? "Store Snapshot B (Slot B populated)\nClick to overwrite Slot B with current look."
+                 : "Store Snapshot B\nCapture current look for A/B comparison."))
+            _state.CaptureSnapshotB();
+
+        ImGui.SameLine(0, 4);
         bool viewingB = _state.ViewingSnapshotB;
-        if (viewingB) ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.25f, 0.50f, 0.85f, 1f));
-        if (ImGui.Button(viewingB ? "Viewing: B" : "A / B"))
+        if (StudioIconButtons.DrawToolCompareABButton("##tb_ab", viewingB, hasB, toolSize,
+            viewingB ? "A / B Compare: VIEWING SLOT B\nClick to return to live Look A."
+                     : "A / B Compare: Viewing Look A\nClick to toggle Snapshot B."))
             _state.SwapWithSnapshotB();
-        if (viewingB) ImGui.PopStyleColor();
 
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(92);
-        int split = _state.SplitMode;
-        if (ImGui.Combo("##split", ref split, SplitModes, SplitModes.Length))
-            _state.SplitMode = split;
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Before / After Split-Screen mode.");
+        StudioIconButtons.DrawToolbarDivider(toolSize.Y);
 
-        ImGui.SameLine();
+        ImGui.SameLine(0, 6);
+        int splitIdx = Math.Clamp(_state.SplitMode, 0, SplitModes.Length - 1);
+        string splitTip = $"Before / After Split-Screen: {SplitModes[splitIdx]}\nLeft-click: cycle Off / Vertical / Horizontal / Diagonal\nRight-click: turn Off.";
+        if (StudioIconButtons.DrawToolSplitWipeButton("##tb_split", splitIdx, toolSize, splitTip, out bool splitReset))
+            _state.SplitMode = (_state.SplitMode + 1) % SplitModes.Length;
+        else if (splitReset)
+            _state.SplitMode = 0;
+
+        ImGui.SameLine(0, 4);
         bool clip = _state.ShowClipping;
-        if (ImGui.Checkbox("Clip", ref clip))
-            _state.ShowClipping = clip;
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Highlight clipped whites (Red) and crushed blacks (Blue).");
+        if (StudioIconButtons.DrawToolClipWarningButton("##tb_clip", clip, toolSize,
+            clip ? "Clipping Warning: ON\nRed = Clipped Whites, Blue = Crushed Blacks.\nClick to hide."
+                 : "Clipping Warning: OFF\nHighlight clipped whites (Red) and crushed blacks (Blue)."))
+            _state.ShowClipping = !clip;
 
-        ImGui.SameLine();
-        if (ImGui.Button("Reset All"))
+        // Subtle live badge in the open center space when B / Split / Clip is active
+        float badgeTextY = row2Y + MathF.Max(0f, (toolSize.Y - ImGui.GetTextLineHeight()) * 0.5f);
+        if (viewingB)
+        {
+            ImGui.SameLine(0, 10);
+            ImGui.SetCursorPosY(badgeTextY);
+            ImGui.TextColored(new Vector4(1.00f, 0.78f, 0.28f, 1f), "VIEWING B");
+        }
+        else if (_state.SplitMode > 0)
+        {
+            ImGui.SameLine(0, 10);
+            ImGui.SetCursorPosY(badgeTextY);
+            ImGui.TextColored(new Vector4(0.32f, 0.88f, 1.00f, 1f), $"SPLIT: {SplitModes[splitIdx].ToUpperInvariant()}");
+        }
+        else if (_state.ShowClipping)
+        {
+            ImGui.SameLine(0, 10);
+            ImGui.SetCursorPosY(badgeTextY);
+            ImGui.TextColored(new Vector4(1.00f, 0.44f, 0.36f, 1f), "CLIPPING");
+        }
+
+        // Far-right isolated Reset All button (prevents accidental clicks)
+        ImGui.SameLine(0, 8);
+        float resetX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - toolSize.X);
+        ImGui.SetCursorPos(new Vector2(resetX, row2Y));
+        if (StudioIconButtons.DrawToolResetButton("##tb_reset", toolSize,
+            "Reset All Grading & Optics to Neutral\n(Undoable via Undo button)"))
         {
             _state.ResetAll();
             _statusToast = "Applied starter look: None (Reset to Neutral)";
         }
 
-        // Master strength & split position
+        ImGui.SetCursorPosY(row2Y + toolSize.Y + ImGui.GetStyle().ItemSpacing.Y);
+
+        // Row 3: Full-width Master Strength (& Split slider when Split-Screen is active)
         var look = _state.Current;
         float masterStr = look.MasterStrength;
         ImGui.SetNextItemWidth(_state.SplitMode > 0 ? 250 : -1);
-        if (SliderWithUndo("##masterStr", ref masterStr, 0f, 1f, "Master Strength: %.2f"))
+        if (SliderWithUndo("##masterStr", ref masterStr, 0f, 1f, "Master Strength: %.2f", 1.0f))
             look.MasterStrength = masterStr;
 
         if (_state.SplitMode > 0)
@@ -280,50 +443,96 @@ public sealed class Plugin : IDalamudPlugin
             float sp = _state.SplitPos;
             if (ImGui.SliderFloat("##splitpos", ref sp, 0f, 1f, "Split %.2f"))
                 _state.SplitPos = sp;
+            if (ImGui.IsItemHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+                _state.SplitPos = 0.50f;
         }
     }
 
     private void DrawBridgeStatusBar()
     {
+        bool bridgeFound = _status != ColorConnectionStatus.BridgeNotInstalled ||
+                           _opticsStatus != ColorConnectionStatus.BridgeNotInstalled;
+
+        if (!bridgeFound)
+        {
+            ImGui.TextColored(new Vector4(1.00f, 0.38f, 0.38f, 1f),
+                "● Unified Bridge v1.4.0+ not detected (install HelestheticStudioBridge.addon64).");
+            return;
+        }
+
+        if (_status == ColorConnectionStatus.ReShadeEffectsOff || _opticsStatus == ColorConnectionStatus.ReShadeEffectsOff)
+        {
+            ImGui.TextColored(new Vector4(1.00f, 0.65f, 0.20f, 1f), "● ReShade / GShade Global Effects: OFF");
+            ImGui.SameLine();
+            if (ImGui.SmallButton("Enable Effects"))
+            {
+                _requestEnableSeq++;
+                _opticsEnableReqSeq++;
+            }
+            return;
+        }
+
+        uint ver = Math.Max(_ipc.BridgeVersion, _opticsIpc.BridgeVersion);
+        ImGui.TextColored(new Vector4(0.25f, 0.95f, 0.55f, 1f),
+            $"● Bridge v{ver / 10000}.{(ver / 100) % 100}.{ver % 100}");
+
+        ImGui.SameLine();
+        ImGui.TextDisabled("|");
+        ImGui.SameLine();
+
+        // ColorStudio shader badge
         switch (_status)
         {
             case ColorConnectionStatus.ConnectedAndEnabled:
-                ImGui.TextColored(new Vector4(0.25f, 0.95f, 0.55f, 1f),
-                    $"● Bridge v{_ipc.BridgeVersion / 10000}.{(_ipc.BridgeVersion / 100) % 100}.{_ipc.BridgeVersion % 100} Connected  |  Helesthetic_ColorStudio.fx: ENABLED");
+                ImGui.TextColored(new Vector4(0.25f, 0.95f, 0.55f, 1f), "● ColorStudio: ON");
                 break;
-
             case ColorConnectionStatus.ShaderDisabled:
-                ImGui.TextColored(new Vector4(1.00f, 0.78f, 0.22f, 1f), "● Helesthetic_ColorStudio.fx: DISABLED");
+                ImGui.TextColored(new Vector4(1.00f, 0.78f, 0.22f, 1f), "● ColorStudio: OFF");
                 ImGui.SameLine();
-                if (ImGui.SmallButton("1-Click Enable"))
+                if (ImGui.SmallButton("Enable##color"))
                     _requestEnableSeq++;
                 break;
-
-            case ColorConnectionStatus.ReShadeEffectsOff:
-                ImGui.TextColored(new Vector4(1.00f, 0.65f, 0.20f, 1f), "● ReShade / GShade Global Effects: OFF");
-                ImGui.SameLine();
-                if (ImGui.SmallButton("Enable Effects"))
-                    _requestEnableSeq++;
-                break;
-
-            case ColorConnectionStatus.ShaderNotFound:
-                ImGui.TextColored(new Vector4(1.00f, 0.42f, 0.35f, 1f),
-                    "● Bridge OK, but Helesthetic_ColorStudio.fx not found in active ReShade shaders.");
-                break;
-
             default:
-                ImGui.TextColored(new Vector4(1.00f, 0.38f, 0.38f, 1f),
-                    "● Unified Bridge v1.3.0+ not detected (install HelestheticStudioBridge.addon64).");
+                ImGui.TextColored(new Vector4(1.00f, 0.42f, 0.35f, 1f), "● ColorStudio: Missing");
                 break;
         }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("ReShade shader: Helesthetic_ColorStudio.fx (Channel 2)");
+
+        ImGui.SameLine();
+        ImGui.TextDisabled("|");
+        ImGui.SameLine();
+
+        // OpticsDOF shader badge
+        switch (_opticsStatus)
+        {
+            case ColorConnectionStatus.ConnectedAndEnabled:
+                ImGui.TextColored(new Vector4(0.25f, 0.95f, 0.55f, 1f), "● OpticsDOF: ON");
+                break;
+            case ColorConnectionStatus.ShaderDisabled:
+                ImGui.TextColored(new Vector4(1.00f, 0.78f, 0.22f, 1f), "● OpticsDOF: OFF");
+                ImGui.SameLine();
+                if (ImGui.SmallButton("Enable##dof"))
+                    _opticsEnableReqSeq++;
+                break;
+            case ColorConnectionStatus.BridgeNotInstalled:
+                ImGui.TextColored(new Vector4(1.00f, 0.42f, 0.35f, 1f), "● OpticsDOF: Need Bridge v1.4+");
+                break;
+            default:
+                ImGui.TextColored(new Vector4(1.00f, 0.42f, 0.35f, 1f), "● OpticsDOF: Missing");
+                break;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("ReShade shader: Helesthetic_OpticsDOF.fx (Channel 3)");
     }
 
     private void DrawActiveSensorIndicator()
     {
         var look = _state.ActiveLook;
         var cam = look.Camera;
+        var opt = look.Optics;
 
-        ImGui.TextDisabled("Active Sensor Profile:");
+        ImGui.TextDisabled("Sensor:");
         ImGui.SameLine();
         if (look.ProfileStrength <= 0.001f || string.Equals(cam.Brand, "Neutral", StringComparison.OrdinalIgnoreCase))
         {
@@ -332,8 +541,17 @@ public sealed class Plugin : IDalamudPlugin
         else
         {
             ImGui.TextColored(new Vector4(1.00f, 0.86f, 0.36f, 1f),
-                $"[{cam.Brand}] {cam.Name}  ({look.ProfileStrength * 100f:F0}%)");
+                $"[{cam.Brand}] {cam.Name} ({look.ProfileStrength * 100f:F0}%)");
         }
+
+        ImGui.TextDisabled($"Lens: {opt.LensLabel} ({opt.SensorWidth:F1}mm)  |  DoF:");
+        ImGui.SameLine();
+        if (_state.DoFEnabled && (!_state.DoFGposeOnly || _clientState.IsGPosing))
+            ImGui.TextColored(new Vector4(0.25f, 0.95f, 0.55f, 1f), $"ON ({_lastEffectiveFocalMm:F0}mm f/{opt.FNumber:F1})");
+        else if (_state.DoFEnabled && _state.DoFGposeOnly)
+            ImGui.TextColored(new Vector4(1.00f, 0.78f, 0.25f, 1f), "STANDBY (GPose)");
+        else
+            ImGui.TextDisabled("OFF");
     }
 
     // ========================================================================
@@ -395,7 +613,7 @@ public sealed class Plugin : IDalamudPlugin
             if (SliderWithUndo("Linear Cos^4 Vignette", ref vig, 0f, 1f, "%.2f")) cam.VignetteStrength = vig;
 
             float vigR = cam.VignetteRadius;
-            if (SliderWithUndo("Vignette Radius", ref vigR, 0.35f, 1.50f, "%.2f")) cam.VignetteRadius = vigR;
+            if (SliderWithUndo("Vignette Radius", ref vigR, 0.35f, 1.50f, "%.2f", 0.85f)) cam.VignetteRadius = vigR;
 
             float hal = cam.HalationStrength;
             if (SliderWithUndo("12-Tap Optical Halation", ref hal, 0f, 1f, "%.2f")) cam.HalationStrength = hal;
@@ -403,9 +621,9 @@ public sealed class Plugin : IDalamudPlugin
             if (cam.HalationStrength > 0.001f)
             {
                 float ht = cam.HalationThreshold;
-                if (SliderWithUndo("Halation Threshold", ref ht, 0.40f, 1.00f, "%.2f")) cam.HalationThreshold = ht;
+                if (SliderWithUndo("Halation Threshold", ref ht, 0.40f, 1.00f, "%.2f", 0.75f)) cam.HalationThreshold = ht;
                 float hr = cam.HalationRadius;
-                if (SliderWithUndo("Halation Radius", ref hr, 0.40f, 2.50f, "%.2f")) cam.HalationRadius = hr;
+                if (SliderWithUndo("Halation Radius", ref hr, 0.40f, 2.50f, "%.2f", 1.10f)) cam.HalationRadius = hr;
                 Vector3 hTint = cam.HalationTint;
                 if (ColorEdit3WithUndo("Halation Tint", ref hTint)) cam.HalationTint = hTint;
             }
@@ -417,13 +635,13 @@ public sealed class Plugin : IDalamudPlugin
             if (SliderWithUndo("16-Bit Color Density (Sky/Foliage)", ref dens, 0f, 1f, "%.2f")) cam.ColorDensity = dens;
 
             float skin = cam.SkinProtect;
-            if (SliderWithUndo("Skin Protect / Warmth", ref skin, 0f, 1f, "%.2f")) cam.SkinProtect = skin;
+            if (SliderWithUndo("Skin Protect / Warmth", ref skin, 0f, 1f, "%.2f", 0.50f)) cam.SkinProtect = skin;
 
             float csat = cam.CamSatScale;
-            if (SliderWithUndo("Sensor Saturation Scale", ref csat, 0f, 1.5f, "%.2f")) cam.CamSatScale = csat;
+            if (SliderWithUndo("Sensor Saturation Scale", ref csat, 0f, 1.5f, "%.2f", 1.00f)) cam.CamSatScale = csat;
 
             float knee = cam.KneeStart;
-            if (SliderWithUndo("Highlight Knee Start", ref knee, 0.30f, 0.90f, "%.2f")) cam.KneeStart = knee;
+            if (SliderWithUndo("Highlight Knee Start", ref knee, 0.30f, 0.90f, "%.2f", 0.65f)) cam.KneeStart = knee;
 
             float roll = cam.RollOffStrength;
             if (SliderWithUndo("Highlight Roll-Off", ref roll, 0f, 1f, "%.2f")) cam.RollOffStrength = roll;
@@ -461,11 +679,189 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     // ========================================================================
+    //  TAB 2 — PHYSICALLY-BASED LENS OPTICS & 3D TARGET-AF DOF
+    // ========================================================================
+    private void DrawLensDofTab()
+    {
+        var opt = _state.Current.Optics;
+
+        bool autoSync = _state.AutoSyncLensWithCamera;
+        if (ImGui.Checkbox("Auto-Sync Sensor & Default Lens on Camera Change", ref autoSync))
+            _state.AutoSyncLensWithCamera = autoSync;
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("OFF (Default): Switching Camera ISP in Tab 1 leaves your current Lens & DoF unchanged.\nStarter Looks in the Presets tab always apply their signature Lens & DoF.");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Reset to Camera Lens"))
+            _state.ResetOpticsToCurrentCamera();
+
+        ImGui.Separator();
+        ImGui.PushItemWidth(Math.Max(180f, ImGui.GetContentRegionAvail().X * 0.56f));
+
+        // 1. Focus Engine (3D Target Eye-AF / Screen Point / Manual)
+        if (ImGui.CollapsingHeader("Focus & 3D Target Eye-AF", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            int fm = opt.FocusMode;
+            if (ImGui.Combo("Focus Mode", ref fm, FocusModes, FocusModes.Length))
+            {
+                _state.PushUndo();
+                opt.FocusMode = fm;
+            }
+
+            if (opt.FocusMode == 0)
+            {
+                if (_cameraTracker.HasTargetTrack)
+                {
+                    ImGui.TextColored(new Vector4(0.35f, 0.92f, 0.62f, 1f),
+                        $"Tracking: {_cameraTracker.TrackedSubjectName} ({_cameraTracker.TrackedDistanceMeters:F2}m) @ UV ({_cameraTracker.TrackedScreenUV.X:F2}, {_cameraTracker.TrackedScreenUV.Y:F2})");
+                }
+                else
+                {
+                    ImGui.TextColored(new Vector4(1.00f, 0.75f, 0.30f, 1f),
+                        "Target off-screen or unavailable — falling back to Screen Point AF.");
+                }
+
+                float headY = opt.TargetHeadOffsetY;
+                if (SliderWithUndo("Face / Eye Height Offset (m)", ref headY, 0.20f, 2.20f, "%.2f m", 1.48f))
+                    opt.TargetHeadOffsetY = headY;
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Adjust height to lock cleanly onto eyes (Lalafell ~0.85m, Miqo'te/Au Ra ~1.45m, Elezen/Viera ~1.70m, Roe/Hrothgar ~1.95m).\nRight-click slider to reset.");
+            }
+            else if (opt.FocusMode == 1)
+            {
+                float fx = opt.FocusPointX;
+                if (SliderWithUndo("Focus Point X", ref fx, 0.0f, 1.0f, "%.3f", 0.50f)) opt.FocusPointX = fx;
+                float fy = opt.FocusPointY;
+                if (SliderWithUndo("Focus Point Y", ref fy, 0.0f, 1.0f, "%.3f", 0.45f)) opt.FocusPointY = fy;
+            }
+            else
+            {
+                float md = opt.ManualFocusMeters;
+                if (SliderWithUndo("Manual Focus Distance (m)", ref md, 0.30f, 150.0f, "%.2f m", 3.0f))
+                    opt.ManualFocusMeters = md;
+            }
+
+            if (opt.FocusMode != 2)
+            {
+                int afm = opt.AutoFocusMetering;
+                if (ImGui.Combo("AF Metering Mode", ref afm, AfMeteringModes, AfMeteringModes.Length))
+                {
+                    _state.PushUndo();
+                    opt.AutoFocusMetering = afm;
+                }
+
+                float afr = opt.AutoFocusRadius;
+                if (SliderWithUndo("AF Zone Radius", ref afr, 0.002f, 0.060f, "%.3f", 0.010f)) opt.AutoFocusRadius = afr;
+
+                float fspd = opt.FocusSpeed;
+                if (SliderWithUndo("Focus Pull Speed", ref fspd, 0.5f, 20.0f, "%.1f", 7.0f)) opt.FocusSpeed = fspd;
+            }
+        }
+
+        // 2. Sensor & Lens Parameters
+        if (ImGui.CollapsingHeader("Camera Sensor & Lens Optics", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            ImGui.TextDisabled($"Quick Sensor Format ({opt.SensorFormatLabel}):");
+            ImGui.SameLine();
+            if (ImGui.SmallButton("MedFmt 53.7")) { _state.PushUndo(); opt.SensorWidth = 53.7f; }
+            ImGui.SameLine();
+            if (ImGui.SmallButton("FF 36.0")) { _state.PushUndo(); opt.SensorWidth = 36.0f; }
+            ImGui.SameLine();
+            if (ImGui.SmallButton("APS-C 23.5")) { _state.PushUndo(); opt.SensorWidth = 23.5f; }
+
+            float sw = opt.SensorWidth;
+            if (SliderWithUndo("Sensor Width (mm)", ref sw, 8.0f, 70.0f, "%.1f mm", 36.0f)) opt.SensorWidth = sw;
+
+            bool syncFov = opt.SyncFocalLengthToCamera;
+            if (ImGui.Checkbox("Sync Focal Length to Live GPose Zoom / FOV", ref syncFov))
+            {
+                _state.PushUndo();
+                opt.SyncFocalLengthToCamera = syncFov;
+            }
+
+            if (opt.SyncFocalLengthToCamera && _cameraTracker.HasCamera)
+            {
+                ImGui.TextColored(new Vector4(0.45f, 0.85f, 1.0f, 1f),
+                    $"Live Camera FOV: {_cameraTracker.LiveFovDeg:F1}°  ->  Effective Focal Length: {_lastEffectiveFocalMm:F1} mm");
+            }
+            else
+            {
+                float fl = opt.FocalLength;
+                if (SliderWithUndo("Focal Length (mm)", ref fl, 14.0f, 200.0f, "%.0f mm", 50.0f)) opt.FocalLength = fl;
+            }
+
+            float fn = opt.FNumber;
+            if (SliderWithUndo("Aperture (f-stop)", ref fn, 0.95f, 16.0f, "f/%.2f", 2.0f)) opt.FNumber = fn;
+
+            float bs = opt.BlurScale;
+            if (SliderWithUndo("Blur Strength Multiplier", ref bs, 0.05f, 1.50f, "%.2f", 0.48f)) opt.BlurScale = bs;
+
+            float mb = opt.MaxBlur;
+            if (SliderWithUndo("Max Blur Radius (px)", ref mb, 6.0f, 72.0f, "%.0f px", 36.0f)) opt.MaxBlur = mb;
+
+            float fmDist = opt.FarMeters;
+            if (SliderWithUndo("Depth Scale (Far Meters)", ref fmDist, 20.0f, 500.0f, "%.0f m", 120.0f)) opt.FarMeters = fmDist;
+        }
+
+        // 3. Bokeh Character & Anamorphic Geometry
+        if (ImGui.CollapsingHeader("Bokeh Geometry & Vintage Character"))
+        {
+            int bl = opt.Blades;
+            if (SliderIntWithUndo("Aperture Blades (0 = Round)", ref bl, 0, 12, 9))
+                opt.Blades = bl;
+
+            float bc = opt.BladeCurvature;
+            if (SliderWithUndo("Blade Roundness", ref bc, 0.0f, 1.0f, "%.2f", 0.35f)) opt.BladeCurvature = bc;
+
+            float br = opt.BladeRotation;
+            if (SliderWithUndo("Blade Rotation (deg)", ref br, 0.0f, 360.0f, "%.0f°", 0.0f)) opt.BladeRotation = br;
+
+            float ana = opt.AnamorphicRatio;
+            if (SliderWithUndo("Anamorphic Squeeze", ref ana, 1.0f, 2.2f, "%.2fx", 1.00f)) opt.AnamorphicRatio = ana;
+
+            float hlb = opt.HighlightBoost;
+            if (SliderWithUndo("Bokeh Highlight Boost", ref hlb, 0.0f, 25.0f, "%.1f", 7.5f)) opt.HighlightBoost = hlb;
+
+            float hlt = opt.HighlightThreshold;
+            if (SliderWithUndo("Highlight Threshold", ref hlt, 0.10f, 1.0f, "%.2f", 0.55f)) opt.HighlightThreshold = hlt;
+
+            float eb = opt.EdgeBright;
+            if (SliderWithUndo("Bokeh Edge Ring (Spherical)", ref eb, 0.0f, 1.0f, "%.2f", 0.14f)) opt.EdgeBright = eb;
+
+            float ce = opt.CatEye;
+            if (SliderWithUndo("Cat-Eye Vignetting", ref ce, 0.0f, 1.0f, "%.2f", 0.22f)) opt.CatEye = ce;
+
+            float ca = opt.ChromaticAberration;
+            if (SliderWithUndo("Longitudinal CA (LoCA)", ref ca, 0.0f, 0.60f, "%.2f", 0.08f)) opt.ChromaticAberration = ca;
+        }
+
+        // 4. Quality & Diagnostics (Focus Peaking / CoC Map)
+        if (ImGui.CollapsingHeader("Quality & Focus Diagnostics"))
+        {
+            int smp = opt.Samples;
+            if (SliderIntWithUndo("Bokeh Samples", ref smp, 24, 128, 56))
+                opt.Samples = smp;
+
+            bool jit = opt.UseJitter;
+            if (ImGui.Checkbox("IGN Spiral Jitter", ref jit)) opt.UseJitter = jit;
+            ImGui.SameLine();
+            bool pf = opt.EnablePostFilter;
+            if (ImGui.Checkbox("4-Tap Tent Post-Filter", ref pf)) opt.EnablePostFilter = pf;
+
+            int dbg = _state.DoFDebugMode;
+            if (ImGui.Combo("DoF Debug View", ref dbg, DofDebugModes, DofDebugModes.Length))
+                _state.DoFDebugMode = dbg;
+        }
+
+        ImGui.PopItemWidth();
+    }
+
+    // ========================================================================
     //  TAB 2 — PRIMARY TONE, CLARITY, TONEMAP & SOFT LIGHT POP
     // ========================================================================
     private void DrawToneTab()
     {
         var look = _state.Current;
+        ImGui.PushItemWidth(Math.Max(180f, ImGui.GetContentRegionAvail().X * 0.56f));
 
         if (ImGui.CollapsingHeader("White Balance & Exposure", ImGuiTreeNodeFlags.DefaultOpen))
         {
@@ -478,7 +874,7 @@ public sealed class Plugin : IDalamudPlugin
             v = look.Contrast;
             if (SliderWithUndo("Contrast (Pivot)", ref v, -1f, 1f, "%+.2f")) look.Contrast = v;
             v = look.ContrastPivot;
-            if (SliderWithUndo("Contrast Pivot", ref v, 0.05f, 0.85f, "%.3f")) look.ContrastPivot = v;
+            if (SliderWithUndo("Contrast Pivot", ref v, 0.05f, 0.85f, "%.3f", 0.435f)) look.ContrastPivot = v;
         }
 
         if (ImGui.CollapsingHeader("Lightroom Tone Zones", ImGuiTreeNodeFlags.DefaultOpen))
@@ -498,9 +894,9 @@ public sealed class Plugin : IDalamudPlugin
             float v = look.Clarity;
             if (SliderWithUndo("Clarity Strength", ref v, -1f, 1f, "%+.2f")) look.Clarity = v;
             v = look.ClarityRadius;
-            if (SliderWithUndo("Clarity Radius", ref v, 0.5f, 4.0f, "%.2f")) look.ClarityRadius = v;
+            if (SliderWithUndo("Clarity Radius", ref v, 0.5f, 4.0f, "%.2f", 1.75f)) look.ClarityRadius = v;
             v = look.ClarityEdgeProtect;
-            if (SliderWithUndo("Anti-Halo Edge Protect", ref v, 0f, 1f, "%.2f")) look.ClarityEdgeProtect = v;
+            if (SliderWithUndo("Anti-Halo Edge Protect", ref v, 0f, 1f, "%.2f", 0.65f)) look.ClarityEdgeProtect = v;
         }
 
         if (ImGui.CollapsingHeader("Filmic Tonemap & Soft Light Pop", ImGuiTreeNodeFlags.DefaultOpen))
@@ -514,7 +910,7 @@ public sealed class Plugin : IDalamudPlugin
             if (look.TonemapMode > 0)
             {
                 float tb = look.TonemapBlend;
-                if (SliderWithUndo("Tonemap Blend", ref tb, 0f, 1f, "%.2f")) look.TonemapBlend = tb;
+                if (SliderWithUndo("Tonemap Blend", ref tb, 0f, 1f, "%.2f", 1.0f)) look.TonemapBlend = tb;
             }
 
             float sl = look.SoftLightOpacity;
@@ -526,13 +922,15 @@ public sealed class Plugin : IDalamudPlugin
                 float s2 = look.SoftLightHighlightProtect;
                 if (SliderWithUndo("Soft Light Highlight Protect", ref s2, 0f, 1f, "%.2f")) look.SoftLightHighlightProtect = s2;
                 float s3 = look.SoftLightChromaControl;
-                if (SliderWithUndo("Soft Light Color Boost", ref s3, 0f, 1f, "%.2f")) look.SoftLightChromaControl = s3;
+                if (SliderWithUndo("Soft Light Color Boost", ref s3, 0f, 1f, "%.2f", 1.0f)) look.SoftLightChromaControl = s3;
             }
 
             bool dither = look.EnableDithering;
             if (ImGui.Checkbox("8-Bit Triangular IGN Dithering (Anti-Banding)", ref dither))
                 look.EnableDithering = dither;
         }
+
+        ImGui.PopItemWidth();
     }
 
     // ========================================================================
@@ -545,7 +943,7 @@ public sealed class Plugin : IDalamudPlugin
         if (ImGui.CollapsingHeader("3-Way Color Wheels (Lift / Gamma / Gain)", ImGuiTreeNodeFlags.DefaultOpen))
         {
             float ws = look.WheelsStrength;
-            if (SliderWithUndo("Wheels Sensitivity", ref ws, 0f, 1f, "%.2f"))
+            if (SliderWithUndo("Wheels Sensitivity", ref ws, 0f, 1f, "%.2f", 0.35f))
                 look.WheelsStrength = ws;
 
             float availW = ImGui.GetContentRegionAvail().X;
@@ -599,19 +997,57 @@ public sealed class Plugin : IDalamudPlugin
 
             if (look.EnableUserHSL)
             {
-                ImGui.TextDisabled("Drag (Hue, Saturation, Luminance) per color band:");
+                const float labelColW = 132f;
+                const float gap = 4f;
+                float availCells = MathF.Max(150f, ImGui.GetContentRegionAvail().X - labelColW);
+                float cellW = MathF.Floor((availCells - gap * 2f) / 3f);
+
+                ImGui.TextDisabled("Color Band");
+                ImGui.SameLine(labelColW + 8f);
+                ImGui.TextDisabled("Hue");
+                ImGui.SameLine(labelColW + 8f + cellW + gap);
+                ImGui.TextDisabled("Saturation");
+                ImGui.SameLine(labelColW + 8f + (cellW + gap) * 2f);
+                ImGui.TextDisabled("Luminance");
+
                 for (int i = 0; i < 6; i++)
                 {
+                    ImGui.AlignTextToFramePadding();
                     ImGui.PushStyleColor(ImGuiCol.Text, HslBandColors[i]);
                     ImGui.TextUnformatted(HslBandNames[i]);
                     ImGui.PopStyleColor();
+                    if (ImGui.IsItemHovered())
+                    {
+                        ImGui.SetTooltip($"{HslBandNames[i]} — Right-click label to reset entire band to 0.");
+                        if (ImGui.IsMouseClicked(ImGuiMouseButton.Right) && look.UserHSL[i] != Vector3.Zero)
+                        {
+                            _state.PushUndo();
+                            look.UserHSL[i] = Vector3.Zero;
+                        }
+                    }
 
-                    ImGui.SameLine(140);
-                    ImGui.SetNextItemWidth(-1);
                     Vector3 hsl = look.UserHSL[i];
-                    if (DragFloat3WithUndo($"##hsl_{i}", ref hsl, 0.008f, -1f, 1f, "%+.2f"))
+                    bool bandChanged = false;
+
+                    ImGui.SameLine(labelColW + 8f);
+                    ImGui.SetNextItemWidth(cellW);
+                    float h = hsl.X;
+                    if (DragFloatWithUndo($"##hsl_h_{i}", ref h, 0.008f, -1f, 1f, "%+.2f")) { hsl.X = h; bandChanged = true; }
+
+                    ImGui.SameLine(0, gap);
+                    ImGui.SetNextItemWidth(cellW);
+                    float s = hsl.Y;
+                    if (DragFloatWithUndo($"##hsl_s_{i}", ref s, 0.008f, -1f, 1f, "%+.2f")) { hsl.Y = s; bandChanged = true; }
+
+                    ImGui.SameLine(0, gap);
+                    ImGui.SetNextItemWidth(cellW);
+                    float l = hsl.Z;
+                    if (DragFloatWithUndo($"##hsl_l_{i}", ref l, 0.008f, -1f, 1f, "%+.2f")) { hsl.Z = l; bandChanged = true; }
+
+                    if (bandChanged)
                         look.UserHSL[i] = hsl;
                 }
+                ImGui.TextDisabled("Tip: Right-click any Hue/Sat/Luma cell (or band name) to reset to 0.");
             }
         }
     }
@@ -759,6 +1195,9 @@ public sealed class Plugin : IDalamudPlugin
                     if (ImGui.Selectable($"  {recipe.Name}##sl_{recipe.CameraId}", isSel))
                     {
                         var snap = recipe.BuildSnapshot(_cameraCatalog);
+                        // Apply the Starter Look's signature Lens & DoF while preserving Eye-AF calibration & quality
+                        snap.Optics = _state.Current.Optics.Clone();
+                        OpticsPresetCatalog.ApplyLensToExisting(snap.Optics, recipe.CameraId);
                         _state.LoadSnapshot(snap);
                         _state.GradingEnabled = true;
                         _statusToast = $"Applied starter look: {display}";
@@ -877,11 +1316,60 @@ public sealed class Plugin : IDalamudPlugin
             : [];
     }
 
-    private bool SliderWithUndo(string label, ref float val, float min, float max, string fmt)
+    private bool SliderWithUndo(string label, ref float val, float min, float max, string fmt, float defaultVal = 0f)
     {
         bool changed = ImGui.SliderFloat(label, ref val, min, max, fmt);
         if (ImGui.IsItemActivated())
             _state.PushUndo();
+
+        if (ImGui.IsItemHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        {
+            float resetVal = Math.Clamp(defaultVal, min, max);
+            if (MathF.Abs(val - resetVal) > 1e-6f)
+            {
+                _state.PushUndo();
+                val = resetVal;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private bool SliderIntWithUndo(string label, ref int val, int min, int max, int defaultVal)
+    {
+        bool changed = ImGui.SliderInt(label, ref val, min, max);
+        if (ImGui.IsItemActivated())
+            _state.PushUndo();
+
+        if (ImGui.IsItemHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        {
+            int resetVal = Math.Clamp(defaultVal, min, max);
+            if (val != resetVal)
+            {
+                _state.PushUndo();
+                val = resetVal;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private bool DragFloatWithUndo(string label, ref float val, float speed, float min, float max, string fmt = "%+.2f", float defaultVal = 0f)
+    {
+        bool changed = ImGui.DragFloat(label, ref val, speed, min, max, fmt);
+        if (ImGui.IsItemActivated())
+            _state.PushUndo();
+
+        if (ImGui.IsItemHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+        {
+            float resetVal = Math.Clamp(defaultVal, min, max);
+            if (MathF.Abs(val - resetVal) > 1e-6f)
+            {
+                _state.PushUndo();
+                val = resetVal;
+                changed = true;
+            }
+        }
         return changed;
     }
 
@@ -909,6 +1397,7 @@ public sealed class Plugin : IDalamudPlugin
         _pluginInterface.UiBuilder.OpenConfigUi -= OnOpenUi;
         _commandManager.RemoveHandler(CommandMain);
         _commandManager.RemoveHandler(CommandAlt);
+        _opticsIpc.Dispose();
         _ipc.Dispose();
     }
 }

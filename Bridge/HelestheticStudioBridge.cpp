@@ -1,17 +1,17 @@
 // ============================================================================
-//  HelestheticStudioBridge.cpp  (v1.3.0 — Unified Multi-Channel Bridge)
+//  HelestheticStudioBridge.cpp  (v1.4.0 — Unified Tri-Channel Bridge)
 //  GShade 5.x / ReShade 6.6+ Add-on Bridge for:
 //    - Channel 1: HelestheticStudio  (GPose 8-Light Studio Lighting IPC v4)
 //    - Channel 2: HelestheticColor   (Camera ISP & Color Grading Studio IPC v1)
+//    - Channel 3: HelestheticOptics  (Camera Optics & 3D Target-AF DoF IPC v1)
 //
 //  Changelog:
-//    - v1.3.0: Unified Dual-Channel Bridge! Added independent Channel 2 for
-//              HelestheticColor plugin (Local\HelestheticColorIPC_v1 +
-//              Local\HelestheticColorStatus_v1 -> Helesthetic_ColorStudio.fx)
-//              with lazy 65-step Curve LUT uniform upload & 1-click Enable.
-//              100% backward compatible with HelestheticStudio v1.2.3.
+//    - v1.4.0: Added independent Channel 3 (Local\HelestheticOpticsIPC_v1 +
+//              Local\HelestheticOpticsStatus_v1 -> Helesthetic_OpticsDOF.fx)
+//              with live status detection & 1-click Enable. 100% backward
+//              compatible with Channel 1 (StudioLight) & Channel 2 (ColorStudio).
+//    - v1.3.0: Unified Dual-Channel Bridge (StudioLight + ColorStudio).
 //    - v1.2.3: Real-time Shader & ReShade status reporting + 1-click Enable.
-//    - v1.2.0: IPC v4 (928 bytes) — 100% Plugin-driven StudioLight.
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -24,11 +24,11 @@
 
 using namespace reshade::api;
 
-extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.3.0";
+extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.4.0";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "v1.3.0 - Unified Dual-Channel ReShade Bridge for HelestheticStudio (GPose Lighting IPC v4) and HelestheticColor (Universal Camera ISP + Color Grading Studio IPC v1). Both channels run independently with live status detection and 1-click Enable.";
+    "v1.4.0 - Unified Tri-Channel ReShade Bridge for HelestheticStudio (GPose Lighting IPC v4), HelestheticColor (Universal Camera ISP + Color Grading IPC v1), and HelestheticOptics (Camera Sensor & 3D Target-AF Depth of Field IPC v1).";
 
-static constexpr uint32_t HS_BRIDGE_VERSION = 10300u; // v1.3.0
+static constexpr uint32_t HS_BRIDGE_VERSION = 10400u; // v1.4.0
 
 // ============================================================================
 //  CHANNEL 1 — HELESTHETIC STUDIO LIGHT (IPC v4 + STATUS v1)
@@ -54,6 +54,17 @@ static constexpr const wchar_t *HC_IPC_NAME  = L"Local\\HelestheticColorIPC_v1";
 static constexpr uint32_t HC_STATUS_MAGIC    = 0x48435331u; // 'HCS1'
 static constexpr uint32_t HC_STATUS_VERSION  = 1u;
 static constexpr const wchar_t *HC_STATUS_NAME = L"Local\\HelestheticColorStatus_v1";
+
+// ============================================================================
+//  CHANNEL 3 — HELESTHETIC OPTICS DOF (IPC v1 + STATUS v1)
+// ============================================================================
+static constexpr uint32_t HO_IPC_MAGIC       = 0x484F4431u; // 'HOD1'
+static constexpr uint32_t HO_IPC_VERSION     = 1u;
+static constexpr const wchar_t *HO_IPC_NAME  = L"Local\\HelestheticOpticsIPC_v1";
+
+static constexpr uint32_t HO_STATUS_MAGIC    = 0x484F5331u; // 'HOS1'
+static constexpr uint32_t HO_STATUS_VERSION  = 1u;
+static constexpr const wchar_t *HO_STATUS_NAME = L"Local\\HelestheticOpticsStatus_v1";
 
 #pragma pack(push, 4)
 
@@ -216,12 +227,46 @@ struct HCBridgeStatusV1
     uint32_t bridgeHeartbeat;
     uint32_t shaderState;       // 0 = Not Loaded, 1 = Loaded Disabled, 2 = Loaded & Enabled
     uint32_t effectsEnabled;    // 0 = Global Off, 1 = On
-    uint32_t bridgeVersion;     // 10300 (v1.3.0)
+    uint32_t bridgeVersion;     // 10400 (v1.4.0)
     uint32_t hasUniforms;       // 0 = HCB_Active not found, 1 = found
     uint32_t pad;
 };
 
+// --- Channel 3 Structs (HelestheticOptics DoF IPC v1) ---
+struct HOBridgeDataV1
+{
+    uint32_t magic;             // 'HOD1'
+    uint32_t version;           // 1
+    uint32_t sequence;
+    uint32_t active;            // 0 = Passthrough, 1 = Active DoF
+    uint32_t requestEnableSeq;  // 1-Click Enable Helesthetic_OpticsDOF
+    uint32_t _pad0;
+
+    float    lens0[4];          // focalLength, fNumber, sensorWidth, farMeters
+    float    lens1[4];          // blurScale, maxBlur, focusDistance, focusSpeed
+    float    focus0[4];         // focusPointX, focusPointY, autoFocusRadius, 0
+    int32_t  focusInt[4];       // autoFocus, autoFocusMode, debugMode, samples
+    float    bokeh0[4];         // bladeRotDeg, bladeCurvature, anamorphicRatio, highlightBoost
+    float    bokeh1[4];         // highlightThreshold, edgeBright, catEye, chromAb
+    int32_t  bokehInt[4];       // blades, useJitter, enablePostFilter, 0
+};
+
+struct HOBridgeStatusV1
+{
+    uint32_t magic;             // 'HOS1'
+    uint32_t version;           // 1
+    uint32_t bridgeHeartbeat;
+    uint32_t shaderState;       // 0 = Not Loaded, 1 = Loaded Disabled, 2 = Loaded & Enabled
+    uint32_t effectsEnabled;
+    uint32_t bridgeVersion;
+    uint32_t hasUniforms;
+    uint32_t pad;
+};
+
 #pragma pack(pop)
+
+static_assert(sizeof(HOBridgeDataV1) == 136, "HOBridgeDataV1 size mismatch");
+static_assert(sizeof(HOBridgeStatusV1) == 32, "HOBridgeStatusV1 size mismatch");
 
 // ============================================================================
 //  GLOBAL STATE — CHANNEL 1 (STUDIO LIGHT)
@@ -325,6 +370,36 @@ struct ColorUniforms
 };
 
 static ColorUniforms g_cu;
+
+// ============================================================================
+//  GLOBAL STATE — CHANNEL 3 (OPTICS DOF)
+// ============================================================================
+static HANDLE g_oShmHandle = nullptr;
+static const HOBridgeDataV1 *g_oShmView = nullptr;
+static uint32_t g_oLastSeq = 0;
+static uint32_t g_oStaleFrames = 999;
+
+static HANDLE g_oStatusHandle = nullptr;
+static HOBridgeStatusV1 *g_oStatusView = nullptr;
+static uint32_t g_oStatusHeartbeat = 0;
+static uint32_t g_oLastEnableReqSeq = 0;
+static bool     g_oHasInitEnableReq = false;
+
+struct OpticsUniforms
+{
+    effect_technique technique = { 0 };
+    effect_uniform_variable active   = { 0 };
+    effect_uniform_variable lens0    = { 0 };
+    effect_uniform_variable lens1    = { 0 };
+    effect_uniform_variable focus0   = { 0 };
+    effect_uniform_variable focusInt = { 0 };
+    effect_uniform_variable bokeh0   = { 0 };
+    effect_uniform_variable bokeh1   = { 0 };
+    effect_uniform_variable bokehInt = { 0 };
+    bool resolved = false;
+};
+
+static OpticsUniforms g_ou;
 
 // ============================================================================
 //  SHARED MEMORY HELPERS — CHANNEL 1 (STUDIO LIGHT)
@@ -464,6 +539,74 @@ static void CloseColorStatusMemory()
 }
 
 // ============================================================================
+//  SHARED MEMORY HELPERS — CHANNEL 3 (OPTICS DOF)
+// ============================================================================
+static bool TryOpenOpticsSharedMemory()
+{
+    if (g_oShmView != nullptr)
+        return true;
+
+    g_oShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, HO_IPC_NAME);
+    if (g_oShmHandle == nullptr)
+        return false;
+
+    g_oShmView = static_cast<const HOBridgeDataV1 *>(
+        MapViewOfFile(g_oShmHandle, FILE_MAP_READ, 0, 0, sizeof(HOBridgeDataV1)));
+
+    if (g_oShmView == nullptr)
+    {
+        CloseHandle(g_oShmHandle);
+        g_oShmHandle = nullptr;
+        return false;
+    }
+
+    reshade::log::message(reshade::log::level::info,
+        "HelestheticUnifiedBridge v1.4.0: Connected to Channel 3 (HelestheticOptics DoF IPC v1).");
+    return true;
+}
+
+static void CloseOpticsSharedMemory()
+{
+    if (g_oShmView != nullptr) { UnmapViewOfFile(g_oShmView); g_oShmView = nullptr; }
+    if (g_oShmHandle != nullptr) { CloseHandle(g_oShmHandle); g_oShmHandle = nullptr; }
+}
+
+static bool TryOpenOpticsStatusMemory()
+{
+    if (g_oStatusView != nullptr)
+        return true;
+
+    g_oStatusHandle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HOBridgeStatusV1), HO_STATUS_NAME);
+    if (g_oStatusHandle == nullptr)
+        return false;
+
+    g_oStatusView = static_cast<HOBridgeStatusV1 *>(
+        MapViewOfFile(g_oStatusHandle, FILE_MAP_WRITE, 0, 0, sizeof(HOBridgeStatusV1)));
+
+    if (g_oStatusView == nullptr)
+    {
+        CloseHandle(g_oStatusHandle);
+        g_oStatusHandle = nullptr;
+        return false;
+    }
+
+    std::memset(g_oStatusView, 0, sizeof(HOBridgeStatusV1));
+    return true;
+}
+
+static void CloseOpticsStatusMemory()
+{
+    if (g_oStatusView != nullptr)
+    {
+        std::memset(g_oStatusView, 0, sizeof(HOBridgeStatusV1));
+        UnmapViewOfFile(g_oStatusView);
+        g_oStatusView = nullptr;
+    }
+    if (g_oStatusHandle != nullptr) { CloseHandle(g_oStatusHandle); g_oStatusHandle = nullptr; }
+}
+
+// ============================================================================
 //  UNIFORM RESOLUTION
 // ============================================================================
 static void ResolveStudioUniforms(effect_runtime *runtime)
@@ -564,12 +707,43 @@ static void ResolveColorUniforms(effect_runtime *runtime)
     g_cCurveDirty = true;
 }
 
+static void ResolveOpticsUniforms(effect_runtime *runtime)
+{
+    constexpr const char *FX = nullptr;
+
+    g_ou.technique = runtime->find_technique(FX, "Helesthetic_OpticsDOF");
+    if (g_ou.technique.handle == 0)
+    {
+        runtime->enumerate_techniques(FX, [](effect_runtime *rt, effect_technique tech) {
+            if (g_ou.technique.handle != 0)
+                return;
+            char name[256] = {};
+            rt->get_technique_name(tech, name);
+            if (std::strstr(name, "Helesthetic_OpticsDOF") != nullptr)
+                g_ou.technique = tech;
+        });
+    }
+
+    g_ou.active   = runtime->find_uniform_variable(FX, "HDB_Active");
+    g_ou.lens0    = runtime->find_uniform_variable(FX, "HDB_Lens0");
+    g_ou.lens1    = runtime->find_uniform_variable(FX, "HDB_Lens1");
+    g_ou.focus0   = runtime->find_uniform_variable(FX, "HDB_Focus0");
+    g_ou.focusInt = runtime->find_uniform_variable(FX, "HDB_FocusInt");
+    g_ou.bokeh0   = runtime->find_uniform_variable(FX, "HDB_Bokeh0");
+    g_ou.bokeh1   = runtime->find_uniform_variable(FX, "HDB_Bokeh1");
+    g_ou.bokehInt = runtime->find_uniform_variable(FX, "HDB_BokehInt");
+
+    g_ou.resolved = true;
+}
+
 static void OnReloadedEffects(effect_runtime *runtime)
 {
     g_u = {};
     g_cu = {};
+    g_ou = {};
     ResolveStudioUniforms(runtime);
     ResolveColorUniforms(runtime);
+    ResolveOpticsUniforms(runtime);
 }
 
 // ============================================================================
@@ -795,6 +969,63 @@ static void UpdateColorChannel(effect_runtime *runtime, uint32_t frameTick)
     }
 }
 
+// ============================================================================
+//  PER-FRAME UPDATE: CHANNEL 3 (OPTICS DOF)
+// ============================================================================
+static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
+{
+    if (!g_ou.resolved || (g_ou.active.handle == 0 && (frameTick % 30u) == 20u) || (frameTick % 120u) == 80u)
+        ResolveOpticsUniforms(runtime);
+
+    if (g_ou.active.handle == 0)
+        return;
+
+    if (g_oShmView == nullptr)
+    {
+        if ((frameTick % 30u) == 21u)
+            TryOpenOpticsSharedMemory();
+
+        if (g_oShmView == nullptr)
+        {
+            SetInt1(runtime, g_ou.active, 0);
+            return;
+        }
+    }
+
+    HOBridgeDataV1 snap;
+    std::memcpy(&snap, g_oShmView, sizeof(HOBridgeDataV1));
+
+    if (snap.magic != HO_IPC_MAGIC || snap.version != HO_IPC_VERSION)
+    {
+        SetInt1(runtime, g_ou.active, 0);
+        return;
+    }
+
+    if (snap.sequence != g_oLastSeq)
+    {
+        g_oLastSeq = snap.sequence;
+        g_oStaleFrames = 0;
+    }
+    else if (g_oStaleFrames < 1000)
+    {
+        ++g_oStaleFrames;
+    }
+
+    const int32_t dofState = (g_oStaleFrames < 90) ? static_cast<int32_t>(snap.active) : 0;
+    SetInt1(runtime, g_ou.active, dofState);
+
+    if (dofState != 1)
+        return;
+
+    SetFloat4Ptr(runtime, g_ou.lens0,  snap.lens0);
+    SetFloat4Ptr(runtime, g_ou.lens1,  snap.lens1);
+    SetFloat4Ptr(runtime, g_ou.focus0, snap.focus0);
+    SetInt4     (runtime, g_ou.focusInt, snap.focusInt[0], snap.focusInt[1], snap.focusInt[2], snap.focusInt[3]);
+    SetFloat4Ptr(runtime, g_ou.bokeh0, snap.bokeh0);
+    SetFloat4Ptr(runtime, g_ou.bokeh1, snap.bokeh1);
+    SetInt4     (runtime, g_ou.bokehInt, snap.bokehInt[0], snap.bokehInt[1], snap.bokehInt[2], snap.bokehInt[3]);
+}
+
 static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_view, resource_view)
 {
     static uint32_t frameTick = 0;
@@ -802,6 +1033,7 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
 
     UpdateStudioChannel(runtime, frameTick);
     UpdateColorChannel(runtime, frameTick);
+    UpdateOpticsChannel(runtime, frameTick);
 }
 
 // ============================================================================
@@ -816,11 +1048,15 @@ static void OnPresent(effect_runtime *runtime)
         ResolveStudioUniforms(runtime);
     if (!g_cu.resolved || (g_cu.technique.handle == 0 && (presentTick % 30u) == 15u) || (presentTick % 120u) == 60u)
         ResolveColorUniforms(runtime);
+    if (!g_ou.resolved || (g_ou.technique.handle == 0 && (presentTick % 30u) == 20u) || (presentTick % 120u) == 80u)
+        ResolveOpticsUniforms(runtime);
 
     if (g_shmView == nullptr && (presentTick % 30u) == 1u)
         TryOpenSharedMemory();
     if (g_cShmView == nullptr && (presentTick % 30u) == 16u)
         TryOpenColorSharedMemory();
+    if (g_oShmView == nullptr && (presentTick % 30u) == 21u)
+        TryOpenOpticsSharedMemory();
 
     bool effectsOn = runtime->get_effects_state();
 
@@ -921,6 +1157,55 @@ static void OnPresent(effect_runtime *runtime)
         cst.pad             = 0u;
         std::memcpy(g_cStatusView, &cst, sizeof(HCBridgeStatusV1));
     }
+
+    // --- Channel 3 (OpticsDOF) Status & 1-Click Enable ---
+    uint32_t opticsShaderState = 0;
+    if (g_ou.technique.handle != 0)
+        opticsShaderState = runtime->get_technique_state(g_ou.technique) ? 2u : 1u;
+
+    if (g_oShmView != nullptr)
+    {
+        HOBridgeDataV1 osnap;
+        std::memcpy(&osnap, g_oShmView, sizeof(HOBridgeDataV1));
+        if (osnap.magic == HO_IPC_MAGIC && osnap.version == HO_IPC_VERSION)
+        {
+            if (!g_oHasInitEnableReq)
+            {
+                g_oHasInitEnableReq = true;
+                g_oLastEnableReqSeq = osnap.requestEnableSeq;
+            }
+            else if (osnap.requestEnableSeq != g_oLastEnableReqSeq)
+            {
+                g_oLastEnableReqSeq = osnap.requestEnableSeq;
+                if (osnap.requestEnableSeq != 0)
+                {
+                    if (!effectsOn) { runtime->set_effects_state(true); effectsOn = true; }
+                    if (g_ou.technique.handle != 0 && opticsShaderState == 1u)
+                    {
+                        runtime->set_technique_state(g_ou.technique, true);
+                        opticsShaderState = 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_oStatusView == nullptr && (presentTick % 30u) == 21u)
+        TryOpenOpticsStatusMemory();
+
+    if (g_oStatusView != nullptr)
+    {
+        HOBridgeStatusV1 ost;
+        ost.magic           = HO_STATUS_MAGIC;
+        ost.version         = HO_STATUS_VERSION;
+        ost.bridgeHeartbeat = ++g_oStatusHeartbeat;
+        ost.shaderState     = opticsShaderState;
+        ost.effectsEnabled  = effectsOn ? 1u : 0u;
+        ost.bridgeVersion   = HS_BRIDGE_VERSION;
+        ost.hasUniforms     = (g_ou.active.handle != 0) ? 1u : 0u;
+        ost.pad             = 0u;
+        std::memcpy(g_oStatusView, &ost, sizeof(HOBridgeStatusV1));
+    }
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
@@ -937,6 +1222,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         TryOpenSharedMemory();
         TryOpenColorStatusMemory();
         TryOpenColorSharedMemory();
+        TryOpenOpticsStatusMemory();
+        TryOpenOpticsSharedMemory();
         break;
 
     case DLL_PROCESS_DETACH:
@@ -947,6 +1234,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         CloseStatusMemory();
         CloseColorSharedMemory();
         CloseColorStatusMemory();
+        CloseOpticsSharedMemory();
+        CloseOpticsStatusMemory();
         reshade::unregister_addon(hModule);
         break;
     }

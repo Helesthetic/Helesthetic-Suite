@@ -2,9 +2,8 @@
 - Dalamud.dll
 - Dalamud.Common.dll
 - Dalamud.Bindings.ImGui.dll
-- Dalamud.Bindings.ImGuizmo.dll (HelestheticStudio only)
-- FFXIVClientStructs.dll (HelestheticStudio only)
-- InteropGenerator.Runtime.dll (HelestheticStudio only)
+- FFXIVClientStructs.dll
+- InteropGenerator.Runtime.dll
 - Newtonsoft.Json.dll
 
 (Typically found in %AppData%\XIVLauncher\addon\Hooks\dev\)
