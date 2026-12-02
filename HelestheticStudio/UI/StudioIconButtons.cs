@@ -806,15 +806,16 @@ public static class StudioIconButtons
     }
 
     // ========================================================================
-    //  STUDIO v2.0 — PERSISTENT WORKSPACE SWITCHER (HUB | LIGHTING | COLOR)
+    //  STUDIO v2.0 — PERSISTENT WORKSPACE SWITCHER (HUB | LIGHTING | COLOR | SETTINGS)
     // ========================================================================
     public static int DrawWorkspaceSwitcher(int activeMode, bool lightingLive, bool colorLive)
     {
         float availW = ImGui.GetContentRegionAvail().X;
         const float gap = 5f;
         const float h = 28f;
-        float hubW = 66f;
-        float modW = MathF.Max(110f, MathF.Floor((availW - hubW - gap * 2f) * 0.5f));
+        float hubW = 64f;
+        float gearW = 34f;
+        float modW = MathF.Max(105f, MathF.Floor((availW - hubW - gearW - gap * 3f) * 0.5f));
 
         var dl = ImGui.GetWindowDrawList();
 
@@ -835,7 +836,61 @@ public static class StudioIconButtons
             new Vector4(0.28f, 0.92f, 0.62f, 1f), colorLive, 2, dl))
             activeMode = 2;
 
+        ImGui.SameLine(0, gap);
+        // 3: Settings (Gear icon)
+        if (DrawSwitcherGearButton("##ws_settings", new Vector2(gearW, h), activeMode == 3,
+            new Vector4(0.45f, 0.85f, 1.00f, 1f), dl))
+            activeMode = 3;
+
         return activeMode;
+    }
+
+    private static bool DrawSwitcherGearButton(
+        string id, Vector2 size, bool active, Vector4 accent, ImDrawListPtr dl)
+    {
+        size = new Vector2(MathF.Max(28f, size.X), MathF.Max(22f, size.Y));
+        Vector2 origin = ImGui.GetCursorScreenPos();
+        Vector2 maxPos = origin + size;
+
+        bool clicked = ImGui.InvisibleButton(id, size);
+        bool hov = ImGui.IsItemHovered();
+
+        Vector4 bg = active
+            ? new Vector4(0.20f, 0.21f, 0.26f, 1.0f)
+            : (hov ? new Vector4(0.16f, 0.17f, 0.21f, 1.0f) : new Vector4(0.11f, 0.11f, 0.14f, 0.96f));
+        Vector4 border = active
+            ? new Vector4(accent.X, accent.Y, accent.Z, 0.75f)
+            : new Vector4(0.30f, 0.31f, 0.36f, hov ? 0.85f : 0.48f);
+
+        dl.AddRectFilled(origin, maxPos, ImGui.ColorConvertFloat4ToU32(bg), 5f);
+        dl.AddRect(origin, maxPos, ImGui.ColorConvertFloat4ToU32(border), 5f, ImDrawFlags.None, active ? 1.3f : 1.0f);
+
+        if (active)
+        {
+            dl.AddRectFilled(
+                new Vector2(origin.X + 4f, maxPos.Y - 2.4f),
+                new Vector2(maxPos.X - 4f, maxPos.Y),
+                ImGui.ColorConvertFloat4ToU32(accent), 1.5f);
+        }
+
+        Vector4 fg = active ? accent : (hov ? new Vector4(0.92f, 0.94f, 0.98f, 1f) : new Vector4(0.72f, 0.75f, 0.82f, 0.94f));
+        uint uFg = ImGui.ColorConvertFloat4ToU32(fg);
+
+        Vector2 c = new(origin.X + size.X * 0.5f, origin.Y + size.Y * 0.5f - (active ? 0.5f : 0f));
+        // Clean 8-tooth vector gear
+        dl.AddCircle(c, 4.4f, uFg, 18, 1.6f);
+        dl.AddCircleFilled(c, 1.8f, uFg, 12);
+        for (int k = 0; k < 8; k++)
+        {
+            float a = (k / 8f) * MathF.PI * 2f;
+            Vector2 dir = new(MathF.Cos(a), MathF.Sin(a));
+            dl.AddLine(c + dir * 4.7f, c + dir * 6.8f, uFg, 1.8f);
+        }
+
+        if (hov)
+            ImGui.SetTooltip("Studio Settings\nAutomation, Window Opacity, 3D Gizmo Scale, Defaults & Bridge Diagnostics.");
+
+        return clicked;
     }
 
     private static bool DrawSwitcherPill(
@@ -1308,6 +1363,34 @@ public static class StudioIconButtons
         return clicked;
     }
 
+    // Quick Rig 4: Dual Neon Tubes (Signature vertical glowing bars framing center)
+    public static bool DrawRigNeonTubesButton(string id, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, false, true, false, new(0.28f, 0.92f, 0.96f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        dl.AddRectFilled(c + new Vector2(-6.2f, -5.5f), c + new Vector2(-3.6f, 5.5f), U32(1.00f, 0.74f, 0.30f, 0.95f), 1.3f);
+        dl.AddRectFilled(c + new Vector2( 3.6f, -5.5f), c + new Vector2( 6.2f, 5.5f), U32(0.26f, 0.94f, 0.92f, 0.95f), 1.3f);
+        dl.AddCircle(c, 2.3f, col, 14, 1.3f);
+        return clicked;
+    }
+
+    // Quick Rig 5: Beauty Ring + Spline Arch Halo
+    public static bool DrawRigRingHaloButton(string id, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, false, true, false, new(0.95f, 0.58f, 1.00f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        dl.AddCircle(c + new Vector2(0f, 1.2f), 4.2f, col, 18, 1.55f);
+        // Upper glowing arch
+        Vector2 a0 = c + new Vector2(-6.8f, -1.0f);
+        Vector2 a1 = c + new Vector2(-3.4f, -5.8f);
+        Vector2 a2 = c + new Vector2( 3.4f, -5.8f);
+        Vector2 a3 = c + new Vector2( 6.8f, -1.0f);
+        dl.AddLine(a0, a1, col, 1.4f);
+        dl.AddLine(a1, a2, col, 1.4f);
+        dl.AddLine(a2, a3, col, 1.4f);
+        return clicked;
+    }
+
     // Align Rig to Active Camera PoV (Crosshair reticle + camera-lock target)
     public static bool DrawAlignToCameraButton(string id, bool enabled, Vector2 size, string tooltip)
     {
@@ -1378,6 +1461,203 @@ public static class StudioIconButtons
         dl.AddLine(sun + new Vector2(-0.5f, 3.8f), c + new Vector2( 1.2f,  6.4f), col, 1.35f);
         dl.AddLine(sun + new Vector2(4.2f,  0.0f), c + new Vector2( 6.8f,  2.6f), col, 1.35f);
         DrawMiniPlus(dl, c + new Vector2(7.0f, -5.5f), col);
+        return clicked;
+    }
+
+    // Spawn Tube / LED Bar (+Tube: sleek glowing diagonal capsule + mini '+')
+    public static bool DrawSpawnTubeLightButton(string id, bool enabled, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, false, enabled, false, new(0.28f, 0.94f, 0.96f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        Vector2 p0 = c + new Vector2(-6.0f,  5.0f);
+        Vector2 p1 = c + new Vector2( 3.5f, -4.5f);
+        dl.AddLine(p0, p1, col, 3.0f);
+        dl.AddCircleFilled(p0, 1.6f, col, 10);
+        dl.AddCircleFilled(p1, 1.6f, col, 10);
+        DrawMiniPlus(dl, c + new Vector2(7.0f, -5.5f), col);
+        return clicked;
+    }
+
+    // Spawn Ring Light (+Ring: crisp circular halo + mini '+')
+    public static bool DrawSpawnRingLightButton(string id, bool enabled, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, false, enabled, false, new(1.00f, 0.86f, 0.45f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        Vector2 sc = c + new Vector2(-1.5f, 0.5f);
+        dl.AddCircle(sc, 5.2f, col, 20, 2.0f);
+        DrawMiniPlus(dl, c + new Vector2(7.0f, -5.5f), col);
+        return clicked;
+    }
+
+    // Spawn 3D Curved Spline Light (+Spline: Bezier arch curve + 3 control dots + mini '+')
+    public static bool DrawSpawnSplineLightButton(string id, bool enabled, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, false, enabled, false, new(0.95f, 0.56f, 1.00f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        Vector2 b0 = c + new Vector2(-7.2f,  4.8f);
+        Vector2 b1 = c + new Vector2(-1.5f, -5.8f);
+        Vector2 b2 = c + new Vector2( 4.2f,  4.8f);
+        Vector2 prev = b0;
+        for (int s = 1; s <= 8; s++)
+        {
+            float t = s / 8f;
+            float omt = 1f - t;
+            Vector2 cur = omt * omt * b0 + 2f * omt * t * b1 + t * t * b2;
+            dl.AddLine(prev, cur, col, 1.85f);
+            prev = cur;
+        }
+        dl.AddCircleFilled(b0, 1.5f, col, 8);
+        dl.AddCircleFilled(b2, 1.5f, col, 8);
+        DrawMiniPlus(dl, c + new Vector2(7.0f, -5.5f), col);
+        return clicked;
+    }
+
+    // Spawn Plane Light (+Plane: angled 3D rectangular softbox panel + emission arrows + mini '+')
+    public static bool DrawSpawnPlaneLightButton(string id, bool enabled, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, false, enabled, false, new(0.56f, 0.86f, 1.00f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        // Perspective 3D rectangle panel
+        Vector2 p0 = c + new Vector2(-7.0f, -3.5f);
+        Vector2 p1 = c + new Vector2( 2.8f, -5.2f);
+        Vector2 p2 = c + new Vector2( 4.2f,  3.8f);
+        Vector2 p3 = c + new Vector2(-5.6f,  5.5f);
+        dl.AddQuadFilled(p0, p1, p2, p3, U32(0.56f, 0.86f, 1.00f, 0.22f));
+        dl.AddQuad(p0, p1, p2, p3, col, 1.5f);
+        // Center emit arrow
+        dl.AddLine(c + new Vector2(-1.4f, 0.2f), c + new Vector2(1.4f, 2.8f), col, 1.25f);
+        DrawMiniPlus(dl, c + new Vector2(7.0f, -5.5f), col);
+        return clicked;
+    }
+
+    // Spawn IES Photometric Light (+IES: scalloped double-lobe photometric beam + mini '+')
+    public static bool DrawSpawnIesLightButton(string id, bool enabled, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, false, enabled, false, new(1.00f, 0.76f, 0.32f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        Vector2 top = c + new Vector2(-1.5f, -5.5f);
+        dl.AddCircleFilled(top, 2.0f, col, 10);
+        // Photometric scalloped lobes (classic V-Ray IES silhouette!)
+        Vector2 lOut = c + new Vector2(-7.2f,  4.8f);
+        Vector2 lIn  = c + new Vector2(-3.8f,  2.2f);
+        Vector2 mid  = c + new Vector2(-1.5f,  6.0f);
+        Vector2 rIn  = c + new Vector2( 0.8f,  2.2f);
+        Vector2 rOut = c + new Vector2( 4.2f,  4.8f);
+        dl.AddLine(top, lOut, col, 1.35f);
+        dl.AddLine(lOut, lIn, col, 1.35f);
+        dl.AddLine(lIn, mid, col, 1.35f);
+        dl.AddLine(mid, rIn, col, 1.35f);
+        dl.AddLine(rIn, rOut, col, 1.35f);
+        dl.AddLine(rOut, top, col, 1.35f);
+        DrawMiniPlus(dl, c + new Vector2(7.0f, -5.5f), col);
+        return clicked;
+    }
+
+    // 3D Gizmo Operation Button: 0 = Move (Translate), 1 = Rotate, 2 = Scale
+    public static bool DrawGizmoOpButton(string id, int opKind, bool active, Vector2 size, string tooltip)
+    {
+        Vector4 accent = opKind switch
+        {
+            0 => new(0.35f, 0.86f, 1.00f, 1f), // Move (Cyan)
+            1 => new(1.00f, 0.78f, 0.28f, 1f), // Rotate (Amber)
+            _ => new(0.32f, 0.94f, 0.62f, 1f), // Scale (Mint)
+        };
+        bool clicked = DrawToolButtonBase(id, size, active, true, false, accent, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+
+        if (opKind == 0) // 4-way Move arrows
+        {
+            float r = 6.2f;
+            dl.AddLine(new Vector2(c.X - r, c.Y), new Vector2(c.X + r, c.Y), col, 1.45f);
+            dl.AddLine(new Vector2(c.X, c.Y - r), new Vector2(c.X, c.Y + r), col, 1.45f);
+            // Arrowheads
+            dl.AddTriangleFilled(new(c.X, c.Y - r - 1.2f), new(c.X - 2.3f, c.Y - r + 2.0f), new(c.X + 2.3f, c.Y - r + 2.0f), col);
+            dl.AddTriangleFilled(new(c.X, c.Y + r + 1.2f), new(c.X - 2.3f, c.Y + r - 2.0f), new(c.X + 2.3f, c.Y + r - 2.0f), col);
+            dl.AddTriangleFilled(new(c.X - r - 1.2f, c.Y), new(c.X - r + 2.0f, c.Y - 2.3f), new(c.X - r + 2.0f, c.Y + 2.3f), col);
+            dl.AddTriangleFilled(new(c.X + r + 1.2f, c.Y), new(c.X + r - 2.0f, c.Y - 2.3f), new(c.X + r - 2.0f, c.Y + 2.3f), col);
+        }
+        else if (opKind == 1) // 3D Rotate orbit ring + arrowhead
+        {
+            float r = 5.4f;
+            const int segs = 14;
+            float a0 = -MathF.PI * 0.72f;
+            float a1 =  MathF.PI * 0.85f;
+            Vector2 prev = c + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * r;
+            for (int i = 1; i <= segs; i++)
+            {
+                float a = a0 + (i / (float)segs) * (a1 - a0);
+                Vector2 pt = c + new Vector2(MathF.Cos(a), MathF.Sin(a)) * r;
+                dl.AddLine(prev, pt, col, 1.55f);
+                prev = pt;
+            }
+            // Arrowhead at end
+            dl.AddTriangleFilled(prev + new Vector2(1.2f, 0.8f), prev + new Vector2(-3.2f, 1.4f), prev + new Vector2(-0.6f, -3.0f), col);
+            dl.AddCircleFilled(c, 1.7f, col, 10);
+        }
+        else // Scale: inner box + expanding corner arrows
+        {
+            dl.AddRect(c - new Vector2(5.4f, 5.4f), c + new Vector2(5.4f, 5.4f), col, 1.2f, ImDrawFlags.None, 1.25f);
+            dl.AddRectFilled(c - new Vector2(2.2f, 2.2f), c + new Vector2(2.2f, 2.2f), col, 0.8f);
+            // Corner ticks
+            dl.AddLine(c + new Vector2(2.0f, -2.0f), c + new Vector2(5.6f, -5.6f), col, 1.4f);
+            dl.AddLine(c + new Vector2(-2.0f, 2.0f), c + new Vector2(-5.6f, 5.6f), col, 1.4f);
+        }
+        return clicked;
+    }
+
+    // 3D Gizmo Scope Button: wholeObject == true (Uniform Object Cube) vs false (Edit Individual Points)
+    public static bool DrawGizmoScopeButton(string id, bool wholeObject, bool active, Vector2 size, string tooltip)
+    {
+        Vector4 accent = wholeObject ? new(0.62f, 0.82f, 1.00f, 1f) : new(0.95f, 0.56f, 1.00f, 1f);
+        bool clicked = DrawToolButtonBase(id, size, active, true, false, accent, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+
+        if (wholeObject) // Isometric 3D cube (Whole Object mode)
+        {
+            Vector2 top = c + new Vector2(0f, -6.0f);
+            Vector2 rT  = c + new Vector2(5.4f, -2.8f);
+            Vector2 rB  = c + new Vector2(5.4f,  3.2f);
+            Vector2 bot = c + new Vector2(0f,   6.2f);
+            Vector2 lB  = c + new Vector2(-5.4f, 3.2f);
+            Vector2 lT  = c + new Vector2(-5.4f,-2.8f);
+            dl.AddLine(top, rT, col, 1.35f); dl.AddLine(rT, rB, col, 1.35f);
+            dl.AddLine(rB, bot, col, 1.35f); dl.AddLine(bot, lB, col, 1.35f);
+            dl.AddLine(lB, lT, col, 1.35f);  dl.AddLine(lT, top, col, 1.35f);
+            dl.AddLine(c, top, col, 1.15f);  dl.AddLine(c, rB, col, 1.15f); dl.AddLine(c, lB, col, 1.15f);
+        }
+        else // Vertex / Control Points mode (3 nodes linked by curve)
+        {
+            Vector2 p0 = c + new Vector2(-5.6f,  3.6f);
+            Vector2 p1 = c + new Vector2( 0.0f, -4.4f);
+            Vector2 p2 = c + new Vector2( 5.6f,  3.6f);
+            dl.AddLine(p0, p1, col, 1.25f);
+            dl.AddLine(p1, p2, col, 1.25f);
+            dl.AddCircleFilled(p0, 2.0f, col, 10);
+            dl.AddCircleFilled(p1, 2.2f, col, 10);
+            dl.AddCircleFilled(p2, 2.0f, col, 10);
+        }
+        return clicked;
+    }
+
+    // Select All Lights Group button (dashed/bracketed multi-node group)
+    public static bool DrawSelectAllLightsButton(string id, bool allSelected, bool enabled, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, allSelected, enabled, false, new(0.35f, 0.88f, 1.00f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        // Corner selection brackets
+        float bx = 6.2f, by = 5.2f, t = 2.6f;
+        dl.AddLine(c + new Vector2(-bx, -by), c + new Vector2(-bx + t, -by), col, 1.3f);
+        dl.AddLine(c + new Vector2(-bx, -by), c + new Vector2(-bx, -by + t), col, 1.3f);
+        dl.AddLine(c + new Vector2( bx, -by), c + new Vector2( bx - t, -by), col, 1.3f);
+        dl.AddLine(c + new Vector2( bx, -by), c + new Vector2( bx, -by + t), col, 1.3f);
+        dl.AddLine(c + new Vector2(-bx,  by), c + new Vector2(-bx + t,  by), col, 1.3f);
+        dl.AddLine(c + new Vector2(-bx,  by), c + new Vector2(-bx,  by - t), col, 1.3f);
+        dl.AddLine(c + new Vector2( bx,  by), c + new Vector2( bx - t,  by), col, 1.3f);
+        dl.AddLine(c + new Vector2( bx,  by), c + new Vector2( bx,  by - t), col, 1.3f);
+        // 3 grouped light nodes inside
+        dl.AddCircleFilled(c + new Vector2(-2.6f, -1.6f), 1.7f, col, 10);
+        dl.AddCircleFilled(c + new Vector2( 2.6f, -1.6f), 1.7f, col, 10);
+        dl.AddCircleFilled(c + new Vector2( 0.0f,  2.4f), 1.7f, col, 10);
         return clicked;
     }
 
@@ -1732,6 +2012,71 @@ public static class StudioIconButtons
             dl.AddTriangleFilled(c, lft, bl, col);
             dl.AddTriangleFilled(c, lft, tl, col);
         }
+
+        return clicked;
+    }
+
+    // ========================================================================
+    //  NATIVE FFXIV ENGINE LIGHT SPAWN ICONS (0=Point, 1=Spot, 2=Flat, 3=Sun)
+    // ========================================================================
+    public static bool DrawSpawnGameLightButton(string id, int kind, bool enabled, Vector2 size, string tooltip)
+    {
+        Vector4 emerald = new(0.28f, 0.94f, 0.68f, 1f);
+        bool clicked = DrawToolButtonBase(id, size, false, enabled, false, emerald, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        uint dimCol = ImGui.ColorConvertFloat4ToU32(new Vector4(emerald.X, emerald.Y, emerald.Z, enabled ? 0.42f : 0.16f));
+
+        switch (kind)
+        {
+            case 0: // Game Point: glowing orb + 4 cardinal ticks
+                dl.AddCircleFilled(c, 2.7f, col, 14);
+                dl.AddCircle(c, 5.2f, dimCol, 16, 1.1f);
+                dl.AddLine(c + new Vector2(0f, -6.8f), c + new Vector2(0f, -4.2f), col, 1.3f);
+                dl.AddLine(c + new Vector2(0f,  4.2f), c + new Vector2(0f,  6.8f), col, 1.3f);
+                dl.AddLine(c + new Vector2(-6.8f, 0f), c + new Vector2(-4.2f, 0f), col, 1.3f);
+                dl.AddLine(c + new Vector2( 4.2f, 0f), c + new Vector2( 6.8f, 0f), col, 1.3f);
+                break;
+
+            case 1: // Game Spot: angled lamp head + crisp cone beams
+                dl.AddCircleFilled(c + new Vector2(-3.5f, -4.5f), 2.1f, col, 12);
+                dl.AddTriangle(
+                    c + new Vector2(-3.0f, -3.8f),
+                    c + new Vector2( 6.2f,  1.2f),
+                    c + new Vector2(-0.5f,  6.2f),
+                    col, 1.35f);
+                dl.AddTriangleFilled(
+                    c + new Vector2(-3.0f, -3.8f),
+                    c + new Vector2( 6.2f,  1.2f),
+                    c + new Vector2(-0.5f,  6.2f),
+                    dimCol);
+                break;
+
+            case 2: // Game Flat: tilted rectangular softbox + forward emission arrows
+                dl.AddQuad(
+                    c + new Vector2(-5.5f, -4.8f),
+                    c + new Vector2( 1.5f, -6.0f),
+                    c + new Vector2( 1.5f,  4.6f),
+                    c + new Vector2(-5.5f,  5.8f),
+                    col, 1.4f);
+                dl.AddLine(c + new Vector2(2.6f, -2.5f), c + new Vector2(6.5f, -2.5f), col, 1.3f);
+                dl.AddLine(c + new Vector2(2.6f,  0.5f), c + new Vector2(6.8f,  0.5f), col, 1.3f);
+                dl.AddLine(c + new Vector2(2.6f,  3.5f), c + new Vector2(6.5f,  3.5f), col, 1.3f);
+                break;
+
+            default: // Game Sun: crisp parallel directional sun disc + rays
+                dl.AddCircle(c, 3.0f, col, 14, 1.4f);
+                for (int k = 0; k < 8; k++)
+                {
+                    float a = k * (MathF.PI * 0.25f);
+                    var dir = new Vector2(MathF.Cos(a), MathF.Sin(a));
+                    dl.AddLine(c + dir * 4.5f, c + dir * 6.8f, col, 1.25f);
+                }
+                break;
+        }
+
+        // Tiny emerald dot in top-right corner marking Native FFXIV Engine Light
+        dl.AddCircleFilled(c + new Vector2(size.X * 0.5f - 4.2f, -size.Y * 0.5f + 4.2f), 1.8f,
+            ImGui.ColorConvertFloat4ToU32(new Vector4(0.28f, 0.94f, 0.68f, enabled ? 0.95f : 0.30f)), 8);
 
         return clicked;
     }

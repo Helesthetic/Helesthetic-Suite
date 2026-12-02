@@ -68,7 +68,11 @@ public sealed class FullScenePresetDto
                 studio.ImportPresetDto(dto.Lighting, anchorPos, anchorFwd);
 
             if (dto.Ssgi != null)
-                ssgi.Settings = dto.Ssgi.Clone();
+            {
+                var s = dto.Ssgi.Clone();
+                s.Sanitize();
+                ssgi.Settings = s;
+            }
 
             if (dto.Color != null)
                 color.LoadSnapshot(dto.Color);

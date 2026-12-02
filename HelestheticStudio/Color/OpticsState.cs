@@ -42,6 +42,38 @@ public sealed class OpticsDofSettings
 
     public OpticsDofSettings Clone() => (OpticsDofSettings)MemberwiseClone();
 
+    public void Sanitize()
+    {
+        static float ClampFinite(float v, float min, float max, float fallback) =>
+            float.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
+
+        LensLabel          = string.IsNullOrWhiteSpace(LensLabel) ? "50mm f/1.8 Standard (Full Frame)" : LensLabel;
+        SensorWidth        = ClampFinite(SensorWidth, 12.0f, 70.0f, 36.0f);
+        FocalLength        = ClampFinite(FocalLength, 12.0f, 250.0f, 50.0f);
+        FNumber            = ClampFinite(FNumber, 0.85f, 22.0f, 2.0f);
+        FarMeters          = ClampFinite(FarMeters, 5.0f, 500.0f, 120.0f);
+        BlurScale          = ClampFinite(BlurScale, 0.0f, 2.0f, 0.48f);
+        MaxBlur            = ClampFinite(MaxBlur, 1.0f, 80.0f, 36.0f);
+        FocusMode          = Math.Clamp(FocusMode, 0, 2);
+        AutoFocusMetering  = Math.Clamp(AutoFocusMetering, 0, 2);
+        TargetHeadOffsetY  = ClampFinite(TargetHeadOffsetY, 0.2f, 3.0f, 1.48f);
+        FocusPointX        = ClampFinite(FocusPointX, 0.0f, 1.0f, 0.50f);
+        FocusPointY        = ClampFinite(FocusPointY, 0.0f, 1.0f, 0.45f);
+        AutoFocusRadius    = ClampFinite(AutoFocusRadius, 0.001f, 0.15f, 0.010f);
+        FocusSpeed         = ClampFinite(FocusSpeed, 0.5f, 30.0f, 7.0f);
+        ManualFocusMeters  = ClampFinite(ManualFocusMeters, 0.15f, 200.0f, 3.0f);
+        Samples            = Math.Clamp(Samples, 16, 128);
+        Blades             = Math.Clamp(Blades, 3, 15);
+        BladeRotation      = ClampFinite(BladeRotation, -180.0f, 180.0f, 0.0f);
+        BladeCurvature     = ClampFinite(BladeCurvature, 0.0f, 1.0f, 0.35f);
+        AnamorphicRatio    = ClampFinite(AnamorphicRatio, 0.5f, 2.5f, 1.00f);
+        HighlightBoost     = ClampFinite(HighlightBoost, 0.0f, 25.0f, 7.5f);
+        HighlightThreshold = ClampFinite(HighlightThreshold, 0.05f, 1.0f, 0.55f);
+        EdgeBright         = ClampFinite(EdgeBright, 0.0f, 1.0f, 0.14f);
+        CatEye             = ClampFinite(CatEye, 0.0f, 1.0f, 0.22f);
+        ChromaticAberration = ClampFinite(ChromaticAberration, 0.0f, 1.0f, 0.08f);
+    }
+
     public string SensorFormatLabel => SensorWidth switch
     {
         >= 48.0f => "Medium Format",

@@ -95,9 +95,10 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
     private const uint StatusVersion = 1u;
     private const string StatusMapName = @"Local\HelestheticColorStatus_v1";
 
-    private readonly MemoryMappedFile _mmf;
-    private readonly MemoryMappedViewAccessor _view;
+    private readonly MemoryMappedFile? _mmf;
+    private readonly MemoryMappedViewAccessor? _view;
     private uint _sequence;
+    private uint _lastPublishedCurveSeq;
 
     private MemoryMappedFile? _statusMmf;
     private MemoryMappedViewAccessor? _statusView;
@@ -105,25 +106,39 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
     private int _staleStatusFrames = 999;
 
     public uint BridgeVersion { get; private set; }
+    public bool IsReady => _view != null;
 
     public ColorBridgeIpc()
     {
-        int size = sizeof(HCBridgeDataV1);
-        _mmf = MemoryMappedFile.CreateOrOpen(IpcMapName, size, MemoryMappedFileAccess.ReadWrite);
-        _view = _mmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.ReadWrite);
+        try
+        {
+            int size = sizeof(HCBridgeDataV1);
+            _mmf = MemoryMappedFile.CreateOrOpen(IpcMapName, size, MemoryMappedFileAccess.ReadWrite);
+            _view = _mmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.ReadWrite);
+        }
+        catch
+        {
+            try { _view?.Dispose(); } catch { }
+            try { _mmf?.Dispose(); } catch { }
+            _view = null;
+            _mmf = null;
+        }
     }
 
     public void Publish(ColorState state, bool active, uint requestEnableSeq)
     {
+        if (_view == null) return;
         var look = state.ActiveLook;
         var cam = look.Camera;
 
+        bool curveChanged = state.CurveSequence != _lastPublishedCurveSeq;
         HCBridgeDataV1 data = default;
         data.Magic            = IpcMagic;
         data.Version          = IpcVersion;
         data.Sequence         = ++_sequence;
         data.Active           = active ? 1u : 0u;
-        data.CurveSequence    = state.CurveSequence;
+        // Write previous CurveSequence first so render thread never sees new seq with partial CurveLUT!
+        data.CurveSequence    = curveChanged ? _lastPublishedCurveSeq : state.CurveSequence;
         data.RequestEnableSeq = requestEnableSeq;
         data.MasterStrength   = Math.Clamp(look.MasterStrength, 0f, 1f);
 
@@ -192,6 +207,13 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
         }
 
         _view.Write(0, ref data);
+        if (curveChanged)
+        {
+            Thread.MemoryBarrier();
+            uint newSeq = state.CurveSequence;
+            _view.Write(16, newSeq); // Commit CurveSequence AFTER full 65-entry CurveLUT is visible
+            _lastPublishedCurveSeq = newSeq;
+        }
     }
 
     public ColorConnectionStatus PollStatus()
@@ -245,20 +267,23 @@ public sealed unsafe class ColorBridgeIpc : IDisposable
 
     public void Dispose()
     {
-        try
+        if (_view != null)
         {
-            HCBridgeDataV1 off = default;
-            off.Magic = IpcMagic;
-            off.Version = IpcVersion;
-            off.Sequence = ++_sequence;
-            off.Active = 0;
-            _view.Write(0, ref off);
+            try
+            {
+                HCBridgeDataV1 off = default;
+                off.Magic = IpcMagic;
+                off.Version = IpcVersion;
+                off.Sequence = ++_sequence;
+                off.Active = 0;
+                _view.Write(0, ref off);
+            }
+            catch { }
         }
-        catch { }
 
-        _statusView?.Dispose();
-        _statusMmf?.Dispose();
-        _view.Dispose();
-        _mmf.Dispose();
+        try { _statusView?.Dispose(); } catch { }
+        try { _statusMmf?.Dispose(); } catch { }
+        try { _view?.Dispose(); } catch { }
+        try { _mmf?.Dispose(); } catch { }
     }
 }

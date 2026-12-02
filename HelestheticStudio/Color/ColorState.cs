@@ -216,16 +216,65 @@ public sealed class ColorState
 
     private static void EnsureValidArrays(ColorGradingSnapshot s)
     {
+        static float ClampF(float v, float min, float max, float fb) => float.IsFinite(v) ? Math.Clamp(v, min, max) : fb;
+        static Vector3 ClampV3(Vector3 v, float min, float max, Vector3 fb) => new(
+            ClampF(v.X, min, max, fb.X), ClampF(v.Y, min, max, fb.Y), ClampF(v.Z, min, max, fb.Z));
+        static List<Vector2> SanitizeCurve(List<Vector2>? pts)
+        {
+            if (pts == null || pts.Count < 2) return SplineMath.CreateIdentityPoints();
+            var res = new List<Vector2>(pts.Count);
+            foreach (var p in pts)
+                res.Add(new Vector2(ClampF(p.X, 0f, 1f, 0.5f), ClampF(p.Y, 0f, 1f, 0.5f)));
+            return res;
+        }
+
         if (s.Camera == null) s.Camera = new CameraProfile();
         if (s.Camera.CalibBands == null || s.Camera.CalibBands.Length != 6)
             s.Camera.CalibBands = new Vector3[6];
+        for (int i = 0; i < 6; i++)
+            s.Camera.CalibBands[i] = ClampV3(s.Camera.CalibBands[i], -1f, 1f, Vector3.Zero);
+
         if (s.Optics == null)
             s.Optics = OpticsPresetCatalog.GetDefaultForCamera(s.CameraProfileId ?? "neutral_bypass");
+        s.Optics.Sanitize();
+
         if (s.UserHSL == null || s.UserHSL.Length != 6)
             s.UserHSL = new Vector3[6];
-        if (s.MasterCurve == null || s.MasterCurve.Count < 2) s.MasterCurve = SplineMath.CreateIdentityPoints();
-        if (s.RedCurve == null || s.RedCurve.Count < 2) s.RedCurve = SplineMath.CreateIdentityPoints();
-        if (s.GreenCurve == null || s.GreenCurve.Count < 2) s.GreenCurve = SplineMath.CreateIdentityPoints();
-        if (s.BlueCurve == null || s.BlueCurve.Count < 2) s.BlueCurve = SplineMath.CreateIdentityPoints();
+        for (int i = 0; i < 6; i++)
+            s.UserHSL[i] = ClampV3(s.UserHSL[i], -1f, 1f, Vector3.Zero);
+
+        s.MasterStrength = ClampF(s.MasterStrength, 0f, 1f, 1f);
+        s.ProfileStrength = ClampF(s.ProfileStrength, 0f, 1.5f, 0f);
+        s.Temperature = ClampF(s.Temperature, -1f, 1f, 0f);
+        s.Tint = ClampF(s.Tint, -1f, 1f, 0f);
+        s.Exposure = ClampF(s.Exposure, -4f, 4f, 0f);
+        s.Contrast = ClampF(s.Contrast, -1f, 1f, 0f);
+        s.ContrastPivot = ClampF(s.ContrastPivot, 0.05f, 0.95f, 0.435f);
+        s.Highlights = ClampF(s.Highlights, -1f, 1f, 0f);
+        s.Shadows = ClampF(s.Shadows, -1f, 1f, 0f);
+        s.Whites = ClampF(s.Whites, -1f, 1f, 0f);
+        s.Blacks = ClampF(s.Blacks, -1f, 1f, 0f);
+        s.Clarity = ClampF(s.Clarity, -1f, 1f, 0f);
+        s.ClarityRadius = ClampF(s.ClarityRadius, 0.5f, 5f, 1.75f);
+        s.ClarityEdgeProtect = ClampF(s.ClarityEdgeProtect, 0f, 1f, 0.65f);
+        s.WheelsStrength = ClampF(s.WheelsStrength, 0f, 1.5f, 0.35f);
+        var neutral = new Vector3(0.5f, 0.5f, 0.5f);
+        s.LiftColor = ClampV3(s.LiftColor, 0f, 1f, neutral);
+        s.GammaColor = ClampV3(s.GammaColor, 0f, 1f, neutral);
+        s.GainColor = ClampV3(s.GainColor, 0f, 1f, neutral);
+        s.Vibrance = ClampF(s.Vibrance, -1f, 1f, 0f);
+        s.Saturation = ClampF(s.Saturation, -1f, 1f, 0f);
+        s.CurveMode = Math.Clamp(s.CurveMode, 0, 2);
+        s.MasterBlendMode = Math.Clamp(s.MasterBlendMode, 0, 2);
+        s.MasterCurve = SanitizeCurve(s.MasterCurve);
+        s.RedCurve = SanitizeCurve(s.RedCurve);
+        s.GreenCurve = SanitizeCurve(s.GreenCurve);
+        s.BlueCurve = SanitizeCurve(s.BlueCurve);
+        s.TonemapMode = Math.Clamp(s.TonemapMode, 0, 4);
+        s.TonemapBlend = ClampF(s.TonemapBlend, 0f, 1f, 1f);
+        s.SoftLightOpacity = ClampF(s.SoftLightOpacity, 0f, 1f, 0f);
+        s.SoftLightShadowProtect = ClampF(s.SoftLightShadowProtect, 0f, 1f, 0f);
+        s.SoftLightHighlightProtect = ClampF(s.SoftLightHighlightProtect, 0f, 1f, 0f);
+        s.SoftLightChromaControl = ClampF(s.SoftLightChromaControl, 0f, 1f, 1f);
     }
 }

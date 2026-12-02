@@ -412,7 +412,11 @@ public sealed class ColorView
 
         ImGui.PopItemWidth();
         if (!string.IsNullOrEmpty(_statusToast))
-            ImGui.TextColored(new Vector4(0.45f, 0.85f, 1f, 1f), _statusToast);
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.45f, 0.85f, 1f, 1f));
+            ImGui.TextUnformatted(_statusToast);
+            ImGui.PopStyleColor();
+        }
     }
 
     // ========================================================================
@@ -986,7 +990,11 @@ public sealed class ColorView
         ImGui.TextDisabled("Double-click to load, or right-click to Load / Delete.");
 
         if (!string.IsNullOrEmpty(_statusToast))
-            ImGui.TextColored(new Vector4(0.45f, 0.85f, 1f, 1f), _statusToast);
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.45f, 0.85f, 1f, 1f));
+            ImGui.TextUnformatted(_statusToast);
+            ImGui.PopStyleColor();
+        }
     }
 
     private void SavePreset(string rawName)

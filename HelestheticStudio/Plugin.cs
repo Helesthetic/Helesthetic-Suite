@@ -29,17 +29,26 @@ public sealed class Plugin : IDalamudPlugin
     // Shared 3D Camera & Target Tracker (1x/frame for all 4 channels!)
     private readonly SharedCameraTracker _cam = new();
 
-    // 4-Channel Bridge IPCs
+    // 4-Channel Bridge IPCs + Companion IES Photometric Manager
     private readonly BridgeIpc _lightIpc;
     private readonly ColorBridgeIpc _colorIpc;
     private readonly OpticsBridgeIpc _opticsIpc;
     private readonly SsgiBridgeIpc _ssgiIpc;
+    private readonly IesProfileManager _iesManager;
+    private readonly NativeGameLightManager _nativeGameLights = new();
 
     // Unified States
     private readonly StudioState _studioState = new();
     private readonly SsgiState _ssgiState = new();
     private readonly ColorState _colorState = new();
     private readonly CameraCatalog _cameraCatalog = new();
+
+    // Persistent Config & Settings View
+    private readonly StudioConfig _config;
+    private readonly SettingsView _settingsView = new();
+    private readonly string _configRoot;
+    private readonly string _lightPresetDir;
+    private readonly string _colorPresetDir;
 
     // Modular Workspaces
     private readonly LightingView _lightingView;
@@ -53,8 +62,10 @@ public sealed class Plugin : IDalamudPlugin
 
     // Live UI & Bridge Status
     private bool _windowOpen = false;
-    private int _workspaceMode = 0; // 0 = Studio Hub, 1 = Lighting & GI, 2 = Camera & Color
+    private int _workspaceMode = 0; // 0 = Studio Hub, 1 = Lighting & GI, 2 = Camera & Color, 3 = Settings
     private int _hubSubTab = 0;     // 0 = Full Scene Presets, 1 = User Guide, 2 = Patch Notes
+    private bool _wasInGpose = false;
+    private bool _prevLightOn, _prevSsgiOn, _prevColorOn, _prevDofOn;
     private float _lastEffectiveFocalMm = 50f;
     private Vector2 _lastEffectiveFocusUV = new(0.5f, 0.45f);
 
@@ -75,7 +86,8 @@ public sealed class Plugin : IDalamudPlugin
         IObjectTable objectTable,
         ITargetManager targetManager,
         IClientState clientState,
-        IChatGui chatGui)
+        IChatGui chatGui,
+        IKeyState keyState)
     {
         _pluginInterface = pluginInterface;
         _commandManager = commandManager;
@@ -85,12 +97,14 @@ public sealed class Plugin : IDalamudPlugin
         _clientState = clientState;
         _chatGui = chatGui;
 
-        string cfgRoot = _pluginInterface.ConfigDirectory.FullName;
-        string lightPresetDir = Path.Combine(cfgRoot, "Presets");
-        string colorPresetDir = Path.Combine(cfgRoot, "ColorPresets");
-        _scenePresetDir       = Path.Combine(cfgRoot, "FullScenePresets");
-        Directory.CreateDirectory(lightPresetDir);
-        Directory.CreateDirectory(colorPresetDir);
+        _config = _pluginInterface.GetPluginConfig() as StudioConfig ?? new StudioConfig();
+
+        _configRoot     = _pluginInterface.ConfigDirectory.FullName;
+        _lightPresetDir = Path.Combine(_configRoot, "Presets");
+        _colorPresetDir = Path.Combine(_configRoot, "ColorPresets");
+        _scenePresetDir = Path.Combine(_configRoot, "FullScenePresets");
+        Directory.CreateDirectory(_lightPresetDir);
+        Directory.CreateDirectory(_colorPresetDir);
         Directory.CreateDirectory(_scenePresetDir);
         RefreshScenePresetList();
 
@@ -98,19 +112,110 @@ public sealed class Plugin : IDalamudPlugin
         _colorIpc  = new ColorBridgeIpc();
         _opticsIpc = new OpticsBridgeIpc();
         _ssgiIpc   = new SsgiBridgeIpc();
+        _iesManager = new IesProfileManager(Path.Combine(_configRoot, "IESProfiles"));
 
-        _lightingView = new LightingView(_studioState, _ssgiState, _cam, _clientState, _targetManager, _objectTable, lightPresetDir);
-        _colorView    = new ColorView(_colorState, _cameraCatalog, _cam, _clientState, colorPresetDir);
+        _lightingView = new LightingView(_studioState, _ssgiState, _cam, _clientState, _targetManager, _objectTable, _lightPresetDir, _iesManager, keyState);
+        _colorView    = new ColorView(_colorState, _cameraCatalog, _cam, _clientState, _colorPresetDir);
 
+        ApplyConfigOnStartup();
         RegisterCommands();
+        ApplyRuntimeUiSettings();
 
-        _pluginInterface.UiBuilder.DisableGposeUiHide = true;
-        _pluginInterface.UiBuilder.DisableUserUiHide = false;
-
+        _wasInGpose = _clientState.IsGPosing;
         _framework.Update += OnFrameworkUpdate;
         _pluginInterface.UiBuilder.Draw += OnDrawUi;
         _pluginInterface.UiBuilder.OpenMainUi += OnOpenUi;
-        _pluginInterface.UiBuilder.OpenConfigUi += OnOpenUi;
+        _pluginInterface.UiBuilder.OpenConfigUi += OnOpenConfigUi;
+    }
+
+    private void SaveConfig()
+    {
+        try { _pluginInterface.SavePluginConfig(_config); }
+        catch { }
+    }
+
+    private void ApplyRuntimeUiSettings()
+    {
+        _pluginInterface.UiBuilder.DisableGposeUiHide = _config.KeepVisibleInGpose;
+        _pluginInterface.UiBuilder.DisableUserUiHide  = !_config.HideWithGameUi;
+    }
+
+    private void ApplyModuleDefaultsNow()
+    {
+        _ssgiState.GposeOnly = _config.DefaultSsgiGposeOnly;
+        _colorState.DoFGposeOnly = _config.DefaultDofGposeOnly;
+        _colorState.RestrictToGposeOnly = _config.DefaultColorGposeOnly;
+        _studioState.SpawnAnchorMode = Math.Clamp(_config.DefaultSpawnAnchorMode, 0, 2);
+        _colorState.AutoSyncLensWithCamera = _config.DefaultAutoSyncLens;
+        PersistModuleStatesIfChanged();
+    }
+
+    private void ApplyConfigOnStartup()
+    {
+        _workspaceMode = _config.StartupWorkspace switch
+        {
+            1 => 1,
+            2 => 2,
+            3 => Math.Clamp(_config.LastWorkspaceMode, 0, 2),
+            _ => 0,
+        };
+
+        _studioState.SpawnAnchorMode = Math.Clamp(_config.DefaultSpawnAnchorMode, 0, 2);
+        _colorState.AutoSyncLensWithCamera = _config.DefaultAutoSyncLens;
+
+        if (_config.RememberModuleStates)
+        {
+            _studioState.BridgeActive       = _config.SavedLightActive;
+            _ssgiState.Enabled              = _config.SavedSsgiEnabled;
+            _ssgiState.GposeOnly            = _config.SavedSsgiGposeOnly;
+            _colorState.GradingEnabled      = _config.SavedColorEnabled;
+            _colorState.RestrictToGposeOnly = _config.SavedColorGposeOnly;
+            _colorState.DoFEnabled          = _config.SavedDofEnabled;
+            _colorState.DoFGposeOnly        = _config.SavedDofGposeOnly;
+        }
+        else
+        {
+            _ssgiState.GposeOnly            = _config.DefaultSsgiGposeOnly;
+            _colorState.DoFGposeOnly        = _config.DefaultDofGposeOnly;
+            _colorState.RestrictToGposeOnly = _config.DefaultColorGposeOnly;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_config.AutoLoadGameplayPreset))
+        {
+            string autoPath = Path.Combine(_scenePresetDir, $"{_config.AutoLoadGameplayPreset}.json");
+            if (File.Exists(autoPath))
+                LoadFullScenePreset(autoPath);
+        }
+
+        _prevLightOn = _studioState.BridgeActive;
+        _prevSsgiOn  = _ssgiState.Enabled;
+        _prevColorOn = _colorState.GradingEnabled;
+        _prevDofOn   = _colorState.DoFEnabled;
+    }
+
+    private void PersistModuleStatesIfChanged()
+    {
+        if (!_config.RememberModuleStates) return;
+
+        bool changed =
+            _config.SavedLightActive    != _studioState.BridgeActive ||
+            _config.SavedSsgiEnabled    != _ssgiState.Enabled ||
+            _config.SavedSsgiGposeOnly  != _ssgiState.GposeOnly ||
+            _config.SavedColorEnabled   != _colorState.GradingEnabled ||
+            _config.SavedColorGposeOnly != _colorState.RestrictToGposeOnly ||
+            _config.SavedDofEnabled     != _colorState.DoFEnabled ||
+            _config.SavedDofGposeOnly   != _colorState.DoFGposeOnly;
+
+        if (!changed) return;
+
+        _config.SavedLightActive    = _studioState.BridgeActive;
+        _config.SavedSsgiEnabled    = _ssgiState.Enabled;
+        _config.SavedSsgiGposeOnly  = _ssgiState.GposeOnly;
+        _config.SavedColorEnabled   = _colorState.GradingEnabled;
+        _config.SavedColorGposeOnly = _colorState.RestrictToGposeOnly;
+        _config.SavedDofEnabled     = _colorState.DoFEnabled;
+        _config.SavedDofGposeOnly   = _colorState.DoFGposeOnly;
+        SaveConfig();
     }
 
     private void RegisterCommands()
@@ -150,25 +255,41 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private void OnOpenUi() => _windowOpen = true;
+    private void OnOpenConfigUi()
+    {
+        _workspaceMode = 3;
+        _windowOpen = true;
+    }
 
     public void Dispose()
     {
-        _pluginInterface.UiBuilder.DisableGposeUiHide = false;
-        _pluginInterface.UiBuilder.Draw -= OnDrawUi;
-        _pluginInterface.UiBuilder.OpenMainUi -= OnOpenUi;
-        _pluginInterface.UiBuilder.OpenConfigUi -= OnOpenUi;
-        _framework.Update -= OnFrameworkUpdate;
+        static void SafeDispose(IDisposable? d) { try { d?.Dispose(); } catch { } }
 
-        _commandManager.RemoveHandler(CmdStudio);
-        _commandManager.RemoveHandler(CmdAlt);
-        _commandManager.RemoveHandler(CmdLight);
-        _commandManager.RemoveHandler(CmdColor);
-        _commandManager.RemoveHandler(CmdGrade);
+        try { PersistModuleStatesIfChanged(); SaveConfig(); } catch { }
 
-        _ssgiIpc.Dispose();
-        _opticsIpc.Dispose();
-        _colorIpc.Dispose();
-        _lightIpc.Dispose();
+        try
+        {
+            _pluginInterface.UiBuilder.DisableGposeUiHide = false;
+            _pluginInterface.UiBuilder.DisableUserUiHide = false;
+            _pluginInterface.UiBuilder.Draw -= OnDrawUi;
+            _pluginInterface.UiBuilder.OpenMainUi -= OnOpenUi;
+            _pluginInterface.UiBuilder.OpenConfigUi -= OnOpenConfigUi;
+            _framework.Update -= OnFrameworkUpdate;
+        }
+        catch { }
+
+        try { _commandManager.RemoveHandler(CmdStudio); } catch { }
+        try { _commandManager.RemoveHandler(CmdAlt); } catch { }
+        try { _commandManager.RemoveHandler(CmdLight); } catch { }
+        try { _commandManager.RemoveHandler(CmdColor); } catch { }
+        try { _commandManager.RemoveHandler(CmdGrade); } catch { }
+
+        SafeDispose(_nativeGameLights);
+        SafeDispose(_iesManager);
+        SafeDispose(_ssgiIpc);
+        SafeDispose(_opticsIpc);
+        SafeDispose(_colorIpc);
+        SafeDispose(_lightIpc);
     }
 
     // ========================================================================
@@ -178,23 +299,66 @@ public sealed class Plugin : IDalamudPlugin
     {
         bool inGpose = _clientState.IsGPosing;
 
+        // GPose Enter / Exit Automation
+        if (inGpose && !_wasInGpose)
+        {
+            if (_config.AutoOpenInGpose)
+                _windowOpen = true;
+
+            if (!string.IsNullOrWhiteSpace(_config.AutoLoadGposePreset))
+            {
+                string gposePath = Path.Combine(_scenePresetDir, $"{_config.AutoLoadGposePreset}.json");
+                if (File.Exists(gposePath))
+                    LoadFullScenePreset(gposePath);
+            }
+        }
+        else if (!inGpose && _wasInGpose)
+        {
+            if (_config.AutoCloseOnExitGpose)
+                _windowOpen = false;
+        }
+        _wasInGpose = inGpose;
+
         // Poll status for all 4 bridge channels
         _lightStatus  = _lightIpc.PollStatus();
         _colorStatus  = _colorIpc.PollStatus();
         _opticsStatus = _opticsIpc.PollStatus();
         _ssgiStatus   = _ssgiIpc.PollStatus();
 
+        // Optional Auto-Enable ReShade Shader when toggling a module ON
+        if (_config.AutoEnableShadersOnToggle)
+        {
+            if (_studioState.BridgeActive && !_prevLightOn && _lightStatus == ShaderConnectionStatus.ShaderDisabled)
+                _lightEnableReqSeq++;
+            if (_ssgiState.Enabled && !_prevSsgiOn && _ssgiStatus == ShaderConnectionStatus.ShaderDisabled)
+                _ssgiEnableReqSeq++;
+            if (_colorState.GradingEnabled && !_prevColorOn && _colorStatus == ColorConnectionStatus.ShaderDisabled)
+                _colorEnableReqSeq++;
+            if (_colorState.DoFEnabled && !_prevDofOn && _opticsStatus == ColorConnectionStatus.ShaderDisabled)
+                _opticsEnableReqSeq++;
+        }
+        _prevLightOn = _studioState.BridgeActive;
+        _prevSsgiOn  = _ssgiState.Enabled;
+        _prevColorOn = _colorState.GradingEnabled;
+        _prevDofOn   = _colorState.DoFEnabled;
+
+        PersistModuleStatesIfChanged();
+
         bool lightActive  = inGpose && _studioState.BridgeActive;
+        bool hasGameLights = inGpose && _studioState.GameLightCount > 0;
         bool colorActive  = _colorState.GradingEnabled && (!_colorState.RestrictToGposeOnly || inGpose);
         bool dofActive    = _colorState.DoFEnabled && (!_colorState.DoFGposeOnly || inGpose);
         bool ssgiActive   = _ssgiState.Enabled && (!_ssgiState.GposeOnly || inGpose);
 
         // Single 1x/frame FFXIVClientStructs 3D camera + target tracker update
         var opt = _colorState.ActiveLook.Optics;
-        if (lightActive || dofActive || ssgiActive || _windowOpen)
+        if (lightActive || hasGameLights || dofActive || ssgiActive || _windowOpen)
             _cam.Update(_targetManager, _objectTable, opt.TargetHeadOffsetY);
 
-        // --- Channel 1: StudioLight (GPose 8-Light World-Space Lighting) ---
+        // --- Native FFXIV Engine Lights (Scene.Light / Render.Light in GPose) ---
+        _nativeGameLights.Sync(_studioState, inGpose);
+
+        // --- Channel 1: StudioLight (GPose 20-Light World-Space Lighting) ---
         PublishStudioLightChannel(lightActive);
 
         // --- Channel 2: ColorStudio (Camera ISP + Color Grading + Curves) ---
@@ -237,6 +401,7 @@ public sealed class Plugin : IDalamudPlugin
             _lightingView.SnapBuiltInPreset(0);
 
         _studioState.ClampSelection();
+        _iesManager.SyncAndPublish(_studioState.Lights);
         var anchorView = _cam.WorldToShaderView(_studioState.SubjectAnchorWorld);
         float anchorZ = anchorView.Z > 0.1f ? anchorView.Z : Vector3.Distance(_cam.CamPos, _cam.CamLookAt);
         bool showShaderGizmos = !_studioState.PhotoModeHideGizmos && _studioState.ShowShaderWireframe;
@@ -282,16 +447,35 @@ public sealed class Plugin : IDalamudPlugin
             SplitPosition = _studioState.SplitPosition,
         };
 
-        for (int i = 0; i < data.LightCount; i++)
-            data.SetLight(i, PackLight(_studioState.Lights[i]));
+        int packedCount = 0;
+        int packedSelected = -1;
+        int nextShadowSlot = 0;
+        for (int i = 0; i < _studioState.Lights.Count && packedCount < BridgeIpc.MaxLights; i++)
+        {
+            var l = _studioState.Lights[i];
+            if (l.IsGameLight) continue;
+            if (i == _studioState.SelectedLightIndex)
+                packedSelected = packedCount;
+            int shadowSlot = -1;
+            if (_studioState.IsLightEffectivelyEnabled(l) && l.CastShadow && nextShadowSlot < BridgeIpc.MaxShadowSlots)
+                shadowSlot = nextShadowSlot++;
+            data.SetLight(packedCount, PackLight(l, shadowSlot));
+            packedCount++;
+        }
+        data.LightCount = packedCount;
+        data.SelectedLightIdx = packedSelected;
 
         _lightIpc.Publish(ref data);
     }
 
-    private HSBridgeLightV4 PackLight(StudioLight l)
+    private HSBridgeLightV4 PackLight(StudioLight l, int shadowSlot)
     {
         var vp = _cam.WorldToShaderView(l.WorldPos);
         var vt = _cam.WorldToShaderView(l.WorldTarget);
+        float spotAngle    = l.SpotAngle;
+        float spotSoftness = l.SpotSoftness;
+        float extraParam   = 0f;
+
         if (l.Type == 3)
         {
             var dirWorld = l.WorldPos - l.WorldTarget;
@@ -301,13 +485,56 @@ public sealed class Plugin : IDalamudPlugin
                 Vector3.Dot(dirWorld, _cam.CamUp),
                 Vector3.Dot(dirWorld, _cam.CamForward));
         }
+        else if (l.Type == 5)
+        {
+            // Ring Light: pass neon tube thickness in ExtraParam
+            extraParam = Math.Clamp(l.TubeThickness, 0.015f, 0.35f);
+        }
+        else if (l.Type == 7)
+        {
+            // Plane Light: lock rectangular orientation strictly in 3D World Space!
+            // Compute world-space right axis (uWorld) from WorldPos->WorldTarget & Roll (l.SpotAngle),
+            // transform into Shader View Space, and encode compensating view-space roll for HLSL BuildPlaneBasis().
+            extraParam = Math.Clamp(l.PlaneHeight, 0.12f, 6.0f);
+
+            StudioState.GetPlaneWorldBasis(l.WorldPos, l.WorldTarget, l.SpotAngle, out var uWorld, out _);
+            var uVS = _cam.WorldToShaderView(l.WorldPos + uWorld) - vp;
+
+            var planeNVS = vt - vp;
+            planeNVS = planeNVS.LengthSquared() > 1e-6f ? Vector3.Normalize(planeNVS) : Vector3.UnitZ;
+            var vsRefUp = MathF.Abs(planeNVS.Y) < 0.95f ? Vector3.UnitY : Vector3.UnitX;
+            var u0VS = Vector3.Normalize(Vector3.Cross(vsRefUp, planeNVS));
+            var v0VS = Vector3.Cross(planeNVS, u0VS);
+
+            float ux = Vector3.Dot(uVS, u0VS);
+            float uy = Vector3.Dot(uVS, v0VS);
+            spotAngle = MathF.Atan2(uy, ux) * (180f / MathF.PI);
+        }
+        else if (l.Type == 6)
+        {
+            // 3D Curved Spline Light: encode WorldMid in exact View-Space cylindrical coordinates around P0 -> P2
+            var vm = _cam.WorldToShaderView(l.WorldMid);
+            var chord = vt - vp;
+            float chordLen = chord.Length();
+            var dir = chordLen > 1e-4f ? chord / chordLen : Vector3.UnitX;
+            var refUp = MathF.Abs(dir.Y) < 0.95f ? Vector3.UnitY : Vector3.UnitX;
+            var u = Vector3.Normalize(Vector3.Cross(refUp, dir));
+            var v = Vector3.Cross(dir, u);
+            var d = vm - 0.5f * (vp + vt);
+
+            spotAngle    = Vector3.Dot(d, dir);              // along-chord offset
+            float bx     = Vector3.Dot(d, u);
+            float by     = Vector3.Dot(d, v);
+            spotSoftness = MathF.Sqrt(bx * bx + by * by);    // perpendicular bend radius
+            extraParam   = MathF.Atan2(by, bx);              // cylindrical roll angle (radians)
+        }
 
         return new HSBridgeLightV4
         {
             Enabled = _studioState.IsLightEffectivelyEnabled(l) ? 1 : 0,
             Type = l.Type,
             Gobo = l.Gobo,
-            CastShadow = l.CastShadow ? 1 : 0,
+            CastShadow = shadowSlot, // -1 = No Shadow, 0..7 = Dynamic Shadow Channel
             ViewPosX = vp.X, ViewPosY = vp.Y, ViewPosZ = vp.Z,
             Intensity = l.Intensity,
             ViewTargetX = vt.X, ViewTargetY = vt.Y, ViewTargetZ = vt.Z,
@@ -315,11 +542,13 @@ public sealed class Plugin : IDalamudPlugin
             ColorR = l.Tint.X, ColorG = l.Tint.Y, ColorB = l.Tint.Z,
             Kelvin = l.Kelvin,
             Range = l.Range,
-            SpotAngle = l.SpotAngle,
-            SpotSoftness = l.SpotSoftness,
+            SpotAngle = spotAngle,
+            SpotSoftness = spotSoftness,
+            VisibleGlow = (l.Type >= 4 && l.Type <= 7) ? Math.Clamp(l.VisibleGlow, 0f, 5f) : 0f,
             ShadowStrength = l.ShadowStrength,
             ShadowSoftness = l.ShadowSoftness,
             WrapSoftness = l.WrapSoftness,
+            ExtraParam = extraParam,
         };
     }
 
@@ -337,10 +566,13 @@ public sealed class Plugin : IDalamudPlugin
         for (int i = 0; i < _studioState.Lights.Count; i++)
         {
             var l = _studioState.Lights[i];
+            if (l.IsGameLight) continue;
             float k = (i + 1) * 7.1f;
             float en = _studioState.IsLightEffectivelyEnabled(l) && l.CastShadow ? 1f : 0f;
             h += (l.WorldPos.X * 1.3f + l.WorldPos.Y * 2.7f + l.WorldPos.Z * 3.9f
-                + l.Size * 5.1f + l.Type * 11f
+                + l.WorldTarget.X * 0.9f + l.WorldTarget.Y * 1.1f + l.WorldTarget.Z * 1.7f
+                + l.WorldMid.X * 2.1f + l.WorldMid.Y * 2.3f + l.WorldMid.Z * 2.9f
+                + l.Size * 5.1f + l.PlaneHeight * 4.3f + l.Type * 11f + l.Gobo * 3.7f
                 + l.ShadowStrength * 13.3f + l.ShadowSoftness * 17.7f) * k * en;
         }
         return h;
@@ -351,16 +583,18 @@ public sealed class Plugin : IDalamudPlugin
     // ========================================================================
     private void OnDrawUi()
     {
-        // Always draw 3D ImGuizmo when active in GPose (even if user swapped to Color workspace!)
-        _lightingView.DrawViewportImGuizmo();
+        // Draw 3D ImGuizmo when active in GPose (optionally auto-hidden outside Lighting & GI workspace)
+        bool hideGizmoForTab = _config.AutoHideGizmosOutsideLighting && _workspaceMode != 1;
+        _lightingView.DrawViewportImGuizmo(_config.GizmoScale, hideGizmoForTab);
 
         if (!_windowOpen)
             return;
 
         ImGui.SetNextWindowSizeConstraints(new Vector2(460, 420), new Vector2(1400, 1400));
         ImGui.SetNextWindowSize(new Vector2(580, 790), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowBgAlpha(Math.Clamp(_config.WindowBgAlpha, 0.35f, 1.00f));
         var winFlags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
-        if (!ImGui.Begin("Helesthetic Studio v1.0.1###HelestheticStudio", ref _windowOpen, winFlags))
+        if (!ImGui.Begin("Helesthetic Studio v1.1.0###HelestheticStudio", ref _windowOpen, winFlags))
         {
             ImGui.End();
             return;
@@ -372,7 +606,13 @@ public sealed class Plugin : IDalamudPlugin
         bool colorLive = _colorView.GetColorVisualState() == StudioIconButtons.ToggleVisualState.Active
                       || _colorView.GetDofVisualState()   == StudioIconButtons.ToggleVisualState.Active;
 
+        int prevMode = _workspaceMode;
         _workspaceMode = StudioIconButtons.DrawWorkspaceSwitcher(_workspaceMode, lightLive, colorLive);
+        if (_workspaceMode != prevMode && _workspaceMode <= 2)
+        {
+            _config.LastWorkspaceMode = _workspaceMode;
+            if (_config.StartupWorkspace == 3) SaveConfig();
+        }
         ImGui.Spacing();
 
         switch (_workspaceMode)
@@ -385,6 +625,34 @@ public sealed class Plugin : IDalamudPlugin
                 break;
             case 2:
                 _colorView.DrawWorkspace(DrawUnifiedBridgeStatusBar, _lastEffectiveFocalMm);
+                break;
+            case 3:
+                uint bridgeVer = Math.Max(Math.Max(_lightIpc.BridgeVersion, _colorIpc.BridgeVersion),
+                                          Math.Max(_opticsIpc.BridgeVersion, _ssgiIpc.BridgeVersion));
+                _settingsView.DrawWorkspace(
+                    _config,
+                    SaveConfig,
+                    ApplyRuntimeUiSettings,
+                    ApplyModuleDefaultsNow,
+                    DrawUnifiedBridgeStatusBar,
+                    () =>
+                    {
+                        _lightEnableReqSeq++;
+                        _colorEnableReqSeq++;
+                        _opticsEnableReqSeq++;
+                        _ssgiEnableReqSeq++;
+                    },
+                    _cam,
+                    bridgeVer,
+                    _lightStatus,
+                    _colorStatus,
+                    _opticsStatus,
+                    _ssgiStatus,
+                    _sceneFiles,
+                    _configRoot,
+                    _scenePresetDir,
+                    _lightPresetDir,
+                    _colorPresetDir);
                 break;
         }
 
@@ -420,8 +688,8 @@ public sealed class Plugin : IDalamudPlugin
                 0,
                 "LIGHTING & GI",
                 "World-Space Studio Lighting",
-                "8 Lights • 3D Gizmo • Shadows",
-                "Darkroom • Live-FOV SSGI & AO",
+                "20 Lights • 3D Trackball • IES",
+                "Plane/Tube/Spline • Live SSGI",
                 lightAnyLive,
                 new Vector4(1.00f, 0.78f, 0.28f, 1f)))
             {
@@ -547,7 +815,11 @@ public sealed class Plugin : IDalamudPlugin
         ImGui.TextDisabled("Double-click to load a full scene, or right-click to Load / Delete.");
 
         if (!string.IsNullOrEmpty(_sceneToast))
-            ImGui.TextColored(new Vector4(0.45f, 0.85f, 1f, 1f), _sceneToast);
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.45f, 0.85f, 1f, 1f));
+            ImGui.TextUnformatted(_sceneToast);
+            ImGui.PopStyleColor();
+        }
     }
 
     private static void DrawWrappedBullet(string text)
@@ -585,8 +857,10 @@ public sealed class Plugin : IDalamudPlugin
             DrawWrappedBullet("Split-Screen Wipe: Left-click cycles Off -> Vertical -> Horizontal -> Diagonal; Right-click turns it Off immediately.");
 
             ImGui.Spacing();
-            ImGui.TextColored(tipCol, "4. Performance Tip (0% Gameplay FPS Loss)");
+            ImGui.TextColored(tipCol, "4. Performance & Mixing with iMMERSE / GShade Shaders");
             DrawWrappedBullet("Leave 'SSGI GPose' and 'DoF GPose' checked to keep 0% GPU cost during Gameplay — they activate automatically the moment you enter /gpose!");
+            DrawWrappedBullet("Mix & Match Friendly: You can freely pair Helesthetic core shaders with iMMERSE or GShade shaders! Recommended ReShade order (top -> bottom): Launchpad -> RTGI/MXAO (or Helesthetic SSGI) -> Helesthetic StudioLight -> DoF -> Bloom & Color Grading -> AA / KeepUI.");
+            DrawWrappedBullet("Tip: Click the Gear icon in the top-right bar to configure Auto-Open in GPose, Window Opacity, 3D Gizmo Scale, and Persistent Defaults.");
         }
         ImGui.EndChild();
     }
@@ -598,7 +872,20 @@ public sealed class Plugin : IDalamudPlugin
 
         if (ImGui.BeginChild("HubPatchNotesChild", Vector2.Zero, true))
         {
-            ImGui.TextColored(verCol, "v1.0.1 — UI Polish & Built-In Studio Guide");
+            ImGui.TextColored(verCol, "v1.1.0 — 20 Lights, Plane & .IES Import, Spline/Tube/Ring, 3D Trackball & Settings");
+            DrawWrappedBullet("Upgraded to 20 World-Space Studio Lights with 8 Dynamic Shadow Slots (zero extra VRAM or GPU overhead when using fewer lights!).");
+            DrawWrappedBullet("3D Software-Style Viewport & Trackball Controls: Click numbered light badges (1-20) on screen (Shift+Click for Group), full Move / Rotate / Scale 3D ImGuizmo, plus Ktisis-style 3D Rotation Trackball with selectable X/Y/Z axis rings & RGB Pos/Rot/Scale inputs!");
+            DrawWrappedBullet("New V-Ray Style Light Types: Plane Light (oriented W x H rectangular softbox + rectangular catchlights), IES Photometric Light (real IESNA LM-63 .ies file import + 6 built-in studio profiles + live polar curve preview!), Tube Light, Ring Light & Curved Spline Light (Arch / S-Curve / Closed Halo Loop).");
+            DrawWrappedBullet("Visible 3D Neon Glow: Depth-occluded glowing neon tubes, rings, curved splines & rectangular panels right inside GPose (requires Bridge v1.1.0 + Helesthetic_StudioLight.fx v1.5.0).");
+            DrawWrappedBullet("New Quick Rigs: Dual Neon Tubes (Amber + Cyan) and Beauty Ring + Spline Halo.");
+            DrawWrappedBullet("Added dedicated Settings workspace (Gear icon in top bar & Dalamud Plugin Settings) with persistent saved config: GPose Auto-Open/Close, Auto-Load Full Scenes, Window Opacity, 3D ImGuizmo Scale, Default Guards & Live Quad-Channel Telemetry.");
+            DrawWrappedBullet("Added official Helesthetic Studio Dalamud icon and streamlined Plugin Installer description.");
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            ImGui.TextColored(subCol, "v1.0.1 — UI Polish & Built-In Studio Guide");
             DrawWrappedBullet("Added proportional vector icons for Camera Sensor Formats (Medium Format 53.7mm / Full Frame 36.0mm / APS-C 23.5mm) with fixed alignment.");
             DrawWrappedBullet("Replaced Curves channel/reset buttons and Shadows/SSGI quality presets with matching vector icons.");
             DrawWrappedBullet("Added built-in User Guide and Patch Notes tabs directly inside the Studio Hub.");

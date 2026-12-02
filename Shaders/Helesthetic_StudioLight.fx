@@ -1,13 +1,16 @@
 // ============================================================================
-//  Helesthetic_StudioLight.fx  (v1.2.2)
-//  Pure Plugin-Driven 8-Light Studio Lighting & Contact-Hardening Shadow Renderer
+//  Helesthetic_StudioLight.fx  (v1.3.0)
+//  Pure Plugin-Driven 8-Light Studio Lighting, Contact-Hardening Shadows,
+//  and V-Ray Style Tube / Ring / 3D Curved Spline Lights + Visible 3D Neon
 //  for FFXIV GPose — 100% Controlled by HelestheticStudio Dalamud Plugin
 //
 //  Notes:
 //    - Zero ReShade UI sliders! All Lights, Material/Skin SSS, Shadows,
 //      Darkroom, Debug Views, and Presets are configured in-game via /hstudio.
-//    - v1.2.2: 4K/8K resolution-independent normal smoothing, shadow denoise,
-//      and grazing-angle shadow bias scaling for clean telephoto close-ups.
+//    - v1.3.0: Added Type 4 (Tube LED Bar), Type 5 (Ring Light), Type 6
+//      (3D Curved Spline Light: Arch / S-Curve / Halo Loop), PBR linear/curved
+//      specular reflections, curve-sampled progressive shadows, and Visible
+//      Depth-Occluded 3D Neon Emission.
 //    - Outside GPose (or when plugin is paused/offline), all passes immediately
 //      passthrough the original game frame with zero visual/FPS impact.
 //    - Optional compile-time preprocessor for shadow buffer resolution:
@@ -38,7 +41,7 @@
 
 #define HSL_PI         3.14159265359
 #define HSL_MAX_STEPS  48
-#define HSL_MAX_LIGHTS 8
+#define HSL_MAX_LIGHTS 20
 
 // ============================================================================
 //  HIDDEN BRIDGE UNIFORMS (100% Driven by HelestheticStudioBridge v1.2.0)
@@ -55,6 +58,7 @@ uniform float  HSB_StateHash        < hidden = true; > = 0.0;
 uniform float  HSB_ShowGizmos       < hidden = true; > = 0.0;
 uniform float  HSB_MasterExposureEV < hidden = true; > = 0.0;
 uniform int    HSB_SelectedLight    < hidden = true; > = 0;
+uniform int    HSB_LightCount       < hidden = true; > = 0;
 
 // Packed Material, Shadow Engine & Debug uniforms
 uniform float4 HSB_Mat0    < hidden = true; > = float4(0.45, 0.48, 0.22, 0.80);  // Specular, Roughness, WrapDiffuse, BacklightOcc
@@ -70,7 +74,8 @@ uniform float4 HSB_TgtSize[HSL_MAX_LIGHTS] < hidden = true; >; // xyz = viewTarg
 uniform float4 HSB_ColKelv[HSL_MAX_LIGHTS] < hidden = true; >; // rgb = gelTint, w = kelvin
 uniform float4 HSB_Params[HSL_MAX_LIGHTS]  < hidden = true; >; // x = range, y = spotAngle, z = spotSoftness
 uniform float4 HSB_ShadCfg[HSL_MAX_LIGHTS] < hidden = true; >; // x = shadowStrength, y = shadowSoftness, z = wrapSoftness
-uniform int4   HSB_Flags[HSL_MAX_LIGHTS]   < hidden = true; >; // x = enabled, y = type, z = gobo, w = castShadow
+uniform int4   HSB_Flags[HSL_MAX_LIGHTS]   < hidden = true; >; // x = enabled, y = type, z = gobo/slot, w = castShadow
+uniform float4 HSB_IesLUT[32]              < hidden = true; >; // 4 IES slots x 8 float4 (32 polar samples each, 0..180 deg)
 
 namespace HelestheticStudioLight
 {
@@ -146,9 +151,9 @@ namespace HelestheticStudioLight
     struct ResolvedLight
     {
         bool   enabled;
-        int    type;
-        int    gobo;
-        bool   castShadow;
+        int    type;           // 0=Softbox, 1=Spot, 2=Point, 3=Sun, 4=Tube, 5=Ring, 6=Spline, 7=Plane, 8=IES
+        int    gobo;           // Spot Gobo / Spline Shape / Plane Two-Sided / IES Slot (0..3)
+        int    shadowSlot;     // -1 = No Shadow, 0..7 = Dynamic Shadow Channel
         float3 viewPos;
         float3 viewTarget;
         float3 colorTint;
@@ -156,11 +161,13 @@ namespace HelestheticStudioLight
         float  intensity;
         float  size;
         float  range;
-        float  spotAngle;
-        float  spotSoftness;
+        float  spotAngle;      // Spot cone angle / Spline along-chord / Plane roll
+        float  spotSoftness;   // Spot cone softness / Spline bend radius
+        float  visibleGlow;    // Visible 3D neon emission intensity (0 = invisible studio light)
         float  shadowStrength;
         float  shadowSoftness;
         float  wrapSoftness;
+        float  extraParam;     // Ring tube thickness / Spline bend roll angle / Plane height
     };
 
     ResolvedLight ResolveLight(int idx)
@@ -176,7 +183,7 @@ namespace HelestheticStudioLight
         r.enabled        = (fl.x != 0);
         r.type           = fl.y;
         r.gobo           = fl.z;
-        r.castShadow     = (fl.w != 0);
+        r.shadowSlot     = fl.w;
         r.viewPos        = pi.xyz;
         r.intensity      = pi.w;
         r.viewTarget     = ts.xyz;
@@ -186,9 +193,11 @@ namespace HelestheticStudioLight
         r.range          = pr.x;
         r.spotAngle      = pr.y;
         r.spotSoftness   = pr.z;
+        r.visibleGlow    = max(pr.w, 0.0);
         r.shadowStrength = saturate(sc.x);
         r.shadowSoftness = clamp(sc.y, 0.0, 2.0);
         r.wrapSoftness   = saturate(sc.z);
+        r.extraParam     = sc.w;
         return r;
     }
 
@@ -264,18 +273,192 @@ namespace HelestheticStudioLight
         return ndc * 0.5 + 0.5;
     }
 
+    float3 GetCameraRayDir(float2 uv)
+    {
+        float tanHalfFov = tan(radians(GetFOV()) * 0.5);
+        float2 ndc = uv * 2.0 - 1.0;
+        return normalize(float3(ndc.x * BUFFER_ASPECT_RATIO * tanHalfFov, -ndc.y * tanHalfFov, 1.0));
+    }
+
+    // ========================================================================
+    //  TUBE / RING / 3D CURVED SPLINE GEOMETRY HELPERS (V-RAY STYLE)
+    // ========================================================================
+    void BuildChordBasis(float3 dir, out float3 u, out float3 v)
+    {
+        float3 refUp = (abs(dir.y) < 0.95) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        u = normalize(cross(refUp, dir));
+        v = cross(dir, u);
+    }
+
+    float3 ReconstructSplineMid(ResolvedLight Lgt)
+    {
+        float3 p0 = Lgt.viewPos;
+        float3 p2 = Lgt.viewTarget;
+        float3 chord = p2 - p0;
+        float cLen = length(chord);
+        float3 dir = (cLen > 1e-4) ? (chord / cLen) : float3(1.0, 0.0, 0.0);
+        float3 u, v;
+        BuildChordBasis(dir, u, v);
+        float along = Lgt.spotAngle;
+        float bendR = Lgt.spotSoftness;
+        float bendA = Lgt.extraParam;
+        return 0.5 * (p0 + p2) + dir * along + (u * cos(bendA) + v * sin(bendA)) * bendR;
+    }
+
+    float3 EvalSplinePoint(float3 p0, float3 p1, float3 p2, int shapeMode, float t)
+    {
+        if (shapeMode == 1)
+        {
+            // S-Curve Wave (symmetric inflected cubic Bezier)
+            float3 mid = 0.5 * (p0 + p2);
+            float3 bendVec = p1 - mid;
+            float3 c1 = lerp(p0, p2, 0.25) + bendVec * 1.15;
+            float3 c2 = lerp(p0, p2, 0.75) - bendVec * 1.15;
+            float omt = 1.0 - t;
+            float omt2 = omt * omt;
+            float t2 = t * t;
+            return (omt2 * omt) * p0 + (3.0 * omt2 * t) * c1 + (3.0 * omt * t2) * c2 + (t2 * t) * p2;
+        }
+        if (shapeMode == 2)
+        {
+            // Closed 3D Halo Loop / Oval
+            float3 ctr = 0.5 * (p0 + p2);
+            float3 majorAx = 0.5 * (p2 - p0);
+            float3 minorAx = p1 - ctr;
+            float ang = t * (2.0 * HSL_PI);
+            return ctr + majorAx * cos(ang) + minorAx * sin(ang);
+        }
+        // Default 0: Smooth Arch (Quadratic Bezier P0 -> P1 -> P2)
+        float omt = 1.0 - t;
+        return (omt * omt) * p0 + (2.0 * omt * t) * p1 + (t * t) * p2;
+    }
+
+    float3 ClosestPointOnSeg(float3 p, float3 segA, float3 segB)
+    {
+        float3 ab = segB - segA;
+        float denom = dot(ab, ab);
+        float t = (denom > 1e-6) ? saturate(dot(p - segA, ab) / denom) : 0.0;
+        return segA + ab * t;
+    }
+
+    float3 ClosestPointOnSegToRay(
+        float3 rayOrig, float3 rayDir, float3 segA, float3 segB, out float tRay, out float distSq)
+    {
+        float3 v  = segB - segA;
+        float3 w0 = rayOrig - segA;
+        float  b  = dot(rayDir, v);
+        float  c  = dot(v, v);
+        float  d  = dot(rayDir, w0);
+        float  e  = dot(v, w0);
+        float  denom = c - b * b;
+
+        float s = (denom > 1e-6) ? saturate((e - b * d) / denom) : saturate(e / max(c, 1e-6));
+        tRay = max(b * s - d, 0.0);
+        s = saturate((b * tRay + e) / max(c, 1e-6));
+        tRay = max(b * s - d, 0.0);
+
+        float3 segPt = segA + v * s;
+        float3 rayPt = rayOrig + rayDir * tRay;
+        float3 delta = rayPt - segPt;
+        distSq = dot(delta, delta);
+        return segPt;
+    }
+
+    float3 ClosestPointOnRing(float3 p, float3 center, float3 ringN, float radius)
+    {
+        float3 rel = p - center;
+        float3 inPlane = rel - ringN * dot(rel, ringN);
+        float len = length(inPlane);
+        if (len < 1e-4)
+        {
+            float3 u, v;
+            BuildChordBasis(ringN, u, v);
+            return center + u * radius;
+        }
+        return center + (inPlane / len) * radius;
+    }
+
+    // Plane Light (Type 7) oriented rectangle helpers
+    void BuildPlaneBasis(float3 planeN, float rollDeg, out float3 u, out float3 v)
+    {
+        float3 u0, v0;
+        BuildChordBasis(planeN, u0, v0);
+        float r = radians(rollDeg);
+        float cr = cos(r);
+        float sr = sin(r);
+        u = u0 * cr + v0 * sr;
+        v = -u0 * sr + v0 * cr;
+    }
+
+    float3 ClosestPointOnRect(float3 p, float3 planeC, float3 u, float3 v, float halfW, float halfH)
+    {
+        float3 rel = p - planeC;
+        float lx = clamp(dot(rel, u), -halfW, halfW);
+        float ly = clamp(dot(rel, v), -halfH, halfH);
+        return planeC + u * lx + v * ly;
+    }
+
+    // IES Photometric Light (Type 8) polar LUT lookup (4 slots x 32 samples over 0..180 deg)
+    float GetIesSample(int slot, int k)
+    {
+        int s = clamp(slot, 0, 3);
+        int idx = clamp(k, 0, 31);
+        float4 v = HSB_IesLUT[s * 8 + (idx / 4)];
+        int sub = idx - (idx / 4) * 4;
+        if (sub == 0) return v.x;
+        if (sub == 1) return v.y;
+        if (sub == 2) return v.z;
+        return v.w;
+    }
+
+    float SampleIesProfile(int slot, float cosTheta)
+    {
+        float theta = acos(clamp(cosTheta, -1.0, 1.0)); // 0 (aim axis) .. PI (back)
+        float fIdx  = saturate(theta / HSL_PI) * 31.0;
+        int   i0    = int(floor(fIdx));
+        int   i1    = min(i0 + 1, 31);
+        float fracI = fIdx - float(i0);
+        float v0    = GetIesSample(slot, i0);
+        float v1    = GetIesSample(slot, i1);
+        return saturate(lerp(v0, v1, fracI));
+    }
+
     float GetResolutionScale()
     {
         return clamp(float(BUFFER_HEIGHT) / 1080.0, 1.0, 4.0);
     }
 
-    float3 ReconstructNormal(float2 uv, float centerDepth, float3 centerPos)
+    // 5-tap exact median filter: seals 1-pixel FFXIV alpha-dithered hair depth holes with ZERO blur on solid surfaces
+    float Median5(float a, float b, float c, float d, float e)
     {
-        float2 px = ReShade::PixelSize * GetResolutionScale();
+        float t;
+        t = min(a, b); b = max(a, b); a = t;
+        t = min(c, d); d = max(c, d); c = t;
+        a = max(a, c);
+        b = min(b, d);
+        t = min(a, b); b = max(a, b); a = t;
+        return clamp(e, a, b);
+    }
+
+    float GetCleanDepth(float2 uv)
+    {
+        float2 px = ReShade::PixelSize;
+        float dC = ReShade::GetLinearizedDepth(uv);
         float dL = ReShade::GetLinearizedDepth(uv + float2(-px.x, 0.0));
         float dR = ReShade::GetLinearizedDepth(uv + float2( px.x, 0.0));
         float dU = ReShade::GetLinearizedDepth(uv + float2( 0.0, -px.y));
         float dD = ReShade::GetLinearizedDepth(uv + float2( 0.0,  px.y));
+        return Median5(dL, dR, dU, dD, dC);
+    }
+
+    float3 ReconstructNormal(float2 uv, float centerDepth, float3 centerPos)
+    {
+        // Use Median5-sealed depth so FFXIV dithered hair cards don't produce checkerboard cliff normals!
+        float2 px = ReShade::PixelSize;
+        float dL = GetCleanDepth(uv + float2(-px.x, 0.0));
+        float dR = GetCleanDepth(uv + float2( px.x, 0.0));
+        float dU = GetCleanDepth(uv + float2( 0.0, -px.y));
+        float dD = GetCleanDepth(uv + float2( 0.0,  px.y));
 
         float diffL = abs(dL - centerDepth);
         float diffR = abs(dR - centerDepth);
@@ -297,11 +480,12 @@ namespace HelestheticStudioLight
         if (dot(n, viewDir) < 0.0)
             n = -n;
 
-        float thinX = min(diffL, diffR) / max(centerDepth, 1e-4);
-        float thinY = min(diffU, diffD) / max(centerDepth, 1e-4);
-        float thinFactor = smoothstep(0.008, 0.035, max(thinX, thinY));
-        n = normalize(lerp(n, viewDir, thinFactor * 0.85));
+        // Only soften true isolated 1-pixel strands where BOTH sides jump (never one-sided edges, avoiding outlines!)
+        float pixelDepthUnit = max(centerDepth * tan(radians(GetFOV()) * 0.5) * 2.0 * ReShade::PixelSize.y, 1e-7);
+        float thinSlope  = max(min(diffL, diffR), min(diffU, diffD)) / pixelDepthUnit;
+        float thinFactor = smoothstep(3.5, 12.0, thinSlope);
 
+        n = normalize(lerp(n, viewDir, thinFactor * 0.65));
         return n;
     }
 
@@ -351,7 +535,80 @@ namespace HelestheticStudioLight
         {
             float3 emitterPos = Lgt.viewPos;
 
-            if (enableProg && perLightPenumbra > 0.002)
+            if (Lgt.type == 4)
+            {
+                // Tube Light: closest point + stochastic sampling along the full LED bar
+                float3 closePt = ClosestPointOnSeg(viewPos, Lgt.viewPos, Lgt.viewTarget);
+                if (enableProg && perLightPenumbra > 0.002)
+                {
+                    float uSeg = saturate(diskSample.x * 0.5 + 0.5);
+                    float3 segRand = lerp(Lgt.viewPos, Lgt.viewTarget, uSeg);
+                    emitterPos = lerp(closePt, segRand, saturate(0.45 + 0.50 * perLightPenumbra));
+                    float3 toC = normalize(emitterPos - viewPos + 1e-5);
+                    float3 uT, vT;
+                    BuildChordBasis(toC, uT, vT);
+                    emitterPos += (uT * diskSample.y) * (max(Lgt.size, 0.03) * 0.85 * perLightPenumbra);
+                }
+                else
+                {
+                    emitterPos = closePt;
+                }
+            }
+            else if (Lgt.type == 5)
+            {
+                // Ring Light: stochastic points around the 360° ring circumference
+                float3 ringN = normalize(Lgt.viewTarget - Lgt.viewPos + 1e-5);
+                float ringR  = max(Lgt.size, 0.12);
+                if (enableProg && perLightPenumbra > 0.002)
+                {
+                    float3 uR, vR;
+                    BuildChordBasis(ringN, uR, vR);
+                    float ang = atan2(diskSample.y, diskSample.x);
+                    float3 ringRand = Lgt.viewPos + (uR * cos(ang) + vR * sin(ang)) * ringR;
+                    float3 closePt  = ClosestPointOnRing(viewPos, Lgt.viewPos, ringN, ringR);
+                    emitterPos = lerp(closePt, ringRand, saturate(0.55 + 0.45 * perLightPenumbra));
+                }
+                else
+                {
+                    emitterPos = ClosestPointOnRing(viewPos, Lgt.viewPos, ringN, ringR);
+                }
+            }
+            else if (Lgt.type == 6)
+            {
+                // 3D Curved Spline Light: sample along the Bezier / S-Curve / Halo Loop
+                float3 p0 = Lgt.viewPos;
+                float3 p2 = Lgt.viewTarget;
+                float3 p1 = ReconstructSplineMid(Lgt);
+                float uCurve = saturate(diskSample.x * 0.5 + 0.5);
+                if (enableProg && perLightPenumbra > 0.002)
+                {
+                    emitterPos = EvalSplinePoint(p0, p1, p2, Lgt.gobo, uCurve);
+                }
+                else
+                {
+                    emitterPos = EvalSplinePoint(p0, p1, p2, Lgt.gobo, 0.5);
+                }
+            }
+            else if (Lgt.type == 7)
+            {
+                // V-Ray Plane Light: stochastic uniform area sampling across the 3D rectangle!
+                float3 planeN = normalize(Lgt.viewTarget - Lgt.viewPos + 1e-5);
+                float  halfW  = max(Lgt.size * 0.5, 0.06);
+                float  halfH  = max((Lgt.extraParam > 0.02 ? Lgt.extraParam : Lgt.size) * 0.5, 0.06);
+                float3 uP, vP;
+                BuildPlaneBasis(planeN, Lgt.spotAngle, uP, vP);
+                float3 closePt = ClosestPointOnRect(viewPos, Lgt.viewPos, uP, vP, halfW, halfH);
+                if (enableProg && perLightPenumbra > 0.002)
+                {
+                    float3 rectRand = Lgt.viewPos + uP * (diskSample.x * halfW) + vP * (diskSample.y * halfH);
+                    emitterPos = lerp(closePt, rectRand, saturate(0.50 + 0.45 * perLightPenumbra));
+                }
+                else
+                {
+                    emitterPos = closePt;
+                }
+            }
+            else if (enableProg && perLightPenumbra > 0.002)
             {
                 float3 toCenter  = normalize(Lgt.viewPos - viewPos + 1e-5);
                 float3 upRef     = (abs(toCenter.y) > 0.95) ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
@@ -542,6 +799,7 @@ namespace HelestheticStudioLight
         float3 pseudoAlbedo,
         float  skinAffinity,
         float  normalVar,
+        float  hairEdgeFactor,
         ResolvedLight Lgt,
         float  shadowVis)
     {
@@ -553,10 +811,215 @@ namespace HelestheticStudioLight
         float3 L;
         float attenuation = 1.0;
         float dist = 1.0;
+        float3 R = reflect(-viewDir, normal);
+        float3 specL = float3(0.0, 0.0, -1.0);
+        bool   customSpec = false;
+        float  customRadius = 0.08;
+        float  areaWrapBoost = 0.0;
 
         if (Lgt.type == 3)
         {
             L = normalize(Lgt.viewTarget + 1e-5);
+        }
+        else if (Lgt.type == 4)
+        {
+            // Type 4: 3D Tube / LED Bar Light (Segment A -> B)
+            float3 segA = Lgt.viewPos;
+            float3 segB = Lgt.viewTarget;
+            float  segLen = length(segB - segA);
+            float  tubeR  = clamp(Lgt.size, 0.02, 0.60);
+
+            // Closest point on LED bar for smooth wrap diffuse
+            float3 closePt = ClosestPointOnSeg(viewPos, segA, segB);
+            float3 diff = closePt - viewPos;
+            dist = length(diff);
+            L = diff / max(dist, 1e-4);
+
+            // Subtle energy boost for longer bars so intensity feels natural like V-Ray
+            float lenFactor = 1.0 + clamp(segLen * 0.22, 0.0, 0.75);
+            float effR = max(tubeR, 0.15);
+            float invSq = lenFactor / (1.0 + (dist * dist) / (effR * effR + 1.35));
+            float rangeFade = saturate(1.0 - pow(dist / max(Lgt.range, 0.1), 4.0));
+            attenuation = invSq * rangeFade * rangeFade;
+            areaWrapBoost = saturate((tubeR + segLen * 0.22) / max(dist + 0.5, 0.5) * 0.38);
+
+            // Karis PBR Tube Specular Representative Point
+            float tRay, dSq;
+            float3 rayPt = ClosestPointOnSegToRay(viewPos, R, segA, segB, tRay, dSq);
+            float3 toRayPt = rayPt - viewPos;
+            float  projR = max(dot(toRayPt, R), 0.0);
+            float3 centerToRay = projR * R - toRayPt;
+            float  distToRay = length(centerToRay);
+            float  tSoft = tubeR / sqrt(distToRay * distToRay + tubeR * tubeR + 1e-4);
+            specL = normalize(toRayPt + centerToRay * tSoft + 1e-5);
+            customSpec = true;
+            customRadius = tubeR;
+        }
+        else if (Lgt.type == 5)
+        {
+            // Type 5: 3D Ring Light (Halo + Circular Eye Catchlight)
+            float3 ringC = Lgt.viewPos;
+            float3 ringN = normalize(Lgt.viewTarget - ringC + 1e-5);
+            float  ringR = clamp(Lgt.size, 0.12, 3.00);
+            float  tubeR = clamp(Lgt.extraParam > 0.005 ? Lgt.extraParam : 0.05, 0.015, 0.35);
+
+            // Diffuse: blend closest ring point with center direction for ultra-even beauty illumination
+            float3 closePt = ClosestPointOnRing(viewPos, ringC, ringN, ringR);
+            float3 toClose = closePt - viewPos;
+            float  dClose  = length(toClose);
+            float3 toCtr   = ringC - viewPos;
+            float  dCtr    = length(toCtr);
+            dist = lerp(dClose, dCtr, 0.28);
+            L = normalize(lerp(toClose / max(dClose, 1e-4), toCtr / max(dCtr, 1e-4), 0.25) + 1e-5);
+
+            float effR = max(ringR * 0.65, 0.22);
+            float invSq = 1.15 / (1.0 + (dist * dist) / (effR * effR + 1.55));
+            float rangeFade = saturate(1.0 - pow(dist / max(Lgt.range, 0.1), 4.0));
+            attenuation = invSq * rangeFade * rangeFade;
+            areaWrapBoost = saturate(ringR / max(dist + 0.45, 0.45) * 0.45);
+
+            // Specular: intersect reflection ray R with ring plane -> project to ring circle for true donut catchlight!
+            float denom = dot(R, ringN);
+            float3 specPt = closePt;
+            if (abs(denom) > 1e-4)
+            {
+                float tPlane = dot(ringC - viewPos, ringN) / denom;
+                if (tPlane > 0.0)
+                {
+                    float3 hitPlane = viewPos + R * tPlane;
+                    specPt = ClosestPointOnRing(hitPlane, ringC, ringN, ringR);
+                }
+            }
+            float3 toSpec = specPt - viewPos;
+            float  projR = max(dot(toSpec, R), 0.0);
+            float3 centerToRay = projR * R - toSpec;
+            float  distToRay = length(centerToRay);
+            float  tSoft = tubeR / sqrt(distToRay * distToRay + tubeR * tubeR + 1e-4);
+            specL = normalize(toSpec + centerToRay * tSoft + 1e-5);
+            customSpec = true;
+            customRadius = tubeR;
+        }
+        else if (Lgt.type == 6)
+        {
+            // Type 6: 3D Curved Spline Light (Arch / S-Curve / Halo Loop)
+            float3 p0 = Lgt.viewPos;
+            float3 p2 = Lgt.viewTarget;
+            float3 p1 = ReconstructSplineMid(Lgt);
+            float  tubeR = clamp(Lgt.size, 0.02, 0.60);
+
+            float3 prevPt = EvalSplinePoint(p0, p1, p2, Lgt.gobo, 0.0);
+            float3 bestDiffPt = prevPt;
+            float  bestDiffD2 = 1e12;
+            float3 bestSpecPt = prevPt;
+            float  bestSpecD2 = 1e12;
+            float  curveLen   = 0.0;
+
+            [unroll]
+            for (int s = 1; s <= 6; ++s)
+            {
+                float tCurve = float(s) / 6.0;
+                float3 curPt = EvalSplinePoint(p0, p1, p2, Lgt.gobo, tCurve);
+                curveLen += length(curPt - prevPt);
+
+                float3 cDiff = ClosestPointOnSeg(viewPos, prevPt, curPt);
+                float3 dVec  = cDiff - viewPos;
+                float  d2    = dot(dVec, dVec);
+                if (d2 < bestDiffD2)
+                {
+                    bestDiffD2 = d2;
+                    bestDiffPt = cDiff;
+                }
+
+                float tRay, rD2;
+                float3 cSpec = ClosestPointOnSegToRay(viewPos, R, prevPt, curPt, tRay, rD2);
+                if (rD2 < bestSpecD2)
+                {
+                    bestSpecD2 = rD2;
+                    bestSpecPt = cSpec;
+                }
+
+                prevPt = curPt;
+            }
+
+            float3 diff = bestDiffPt - viewPos;
+            dist = sqrt(max(bestDiffD2, 1e-8));
+            L = diff / max(dist, 1e-4);
+
+            float lenFactor = 1.0 + clamp(curveLen * 0.18, 0.0, 0.85);
+            float effR = max(tubeR, 0.16);
+            float invSq = lenFactor / (1.0 + (dist * dist) / (effR * effR + 1.45));
+            float rangeFade = saturate(1.0 - pow(dist / max(Lgt.range, 0.1), 4.0));
+            attenuation = invSq * rangeFade * rangeFade;
+            areaWrapBoost = saturate((tubeR + curveLen * 0.18) / max(dist + 0.5, 0.5) * 0.42);
+
+            float3 toSpec = bestSpecPt - viewPos;
+            float  projR = max(dot(toSpec, R), 0.0);
+            float3 centerToRay = projR * R - toSpec;
+            float  distToRay = length(centerToRay);
+            float  tSoft = tubeR / sqrt(distToRay * distToRay + tubeR * tubeR + 1e-4);
+            specL = normalize(toSpec + centerToRay * tSoft + 1e-5);
+            customSpec = true;
+            customRadius = tubeR;
+        }
+        else if (Lgt.type == 7)
+        {
+            // Type 7: V-Ray Plane Light (Oriented 3D Rectangular Softbox + Rectangular Catchlight!)
+            float3 planeC = Lgt.viewPos;
+            float3 planeN = normalize(Lgt.viewTarget - planeC + 1e-5);
+            float  halfW  = clamp(Lgt.size * 0.5, 0.06, 4.00);
+            float  halfH  = clamp((Lgt.extraParam > 0.02 ? Lgt.extraParam : Lgt.size) * 0.5, 0.06, 4.00);
+            float3 uP, vP;
+            BuildPlaneBasis(planeN, Lgt.spotAngle, uP, vP);
+
+            // One-Sided V-Ray flagging (gobo == 0) vs Double-Sided (gobo == 1)
+            float3 planeToPx = viewPos - planeC;
+            float  frontSign = dot(planeToPx, planeN);
+            float  sideGate  = (Lgt.gobo == 1) ? 1.0 : smoothstep(-0.08, 0.16, frontSign / max(length(planeToPx), 0.1));
+
+            float3 closePt = ClosestPointOnRect(viewPos, planeC, uP, vP, halfW, halfH);
+            float3 diff    = closePt - viewPos;
+            dist = length(diff);
+            L = diff / max(dist, 1e-4);
+
+            // Cosine directional emission from rectangle face (broad 160° softbox throw)
+            float emitCos = (Lgt.gobo == 1) ? abs(dot(-L, planeN)) : saturate(dot(-L, planeN));
+            float emitFalloff = lerp(0.35, 1.0, pow(saturate(emitCos), 0.65));
+
+            float eqRad = sqrt(halfW * halfH);
+            float areaGain = 1.0 + clamp(eqRad * 0.30, 0.0, 0.75);
+            float invSq = areaGain / (1.0 + (dist * dist) / (eqRad * eqRad + 1.40));
+            float rangeFade = saturate(1.0 - pow(dist / max(Lgt.range, 0.1), 4.0));
+            attenuation = invSq * rangeFade * rangeFade * sideGate * emitFalloff;
+            areaWrapBoost = saturate(eqRad / max(dist + 0.45, 0.45) * 0.52);
+
+            // Specular Representative Point: intersect R with plane -> clamp inside W x H rectangle!
+            float denom = dot(R, planeN);
+            float3 specPt = closePt;
+            if (abs(denom) > 1e-4)
+            {
+                float tPlane = dot(planeC - viewPos, planeN) / denom;
+                if (tPlane > 0.0)
+                    specPt = ClosestPointOnRect(viewPos + R * tPlane, planeC, uP, vP, halfW, halfH);
+            }
+            specL = normalize(specPt - viewPos + 1e-5);
+            customSpec = true;
+            customRadius = clamp(min(halfW, halfH) * 0.45, 0.04, 0.45);
+        }
+        else if (Lgt.type == 8)
+        {
+            // Type 8: IES Photometric Light (Real IESNA LM-63 Polar Profile!)
+            float3 diff = Lgt.viewPos - viewPos;
+            dist = length(diff);
+            L = diff / max(dist, 1e-4);
+
+            float3 aimDir = normalize(Lgt.viewTarget - Lgt.viewPos + 1e-5);
+            float  cosTheta = dot(-L, aimDir);
+            float  iesProfile = SampleIesProfile(Lgt.gobo, cosTheta);
+
+            float effR = max(Lgt.size, 0.15);
+            float invSq = 1.15 / (1.0 + (dist * dist) / (effR * effR + 1.15));
+            float rangeFade = saturate(1.0 - pow(dist / max(Lgt.range, 0.1), 4.0));
+            attenuation = invSq * rangeFade * rangeFade * iesProfile;
         }
         else
         {
@@ -594,7 +1057,9 @@ namespace HelestheticStudioLight
         float backGate = lerp(1.0, silhouetteAllow, backness * backOcc);
 
         float baseWrap  = GetWrapDiffuse() * (0.18 + 1.55 * Lgt.wrapSoftness);
-        float areaWrap  = (Lgt.type == 0) ? saturate(Lgt.size / max(dist + 0.5, 0.5) * 0.35 * (0.35 + 0.85 * Lgt.wrapSoftness)) : 0.0;
+        float areaWrap  = (Lgt.type == 0)
+            ? saturate(Lgt.size / max(dist + 0.5, 0.5) * 0.35 * (0.35 + 0.85 * Lgt.wrapSoftness))
+            : (areaWrapBoost * (0.40 + 0.85 * Lgt.wrapSoftness));
         float totalWrap = saturate(baseWrap + areaWrap) * (1.0 - backness * 0.90 * backOcc);
 
         float diffuseFactor = saturate((NdotL + totalWrap) / (1.0 + totalWrap));
@@ -612,14 +1077,19 @@ namespace HelestheticStudioLight
             sssTerm = pseudoAlbedo * sssTint * sssWeight * sssStr * skinAffinity * 0.50;
         }
 
-        float3 R = reflect(-viewDir, normal);
-        float3 specL = L;
+        if (!customSpec)
+            specL = L;
         float rough = GetSurfaceRoughness();
-        float alpha = saturate(max(rough * rough, 0.02) + normalVar * 0.45);
+        float alpha = saturate(max(rough * rough, 0.045) + normalVar * 0.72 + hairEdgeFactor * 0.45);
         float alphaPrime = alpha;
         float areaNorm = 1.0;
 
-        if (Lgt.type == 0)
+        if (customSpec)
+        {
+            alphaPrime = saturate(alpha + max(customRadius, 0.04) / max(2.0 * dist, 0.40));
+            areaNorm = (alpha * alpha) / max(alphaPrime * alphaPrime, 1e-4);
+        }
+        else if (Lgt.type == 0)
         {
             float3 diff = Lgt.viewPos - viewPos;
             float projR = max(dot(diff, R), 0.0);
@@ -641,13 +1111,14 @@ namespace HelestheticStudioLight
         float denom = (NdotH * NdotH * (a2 - 1.0) + 1.0);
         float D = (a2 * areaNorm) / (HSL_PI * denom * denom + 1e-5);
 
-        float F = 0.04 + 0.96 * pow(1.0 - saturate(dot(H, viewDir)), 5.0);
-        float specMask = smoothstep(-0.15, 0.35, NdotL);
+        float F = 0.04 + 0.96 * pow(1.0 - saturate(dot(H, viewDir)), 5.0) * (1.0 - hairEdgeFactor * 0.90);
+        float specMask = smoothstep(-0.15, 0.35, NdotL) * (1.0 - hairEdgeFactor * 0.96);
         float spec = D * F * (0.25 / max(NdotV + 0.25, 0.25)) * GetSpecularStrength() * specMask;
-        spec = min(spec, 3.5);
+        spec = min(spec, 1.65);
 
         float3 diffuseTerm  = pseudoAlbedo * diffuseFactor;
-        float3 specularTerm = float3(1.0, 1.0, 1.0) * spec;
+        float3 specTint     = lerp(float3(1.0, 1.0, 1.0), saturate(pseudoAlbedo * 1.15), 0.35);
+        float3 specularTerm = specTint * spec;
 
         return lightColor * Lgt.intensity * attenuation * backGate * (shadowVis * (diffuseTerm + specularTerm) + sssTerm);
     }
@@ -660,7 +1131,7 @@ namespace HelestheticStudioLight
         if (HSB_Active != 1)
             return float4(0.0, 0.0, -1.0, 1.0);
 
-        float centerDepth = ReShade::GetLinearizedDepth(uv);
+        float centerDepth = GetCleanDepth(uv);
         if (centerDepth >= GetSkyCutoff())
             return float4(0.0, 0.0, -1.0, centerDepth);
 
@@ -764,7 +1235,7 @@ namespace HelestheticStudioLight
             return;
         }
 
-        float centerDepth = ReShade::GetLinearizedDepth(uv);
+        float centerDepth = GetCleanDepth(uv);
         if (centerDepth >= GetSkyCutoff())
         {
             oShadA = float4(1.0, 1.0, 1.0, 1.0);
@@ -781,17 +1252,19 @@ namespace HelestheticStudioLight
         float2 r2Off = tIdx * float2(0.7548776662, 0.5698402909);
 
         float s[8] = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+        int lightCount = clamp(HSB_LightCount, 0, HSL_MAX_LIGHTS);
 
         [loop]
-        for (int i = 0; i < HSL_MAX_LIGHTS; ++i)
+        for (int i = 0; i < lightCount; ++i)
         {
             ResolvedLight RL = ResolveLight(i);
-            if (!RL.enabled || !RL.castShadow || RL.intensity <= 0.001)
+            if (!RL.enabled || RL.shadowSlot < 0 || RL.shadowSlot >= 8 || RL.intensity <= 0.001)
                 continue;
 
-            float  rayJ = frac(baseJ + tIdx * 0.6180339887 + float(i) * 0.125);
-            float2 disk = SampleUnitDisk(frac(baseU + r2Off + float2(float(i) * 0.193, float(i) * 0.371)));
-            s[i] = TraceScreenSpaceShadow(viewPos, normal, RL, rayJ, disk);
+            int slot = RL.shadowSlot;
+            float  rayJ = frac(baseJ + tIdx * 0.6180339887 + float(slot) * 0.125);
+            float2 disk = SampleUnitDisk(frac(baseU + r2Off + float2(float(slot) * 0.193, float(slot) * 0.371)));
+            s[slot] = TraceScreenSpaceShadow(viewPos, normal, RL, rayJ, disk);
         }
 
         oShadA = float4(s[0], s[1], s[2], s[3]);
@@ -818,7 +1291,7 @@ namespace HelestheticStudioLight
 
         float4 currA    = tex2Dlod(sShadowRawA, float4(uv, 0, 0));
         float4 currB    = tex2Dlod(sShadowRawB, float4(uv, 0, 0));
-        float  currD    = ReShade::GetLinearizedDepth(uv);
+        float  currD    = GetCleanDepth(uv);
         float  currLuma = Luma(SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb));
         float  curHash  = HSB_StateHash;
 
@@ -879,17 +1352,23 @@ namespace HelestheticStudioLight
     // ========================================================================
     //  PASS 3A & 3B — ADAPTIVE PER-LIGHT DEPTH-AWARE BILATERAL BLUR (MRT)
     // ========================================================================
-    float ComputeLightBlurWeight(int idx)
+    float ComputeLightBlurWeight(int slot)
     {
-        int4 fl = HSB_Flags[idx];
-        if (fl.x == 0 || fl.w == 0)
-            return 0.0;
-
-        float sz   = max(HSB_TgtSize[idx].w, 0.05);
-        float soft = clamp(HSB_ShadCfg[idx].y, 0.0, 2.0);
-        float typeMult = (fl.y == 0) ? 1.0 : ((fl.y == 1) ? 0.65 : 0.55);
-        float effPenumbra = sz * soft * typeMult * GetPenumbraScale();
-        return smoothstep(0.06, 0.55, effPenumbra);
+        int lightCount = clamp(HSB_LightCount, 0, HSL_MAX_LIGHTS);
+        [loop]
+        for (int i = 0; i < lightCount; ++i)
+        {
+            int4 fl = HSB_Flags[i];
+            if (fl.x != 0 && fl.w == slot)
+            {
+                float sz   = max(HSB_TgtSize[i].w, 0.05);
+                float soft = clamp(HSB_ShadCfg[i].y, 0.0, 2.0);
+                float typeMult = (fl.y == 0 || (fl.y >= 4 && fl.y <= 7)) ? 1.0 : ((fl.y == 1 || fl.y == 8) ? 0.65 : 0.55);
+                float effPenumbra = max(sz, (fl.y >= 4 && fl.y <= 7) ? 0.45 : sz) * soft * typeMult * GetPenumbraScale();
+                return smoothstep(0.06, 0.55, effPenumbra);
+            }
+        }
+        return 0.0;
     }
 
     void BilateralShadowBlurDual(
@@ -997,14 +1476,19 @@ namespace HelestheticStudioLight
     // ========================================================================
     float3 GetGizmoPaletteColor(int idx)
     {
-        if (idx == 0) return float3(1.00, 0.78, 0.15); // Gold
-        if (idx == 1) return float3(0.15, 0.85, 1.00); // Cyan
-        if (idx == 2) return float3(1.00, 0.25, 0.85); // Magenta
-        if (idx == 3) return float3(0.35, 1.00, 0.40); // Lime
-        if (idx == 4) return float3(1.00, 0.48, 0.15); // Orange
-        if (idx == 5) return float3(0.62, 0.40, 1.00); // Violet
-        if (idx == 6) return float3(0.20, 1.00, 0.80); // Mint
-        return float3(1.00, 0.35, 0.45);               // Coral
+        int k = idx - (idx / 12) * 12;
+        if (k == 0)  return float3(1.00, 0.78, 0.15); // Gold
+        if (k == 1)  return float3(0.15, 0.85, 1.00); // Cyan
+        if (k == 2)  return float3(1.00, 0.25, 0.85); // Magenta
+        if (k == 3)  return float3(0.35, 1.00, 0.40); // Lime
+        if (k == 4)  return float3(1.00, 0.48, 0.15); // Orange
+        if (k == 5)  return float3(0.62, 0.40, 1.00); // Violet
+        if (k == 6)  return float3(0.20, 1.00, 0.80); // Mint
+        if (k == 7)  return float3(1.00, 0.35, 0.45); // Coral
+        if (k == 8)  return float3(0.95, 0.92, 0.35); // Lemon
+        if (k == 9)  return float3(0.45, 0.72, 1.00); // Sky
+        if (k == 10) return float3(1.00, 0.60, 0.80); // Rose
+        return float3(0.65, 1.00, 0.55);              // Pistachio
     }
 
     float DistToSegmentAspect(float2 uv, float2 uvA, float2 uvB)
@@ -1127,6 +1611,129 @@ namespace HelestheticStudioLight
             wireMask = max(wireMask, Segment3DMask(uv, tipPos, headBase + up    * (headLen * 0.55), lineThick));
             wireMask = max(wireMask, Segment3DMask(uv, tipPos, headBase - up    * (headLen * 0.55), lineThick));
         }
+        else if (Lgt.type == 4)
+        {
+            // Tube Light wireframe: bright segment A -> B + endpoint B marker
+            axisMask = max(axisMask, Segment3DMask(uv, Lgt.viewPos, Lgt.viewTarget, lineThick * 1.45));
+            if (Lgt.viewTarget.z > 0.10)
+            {
+                float2 bUV = ViewPosToUV(Lgt.viewTarget);
+                if (all(bUV > -0.05) && all(bUV < 1.05))
+                {
+                    float dB = length((uv - bUV) * float2(BUFFER_ASPECT_RATIO, 1.0));
+                    axisMask = max(axisMask, 1.0 - smoothstep(0.005, 0.0085, dB));
+                }
+            }
+        }
+        else if (Lgt.type == 5)
+        {
+            // Ring Light wireframe: 12-segment 3D circle + short aim vector
+            float3 ringN = normalize(Lgt.viewTarget - Lgt.viewPos + 1e-5);
+            float  ringR = clamp(Lgt.size, 0.12, 3.00);
+            float3 uR, vR;
+            BuildChordBasis(ringN, uR, vR);
+
+            float3 prevP = Lgt.viewPos + uR * ringR;
+            [loop]
+            for (int ri = 1; ri <= 12; ++ri)
+            {
+                float ang = (float(ri) / 12.0) * (2.0 * HSL_PI);
+                float3 curP = Lgt.viewPos + (uR * cos(ang) + vR * sin(ang)) * ringR;
+                axisMask = max(axisMask, Segment3DMask(uv, prevP, curP, lineThick * 1.25));
+                prevP = curP;
+            }
+            wireMask = max(wireMask, Segment3DMask(uv, Lgt.viewPos, Lgt.viewPos + ringN * min(ringR * 0.75, 0.65), lineThick));
+        }
+        else if (Lgt.type == 6)
+        {
+            // 3D Curved Spline wireframe: 8-segment curve + P0-P1-P2 control cage + P1/P2 markers
+            float3 p0 = Lgt.viewPos;
+            float3 p2 = Lgt.viewTarget;
+            float3 p1 = ReconstructSplineMid(Lgt);
+
+            float3 prevP = EvalSplinePoint(p0, p1, p2, Lgt.gobo, 0.0);
+            [loop]
+            for (int si = 1; si <= 8; ++si)
+            {
+                float3 curP = EvalSplinePoint(p0, p1, p2, Lgt.gobo, float(si) / 8.0);
+                axisMask = max(axisMask, Segment3DMask(uv, prevP, curP, lineThick * 1.45));
+                prevP = curP;
+            }
+            // Control hull guide lines (subtle)
+            wireMask = max(wireMask, Segment3DMask(uv, p0, p1, lineThick * 0.85));
+            wireMask = max(wireMask, Segment3DMask(uv, p1, p2, lineThick * 0.85));
+
+            // Diamond marker at P1 (Mid Bend control)
+            if (p1.z > 0.10)
+            {
+                float2 mUV = ViewPosToUV(p1);
+                if (all(mUV > -0.05) && all(mUV < 1.05))
+                {
+                    float2 md = abs((uv - mUV) * float2(BUFFER_ASPECT_RATIO, 1.0));
+                    float diamond = md.x + md.y;
+                    axisMask = max(axisMask, 1.0 - smoothstep(0.007, 0.011, diamond));
+                }
+            }
+            // Dot marker at P2 (End)
+            if (p2.z > 0.10)
+            {
+                float2 eUV = ViewPosToUV(p2);
+                if (all(eUV > -0.05) && all(eUV < 1.05))
+                {
+                    float dE = length((uv - eUV) * float2(BUFFER_ASPECT_RATIO, 1.0));
+                    axisMask = max(axisMask, 1.0 - smoothstep(0.005, 0.0085, dE));
+                }
+            }
+        }
+        else if (Lgt.type == 7)
+        {
+            // Plane Light wireframe: 3D oriented rectangle + diagonal cross + front aim arrow
+            float3 planeN = normalize(Lgt.viewTarget - Lgt.viewPos + 1e-5);
+            float  halfW  = clamp(Lgt.size * 0.5, 0.06, 4.00);
+            float  halfH  = clamp((Lgt.extraParam > 0.02 ? Lgt.extraParam : Lgt.size) * 0.5, 0.06, 4.00);
+            float3 uP, vP;
+            BuildPlaneBasis(planeN, Lgt.spotAngle, uP, vP);
+
+            float3 c0 = Lgt.viewPos - uP * halfW - vP * halfH;
+            float3 c1 = Lgt.viewPos + uP * halfW - vP * halfH;
+            float3 c2 = Lgt.viewPos + uP * halfW + vP * halfH;
+            float3 c3 = Lgt.viewPos - uP * halfW + vP * halfH;
+
+            axisMask = max(axisMask, Segment3DMask(uv, c0, c1, lineThick * 1.35));
+            axisMask = max(axisMask, Segment3DMask(uv, c1, c2, lineThick * 1.35));
+            axisMask = max(axisMask, Segment3DMask(uv, c2, c3, lineThick * 1.35));
+            axisMask = max(axisMask, Segment3DMask(uv, c3, c0, lineThick * 1.35));
+            wireMask = max(wireMask, Segment3DMask(uv, c0, c2, lineThick * 0.75));
+            wireMask = max(wireMask, Segment3DMask(uv, c1, c3, lineThick * 0.75));
+            axisMask = max(axisMask, Segment3DMask(uv, Lgt.viewPos, Lgt.viewPos + planeN * min(max(halfW, halfH) * 0.75, 0.85), lineThick * 1.15));
+        }
+        else if (Lgt.type == 8)
+        {
+            // IES Photometric Light wireframe: aim axis + photometric emitter diamond & target crosshair
+            float3 targetPos = Lgt.viewTarget;
+            float3 diff = targetPos - Lgt.viewPos;
+            float  distT = length(diff);
+            float3 aimDir = diff / max(distT, 1e-4);
+            float3 uI, vI;
+            BuildChordBasis(aimDir, uI, vI);
+
+            axisMask = max(axisMask, Segment3DMask(uv, Lgt.viewPos, targetPos, lineThick * 1.05));
+            float coneLen = clamp(distT * 0.45, 0.25, 1.4);
+            float coneRad = coneLen * 0.48;
+            float3 cCtr = Lgt.viewPos + aimDir * coneLen;
+            float3 r0 = cCtr + uI * coneRad;
+            float3 r1 = cCtr + vI * coneRad;
+            float3 r2 = cCtr - uI * coneRad;
+            float3 r3 = cCtr - vI * coneRad;
+            wireMask = max(wireMask, Segment3DMask(uv, Lgt.viewPos, r0, lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, Lgt.viewPos, r1, lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, Lgt.viewPos, r2, lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, Lgt.viewPos, r3, lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, r0, r1, lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, r1, r2, lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, r2, r3, lineThick));
+            wireMask = max(wireMask, Segment3DMask(uv, r3, r0, lineThick));
+        }
         else if (Lgt.type == 0)
         {
             float3 aimPt   = Lgt.viewTarget;
@@ -1155,6 +1762,286 @@ namespace HelestheticStudioLight
         }
 
         return color;
+    }
+
+    // ========================================================================
+    //  VISIBLE 3D DEPTH-OCCLUDED NEON EMITTER (TUBE / RING / SPLINE)
+    //  Uses 5-tap depth-filtered occlusion so alpha-hair strands stay 100% clean
+    // ========================================================================
+    float3 EvaluateVisibleNeon(float2 uv, float sceneZ)
+    {
+        float3 rayDir = GetCameraRayDir(uv);
+        float3 totalGlow = float3(0.0, 0.0, 0.0);
+
+        // 5-tap neighborhood depth guard seals 1-pixel alpha-hair cutout holes cleanly
+        float depthMult = RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * GetDepthScale();
+        float skyCut = GetSkyCutoff();
+        float2 pxOff = ReShade::PixelSize * 1.5 * GetResolutionScale();
+        float d0 = ReShade::GetLinearizedDepth(uv + float2(-pxOff.x, -pxOff.y));
+        float d1 = ReShade::GetLinearizedDepth(uv + float2( pxOff.x, -pxOff.y));
+        float d2 = ReShade::GetLinearizedDepth(uv + float2(-pxOff.x,  pxOff.y));
+        float d3 = ReShade::GetLinearizedDepth(uv + float2( pxOff.x,  pxOff.y));
+        float z0 = (d0 >= skyCut) ? 1e5 : (d0 * depthMult);
+        float z1 = (d1 >= skyCut) ? 1e5 : (d1 * depthMult);
+        float z2 = (d2 >= skyCut) ? 1e5 : (d2 * depthMult);
+        float z3 = (d3 >= skyCut) ? 1e5 : (d3 * depthMult);
+        float minSceneZ = min(sceneZ, min(min(z0, z1), min(z2, z3)));
+
+        int lightCount = clamp(HSB_LightCount, 0, HSL_MAX_LIGHTS);
+        [loop]
+        for (int i = 0; i < lightCount; ++i)
+        {
+            ResolvedLight Lgt = ResolveLight(i);
+            if (!Lgt.enabled || Lgt.type < 4 || Lgt.type == 8 || Lgt.visibleGlow <= 0.005)
+                continue;
+
+            float bestDist2 = 1e12;
+            float bestHitZ  = 1e6;
+            float tubeR     = 0.05;
+
+            if (Lgt.type == 4)
+            {
+                tubeR = clamp(Lgt.size, 0.015, 0.45);
+                // Fast bounding-sphere early-out skips 90%+ of screen pixels
+                float3 bCtr = 0.5 * (Lgt.viewPos + Lgt.viewTarget);
+                float  bRad = 0.5 * length(Lgt.viewTarget - Lgt.viewPos) + max(tubeR * 12.0, 0.45);
+                float  tB   = max(dot(bCtr, rayDir), 0.0);
+                float3 dB   = rayDir * tB - bCtr;
+                if (dot(dB, dB) > bRad * bRad)
+                    continue;
+
+                float tRay, d2;
+                ClosestPointOnSegToRay(float3(0.0, 0.0, 0.0), rayDir, Lgt.viewPos, Lgt.viewTarget, tRay, d2);
+                float hz = rayDir.z * tRay;
+                if (hz > 0.08)
+                {
+                    bestDist2 = d2;
+                    bestHitZ  = hz;
+                }
+            }
+            else if (Lgt.type == 5)
+            {
+                // Pure Analytical 3D Circle Intersection (ZERO loops, 100% smooth ring, ultra-fast!)
+                float3 ringC = Lgt.viewPos;
+                float3 ringN = normalize(Lgt.viewTarget - ringC + 1e-5);
+                float  ringR = clamp(Lgt.size, 0.12, 3.00);
+                tubeR = clamp(Lgt.extraParam > 0.005 ? Lgt.extraParam : 0.045, 0.012, 0.30);
+
+                // Bounding-sphere early-out
+                float  bRad = ringR + max(tubeR * 12.0, 0.45);
+                float  tB   = max(dot(ringC, rayDir), 0.0);
+                float3 dB   = rayDir * tB - ringC;
+                if (dot(dB, dB) > bRad * bRad)
+                    continue;
+
+                float denom = dot(rayDir, ringN);
+                if (abs(denom) > 0.04)
+                {
+                    float tPlane = dot(ringC, ringN) / denom;
+                    if (tPlane > 0.08)
+                    {
+                        float3 hitPlane = rayDir * tPlane;
+                        float3 ringPt   = ClosestPointOnRing(hitPlane, ringC, ringN, ringR);
+                        float  tRay     = max(dot(ringPt, rayDir), 0.0);
+                        float  hz       = rayDir.z * tRay;
+                        if (hz > 0.08)
+                        {
+                            float3 delta = rayDir * tRay - ringPt;
+                            bestDist2 = dot(delta, delta);
+                            bestHitZ  = hz;
+                        }
+                    }
+                }
+                else
+                {
+                    // Edge-on grazing view of ring: collapses to a 3D line segment
+                    float3 side = normalize(cross(rayDir, ringN) + 1e-5);
+                    float  tRay, d2;
+                    ClosestPointOnSegToRay(float3(0.0, 0.0, 0.0), rayDir, ringC - side * ringR, ringC + side * ringR, tRay, d2);
+                    float hz = rayDir.z * tRay;
+                    if (hz > 0.08)
+                    {
+                        bestDist2 = d2;
+                        bestHitZ  = hz;
+                    }
+                }
+            }
+            else if (Lgt.type == 6)
+            {
+                float3 p0 = Lgt.viewPos;
+                float3 p2 = Lgt.viewTarget;
+                float3 p1 = ReconstructSplineMid(Lgt);
+                tubeR = clamp(Lgt.size, 0.015, 0.45);
+
+                if (Lgt.gobo == 2)
+                {
+                    // Closed Halo Loop: Pure Analytical 3D Ellipse (ZERO octagon facets, razor-smooth at any zoom!)
+                    float3 ctr      = 0.5 * (p0 + p2);
+                    float3 majorAx  = 0.5 * (p2 - p0);
+                    float3 minorAx  = p1 - ctr;
+                    float  rx       = max(length(majorAx), 0.05);
+                    float3 axU      = majorAx / rx;
+                    float3 planeRaw = cross(majorAx, minorAx);
+                    float  planeLen = length(planeRaw);
+                    float3 planeN   = (planeLen > 1e-4) ? (planeRaw / planeLen) : float3(0.0, 0.0, 1.0);
+                    float3 axV      = normalize(cross(planeN, axU) + 1e-5);
+                    float  ryOrth   = max(abs(dot(minorAx, axV)), 0.05);
+
+                    float  bRad = max(rx, length(minorAx)) + max(tubeR * 12.0, 0.75);
+                    float  tB   = max(dot(ctr, rayDir), 0.0);
+                    float3 dB   = rayDir * tB - ctr;
+                    if (dot(dB, dB) > bRad * bRad)
+                        continue;
+
+                    float denom = dot(rayDir, planeN);
+                    if (abs(denom) > 0.04)
+                    {
+                        float tPlane = dot(ctr, planeN) / denom;
+                        if (tPlane > 0.08)
+                        {
+                            float3 hitPlane = rayDir * tPlane;
+                            float3 rel = hitPlane - ctr;
+                            float  lx  = dot(rel, axU);
+                            float  ly  = dot(rel, axV);
+                            float  ang = atan2(ly / ryOrth, lx / rx);
+                            float3 ellPt = ctr + majorAx * cos(ang) + minorAx * sin(ang);
+                            float3 tang  = -majorAx * sin(ang) + minorAx * cos(ang);
+                            float  t2    = dot(tang, tang);
+                            if (t2 > 1e-5)
+                            {
+                                ang += clamp(dot(hitPlane - ellPt, tang) / t2, -0.35, 0.35);
+                                ellPt = ctr + majorAx * cos(ang) + minorAx * sin(ang);
+                            }
+                            float tRay = max(dot(ellPt, rayDir), 0.0);
+                            float hz   = rayDir.z * tRay;
+                            if (hz > 0.08)
+                            {
+                                float3 delta = rayDir * tRay - ellPt;
+                                bestDist2 = dot(delta, delta);
+                                bestHitZ  = hz;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        float3 side = normalize(cross(rayDir, planeN) + 1e-5);
+                        float  span = max(rx, length(minorAx));
+                        float  tRay, d2;
+                        ClosestPointOnSegToRay(float3(0.0, 0.0, 0.0), rayDir, ctr - side * span, ctr + side * span, tRay, d2);
+                        float hz = rayDir.z * tRay;
+                        if (hz > 0.08)
+                        {
+                            bestDist2 = d2;
+                            bestHitZ  = hz;
+                        }
+                    }
+                }
+                else
+                {
+                    // Arch (0) & S-Curve (1): 16 smooth curve segments behind a fast bounding-sphere guard
+                    float3 bCtr = (p0 + p1 + p2) * 0.3333333;
+                    float  bRad = max(length(p0 - bCtr), max(length(p1 - bCtr), length(p2 - bCtr))) * 1.45 + max(tubeR * 12.0, 0.75);
+                    float  tB   = max(dot(bCtr, rayDir), 0.0);
+                    float3 dB   = rayDir * tB - bCtr;
+                    if (dot(dB, dB) > bRad * bRad)
+                        continue;
+
+                    float3 prevP = EvalSplinePoint(p0, p1, p2, Lgt.gobo, 0.0);
+                    [loop]
+                    for (int si = 1; si <= 16; ++si)
+                    {
+                        float3 curP = EvalSplinePoint(p0, p1, p2, Lgt.gobo, float(si) / 16.0);
+                        float tRay, d2;
+                        ClosestPointOnSegToRay(float3(0.0, 0.0, 0.0), rayDir, prevP, curP, tRay, d2);
+                        float hz = rayDir.z * tRay;
+                        if (hz > 0.08 && d2 < bestDist2)
+                        {
+                            bestDist2 = d2;
+                            bestHitZ  = hz;
+                        }
+                        prevP = curP;
+                    }
+                }
+            }
+            else if (Lgt.type == 7)
+            {
+                // Analytical Visible 3D Plane Light Softbox Panel (ZERO loops, razor-sharp rectangle + bloom!)
+                float3 planeC = Lgt.viewPos;
+                float3 planeN = normalize(Lgt.viewTarget - planeC + 1e-5);
+                float  halfW  = clamp(Lgt.size * 0.5, 0.06, 4.00);
+                float  halfH  = clamp((Lgt.extraParam > 0.02 ? Lgt.extraParam : Lgt.size) * 0.5, 0.06, 4.00);
+                tubeR = clamp(min(halfW, halfH) * 0.12, 0.020, 0.085);
+
+                float  bRad = sqrt(halfW * halfW + halfH * halfH) + max(tubeR * 12.0, 0.65);
+                float  tB   = max(dot(planeC, rayDir), 0.0);
+                float3 dB   = rayDir * tB - planeC;
+                if (dot(dB, dB) > bRad * bRad)
+                    continue;
+
+                float denom = dot(rayDir, planeN);
+                // If One-Sided (gobo == 0), only show luminous face when camera sees front side (denom < 0)
+                if (abs(denom) > 0.025 && (Lgt.gobo == 1 || denom < 0.0))
+                {
+                    float tPlane = dot(planeC, planeN) / denom;
+                    float hz     = rayDir.z * tPlane;
+                    if (tPlane > 0.08 && hz > 0.08)
+                    {
+                        float3 hitPlane = rayDir * tPlane;
+                        float3 uP, vP;
+                        BuildPlaneBasis(planeN, Lgt.spotAngle, uP, vP);
+                        float3 rel = hitPlane - planeC;
+                        float2 localXY = float2(dot(rel, uP), dot(rel, vP));
+                        float2 outside = max(abs(localXY) - float2(halfW, halfH), 0.0);
+                        bestDist2 = dot(outside, outside);
+                        bestHitZ  = hz;
+                    }
+                }
+            }
+
+            bool  isPlane     = (Lgt.type == 7);
+            float bodyR       = isPlane ? 0.0 : tubeR;
+            float haloScale   = min(tubeR, 0.14) + max(tubeR - 0.14, 0.0) * 0.25;
+            float haloEnd     = max(haloScale * 9.0, 0.55);
+            float maxHaloDist = bodyR + haloEnd;
+
+            if (bestDist2 < maxHaloDist * maxHaloDist && bestHitZ < 1e5)
+            {
+                float dist     = sqrt(bestDist2);
+                float surfDist = max(dist - bodyR, 0.0);
+                float occSpan  = max(tubeR * 0.70, 0.020);
+                float occBias  = tubeR * 0.35;
+
+                // Core uses strict foreground min-depth (zero neon pixel bleed through hair gaps);
+                // halo uses smooth 5-tap anti-aliased edge feathering.
+                float occCore = smoothstep(0.0, occSpan, (minSceneZ - bestHitZ) + occBias);
+                float occHalo = (
+                    smoothstep(0.0, occSpan, (sceneZ - bestHitZ) + occBias) * 0.40 +
+                    smoothstep(0.0, occSpan, (z0     - bestHitZ) + occBias) * 0.15 +
+                    smoothstep(0.0, occSpan, (z1     - bestHitZ) + occBias) * 0.15 +
+                    smoothstep(0.0, occSpan, (z2     - bestHitZ) + occBias) * 0.15 +
+                    smoothstep(0.0, occSpan, (z3     - bestHitZ) + occBias) * 0.15
+                );
+
+                if (occHalo > 0.001)
+                {
+                    float3 neonCol  = SRGBToLinear(saturate(KelvinToRGB(Lgt.kelvin) * Lgt.colorTint));
+                    float3 coreCol  = lerp(neonCol, float3(1.0, 1.0, 1.0), 0.58);
+                    float  coreMask = isPlane
+                        ? (1.0 - smoothstep(0.0, max(tubeR * 0.65, 0.015), dist))
+                        : (1.0 - smoothstep(tubeR * 0.55, tubeR * 1.08, dist));
+                    // Smooth zero-boundary envelope guarantees ZERO hard halo cutoff even at max Tube Radius!
+                    float  haloEnv  = 1.0 - smoothstep(haloEnd * 0.35, haloEnd, surfDist);
+                    float  haloNear = exp(-surfDist / max(haloScale * 1.35, 0.020)) * 0.36 * haloEnv;
+                    float  haloFar  = exp(-surfDist / max(haloScale * 3.10, 0.045)) * 0.09 * haloEnv;
+
+                    float3 coreOut = coreCol * (coreMask * 1.65 * occCore);
+                    float3 haloOut = neonCol * ((haloNear + haloFar) * occHalo);
+                    totalGlow += (coreOut + haloOut) * Lgt.visibleGlow;
+                }
+            }
+        }
+
+        return totalGlow;
     }
 
     // ========================================================================
@@ -1229,7 +2116,7 @@ namespace HelestheticStudioLight
             return float4(origSRGB, 1.0);
 
         float3 origLinear  = SRGBToLinear(origSRGB);
-        float  centerDepth = ReShade::GetLinearizedDepth(uv);
+        float  centerDepth = GetCleanDepth(uv);
         int    debugView   = GetDebugView();
         float  skyCutoff   = GetSkyCutoff();
 
@@ -1256,87 +2143,125 @@ namespace HelestheticStudioLight
         float  effExpEV    = HSB_MasterExposureEV;
         bool   showGizmos  = (HSB_ShowGizmos > 0.5);
 
+        float3 combined;
+        float  neonSceneZ;
+
         if (centerDepth >= skyCutoff)
         {
-            float3 skyCol = origLinear * (1.0 - effSceneDim * 0.5) * (1.0 - effBgDim * 0.75);
             if (debugView == 1) return float4(0.0, 0.0, 0.0, 1.0);
             if (debugView == 2) return float4(1.0, 1.0, 1.0, 1.0);
             if (debugView == 3) return float4(0.5, 0.5, 1.0, 1.0);
 
-            if (showGizmos)
+            combined   = origLinear * (1.0 - effSceneDim) * (1.0 - effBgDim);
+            neonSceneZ = 1e5;
+        }
+        else
+        {
+            float3 viewPos   = GetViewPos(uv, centerDepth);
+            float3 viewDir   = normalize(-viewPos);
+            float3 normal    = normalize(tex2Dlod(sNormalV,   float4(uv, 0, 0)).xyz + 1e-6);
+            float3 rawNormal = normalize(tex2Dlod(sNormalRaw, float4(uv, 0, 0)).xyz + 1e-6);
+            float  normalVar = saturate((1.0 - saturate(dot(rawNormal, normal))) * 2.5);
+
+            float4 shadA, shadB;
+            SampleUpsampledShadowsDual(uv, centerDepth, shadA, shadB);
+
+            if (debugView == 2)
+                return float4(shadA.rgb, 1.0);
+            if (debugView == 3)
+                return float4(normal * 0.5 + 0.5, 1.0);
+
+            float lum = Luma(origLinear);
+            float3 pseudoAlbedo = origLinear / max(pow(lum + 0.12, 0.35), 0.15);
+            pseudoAlbedo = clamp(pseudoAlbedo, 0.0, 1.5);
+
+            float3 chroma = origLinear / max(lum, 0.02);
+            float skinMask = saturate((chroma.r - chroma.b) * 1.6) * saturate((chroma.r - chroma.g * 0.88) * 2.5);
+            float skinAffinity = lerp(0.18, 1.0, skinMask);
+
+            // FOV-invariant 8-neighbor geometric slope guard (works identically from FOV 10° telephoto to 80° wide!)
+            float2 ePx = ReShade::PixelSize;
+            float eL  = abs(ReShade::GetLinearizedDepth(uv + float2(-ePx.x,   0.0)) - centerDepth);
+            float eR  = abs(ReShade::GetLinearizedDepth(uv + float2( ePx.x,   0.0)) - centerDepth);
+            float eU  = abs(ReShade::GetLinearizedDepth(uv + float2(  0.0, -ePx.y)) - centerDepth);
+            float eD  = abs(ReShade::GetLinearizedDepth(uv + float2(  0.0,  ePx.y)) - centerDepth);
+            float eTL = abs(ReShade::GetLinearizedDepth(uv + float2(-ePx.x, -ePx.y)) - centerDepth);
+            float eTR = abs(ReShade::GetLinearizedDepth(uv + float2( ePx.x, -ePx.y)) - centerDepth);
+            float eBL = abs(ReShade::GetLinearizedDepth(uv + float2(-ePx.x,  ePx.y)) - centerDepth);
+            float eBR = abs(ReShade::GetLinearizedDepth(uv + float2( ePx.x,  ePx.y)) - centerDepth);
+            float pixelDepthUnit = max(centerDepth * tan(radians(GetFOV()) * 0.5) * 2.0 * ReShade::PixelSize.y, 1e-7);
+            float edgeSlope = max(max(max(eL, eR), max(eU, eD)), max(max(eTL, eTR), max(eBL, eBR))) / pixelDepthUnit;
+            float hairEdgeFactor = smoothstep(2.6, 8.0, edgeSlope);
+
+            // Prevent 1-pixel bright alpha-hair fringe pixels from being amplified into white/cyan sparkles
+            if (hairEdgeFactor > 0.05)
             {
-                [loop]
-                for (int g = 0; g < HSL_MAX_LIGHTS; ++g)
+                float lL = Luma(SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2(-ePx.x, 0.0), 0, 0)).rgb));
+                float lR = Luma(SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2( ePx.x, 0.0), 0, 0)).rgb));
+                float lU = Luma(SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2(0.0, -ePx.y), 0, 0)).rgb));
+                float lD = Luma(SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2(0.0,  ePx.y), 0, 0)).rgb));
+                float medL = Median5(lL, lR, lU, lD, lum);
+                if (lum > medL * 1.15 + 0.01)
                 {
-                    ResolvedLight RL = ResolveLight(g);
-                    skyCol = DrawLightGizmo(skyCol, uv, RL, GetGizmoPaletteColor(g), g == HSB_SelectedLight);
+                    float scaleDown = lerp(1.0, (medL + 0.01) / max(lum, 0.01), hairEdgeFactor * 0.90);
+                    pseudoAlbedo *= scaleDown;
                 }
             }
-            return float4(LinearToSRGB(saturate(skyCol)), 1.0);
+
+            float distBehindSubject = viewPos.z - anchorPos.z;
+            float bgMask = smoothstep(effBgStart, effBgStart + effBgRange, distBehindSubject);
+            // Smoothly soften low-poly studio dome / backdrop normals far behind the subject
+            float bgDomeSmooth = smoothstep(max(effBgStart * 0.65, 0.45), effBgStart + effBgRange * 0.75, distBehindSubject);
+            normal = normalize(lerp(normal, viewDir, bgDomeSmooth * 0.72) + 1e-6);
+
+            float shadArr[8] = { shadA.x, shadA.y, shadA.z, shadA.w, shadB.x, shadB.y, shadB.z, shadB.w };
+            float3 studioLight = float3(0.0, 0.0, 0.0);
+            int lightCount = clamp(HSB_LightCount, 0, HSL_MAX_LIGHTS);
+
+            [loop]
+            for (int i = 0; i < lightCount; ++i)
+            {
+                ResolvedLight RL = ResolveLight(i);
+                if (!RL.enabled || RL.intensity <= 0.001)
+                    continue;
+
+                float sv = (RL.shadowSlot >= 0 && RL.shadowSlot < 8) ? shadArr[RL.shadowSlot] : 1.0;
+                studioLight += EvaluateStudioLight(viewPos, normal, viewDir, pseudoAlbedo, skinAffinity, normalVar, hairEdgeFactor, RL, sv);
+            }
+
+            studioLight *= exp2(effExpEV);
+            float rolloff = GetHighlightRolloff();
+
+            if (debugView == 1)
+            {
+                float3 onlyOut = studioLight / (1.0 + studioLight * rolloff * 0.5);
+                return float4(LinearToSRGB(onlyOut), 1.0);
+            }
+
+            // Apply Backdrop Falloff to both ambient AND far backdrop studio light so low-poly domes stay silky clean
+            float ambientMult = (1.0 - effSceneDim) * (1.0 - effBgDim * bgMask);
+            float bgLightMult = 1.0 - effBgDim * bgMask * 0.80;
+
+            combined   = origLinear * ambientMult + studioLight * bgLightMult;
+            neonSceneZ = viewPos.z;
         }
 
-        float3 viewPos   = GetViewPos(uv, centerDepth);
-        float3 viewDir   = normalize(-viewPos);
-        float3 normal    = normalize(tex2Dlod(sNormalV,   float4(uv, 0, 0)).xyz + 1e-6);
-        float3 rawNormal = normalize(tex2Dlod(sNormalRaw, float4(uv, 0, 0)).xyz + 1e-6);
-        float  normalVar = saturate((1.0 - saturate(dot(rawNormal, normal))) * 2.5);
+        // Single unified Visible 3D Neon pass (never duplicated across sky/scene branches!)
+        combined += EvaluateVisibleNeon(uv, neonSceneZ);
 
-        float4 shadA, shadB;
-        SampleUpsampledShadowsDual(uv, centerDepth, shadA, shadB);
-
-        if (debugView == 2)
-            return float4(shadA.rgb, 1.0);
-        if (debugView == 3)
-            return float4(normal * 0.5 + 0.5, 1.0);
-
-        float lum = Luma(origLinear);
-        float3 pseudoAlbedo = origLinear / max(pow(lum + 0.12, 0.35), 0.15);
-        pseudoAlbedo = clamp(pseudoAlbedo, 0.0, 1.5);
-
-        float3 chroma = origLinear / max(lum, 0.02);
-        float skinMask = saturate((chroma.r - chroma.b) * 1.6) * saturate((chroma.r - chroma.g * 0.88) * 2.5);
-        float skinAffinity = lerp(0.18, 1.0, skinMask);
-
-        float shadArr[8] = { shadA.x, shadA.y, shadA.z, shadA.w, shadB.x, shadB.y, shadB.z, shadB.w };
-        float3 studioLight = float3(0.0, 0.0, 0.0);
-
-        [loop]
-        for (int i = 0; i < HSL_MAX_LIGHTS; ++i)
-        {
-            ResolvedLight RL = ResolveLight(i);
-            if (!RL.enabled || RL.intensity <= 0.001)
-                continue;
-
-            studioLight += EvaluateStudioLight(viewPos, normal, viewDir, pseudoAlbedo, skinAffinity, normalVar, RL, shadArr[i]);
-        }
-
-        studioLight *= exp2(effExpEV);
-        float rolloff = GetHighlightRolloff();
-
-        if (debugView == 1)
-        {
-            float3 onlyOut = studioLight / (1.0 + studioLight * rolloff * 0.5);
-            return float4(LinearToSRGB(onlyOut), 1.0);
-        }
-
-        float distBehindSubject = viewPos.z - anchorPos.z;
-        float bgMask = smoothstep(effBgStart, effBgStart + effBgRange, distBehindSubject);
-        float ambientMult = (1.0 - effSceneDim) * (1.0 - effBgDim * bgMask);
-
-        float3 baseScene = origLinear * ambientMult;
-        float3 combined  = baseScene + studioLight;
-
-        if (rolloff > 0.001)
+        float finalRolloff = GetHighlightRolloff();
+        if (finalRolloff > 0.001)
         {
             float cLum = Luma(combined);
-            float compressed = cLum / (1.0 + max(cLum - 0.8, 0.0) * rolloff * 0.65);
+            float compressed = cLum / (1.0 + max(cLum - 0.8, 0.0) * finalRolloff * 0.65);
             combined *= compressed / max(cLum, 1e-5);
         }
 
         if (showGizmos)
         {
+            int gCount = clamp(HSB_LightCount, 0, HSL_MAX_LIGHTS);
             [loop]
-            for (int g = 0; g < HSL_MAX_LIGHTS; ++g)
+            for (int g = 0; g < gCount; ++g)
             {
                 ResolvedLight RL = ResolveLight(g);
                 combined = DrawLightGizmo(combined, uv, RL, GetGizmoPaletteColor(g), g == HSB_SelectedLight);
@@ -1350,8 +2275,8 @@ namespace HelestheticStudioLight
     //  TECHNIQUE
     // ========================================================================
     technique Helesthetic_StudioLight <
-        ui_label = "Helesthetic Studio Light v1.2.2";
-        ui_tooltip = "v1.2.2 - Pure Plugin-Driven GPose Studio Renderer (4K/8K resolution-independent normal smoothing & shadow denoise, grazing-angle bias; control everything in-game via /hstudio). Zero-cost passthrough outside GPose.";
+        ui_label = "Helesthetic Studio Light v1.5.0";
+        ui_tooltip = "v1.5.0 - Pure Plugin-Driven 20-Light GPose Studio Renderer (8 Dynamic Shadow Slots, V-Ray Plane Light, Real IESNA LM-63 .ies Import, Analytical 3D Tube/Ring/Spline Neon & Median5 Hair-Safe Depth).";
     >
     {
         pass Normals

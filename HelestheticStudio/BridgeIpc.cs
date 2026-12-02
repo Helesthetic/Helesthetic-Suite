@@ -7,8 +7,8 @@ namespace HelestheticStudio;
 public struct HSBridgeLightV4
 {
     public int Enabled;
-    public int Type;        // 0=Softbox, 1=Spotlight, 2=Point, 3=Directional
-    public int Gobo;        // 0=None, 1=Blinds, 2=Slats, 3=Ring
+    public int Type;        // 0=Softbox, 1=Spotlight, 2=Point, 3=Directional, 4=Tube, 5=Ring, 6=Spline
+    public int Gobo;        // Spot Gobo OR Spline Shape (0=Arch, 1=S-Curve, 2=Halo Loop)
     public int CastShadow;
 
     public float ViewPosX;
@@ -27,14 +27,14 @@ public struct HSBridgeLightV4
     public float Kelvin;
 
     public float Range;
-    public float SpotAngle;
-    public float SpotSoftness;
-    public float Pad0;
+    public float SpotAngle;      // Spot angle OR Spline mid-point along-chord offset
+    public float SpotSoftness;   // Spot softness OR Spline mid-point bend radius
+    public float VisibleGlow;    // Visible 3D neon glow intensity (0 = invisible)
 
-    public float ShadowStrength;  // 0.0..1.0 per-light shadow opacity multiplier
-    public float ShadowSoftness;  // 0.0 (hard/crisp)..2.0 (silky soft penumbra)
-    public float WrapSoftness;    // 0.0 (crisp terminator)..1.0 (soft skin wrap)
-    public float Pad1;
+    public float ShadowStrength; // 0.0..1.0 per-light shadow opacity multiplier
+    public float ShadowSoftness; // 0.0 (hard/crisp)..2.0 (silky soft penumbra)
+    public float WrapSoftness;   // 0.0 (crisp terminator)..1.0 (soft skin wrap)
+    public float ExtraParam;     // Ring tube thickness OR Spline mid-point cylindrical roll angle (rad)
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -94,7 +94,7 @@ public struct HSBridgeDataV4
     public float SkyCutoff;
     public float SplitPosition;
 
-    // 8 Studio Lights (8 * 96 = 768 bytes)
+    // 20 Studio Lights (20 * 96 = 1920 bytes)
     public HSBridgeLightV4 Light0;
     public HSBridgeLightV4 Light1;
     public HSBridgeLightV4 Light2;
@@ -103,19 +103,43 @@ public struct HSBridgeDataV4
     public HSBridgeLightV4 Light5;
     public HSBridgeLightV4 Light6;
     public HSBridgeLightV4 Light7;
+    public HSBridgeLightV4 Light8;
+    public HSBridgeLightV4 Light9;
+    public HSBridgeLightV4 Light10;
+    public HSBridgeLightV4 Light11;
+    public HSBridgeLightV4 Light12;
+    public HSBridgeLightV4 Light13;
+    public HSBridgeLightV4 Light14;
+    public HSBridgeLightV4 Light15;
+    public HSBridgeLightV4 Light16;
+    public HSBridgeLightV4 Light17;
+    public HSBridgeLightV4 Light18;
+    public HSBridgeLightV4 Light19;
 
     public void SetLight(int idx, HSBridgeLightV4 l)
     {
         switch (idx)
         {
-            case 0: Light0 = l; break;
-            case 1: Light1 = l; break;
-            case 2: Light2 = l; break;
-            case 3: Light3 = l; break;
-            case 4: Light4 = l; break;
-            case 5: Light5 = l; break;
-            case 6: Light6 = l; break;
-            case 7: Light7 = l; break;
+            case 0:  Light0  = l; break;
+            case 1:  Light1  = l; break;
+            case 2:  Light2  = l; break;
+            case 3:  Light3  = l; break;
+            case 4:  Light4  = l; break;
+            case 5:  Light5  = l; break;
+            case 6:  Light6  = l; break;
+            case 7:  Light7  = l; break;
+            case 8:  Light8  = l; break;
+            case 9:  Light9  = l; break;
+            case 10: Light10 = l; break;
+            case 11: Light11 = l; break;
+            case 12: Light12 = l; break;
+            case 13: Light13 = l; break;
+            case 14: Light14 = l; break;
+            case 15: Light15 = l; break;
+            case 16: Light16 = l; break;
+            case 17: Light17 = l; break;
+            case 18: Light18 = l; break;
+            case 19: Light19 = l; break;
         }
     }
 }
@@ -144,43 +168,69 @@ public enum ShaderConnectionStatus
 
 public sealed class BridgeIpc : IDisposable
 {
-    public const uint MagicValue = 0x48534C34u; // 'HSL4'
-    public const uint VersionValue = 4u;
-    public const int MaxLights = 8;
-    public const string MapName = @"Local\HelestheticStudioIPC_v4";
+    public const uint MagicValue = 0x48534C35u; // 'HSL5'
+    public const uint VersionValue = 5u;
+    public const int MaxLights = 20;
+    public const int MaxShadowSlots = 8;
+    public const string MapName = @"Local\HelestheticStudioIPC_v5";
 
     public const uint StatusMagicValue = 0x48535331u; // 'HSS1'
     public const uint StatusVersionValue = 1u;
     public const string StatusMapName = @"Local\HelestheticStudioStatus_v1";
 
-    private readonly MemoryMappedFile _mmf;
-    private readonly MemoryMappedViewAccessor _view;
-    private readonly MemoryMappedFile _statusMmf;
-    private readonly MemoryMappedViewAccessor _statusView;
+    private readonly MemoryMappedFile? _mmf;
+    private readonly MemoryMappedViewAccessor? _view;
+    private readonly MemoryMappedFile? _statusMmf;
+    private readonly MemoryMappedViewAccessor? _statusView;
     private uint _sequence;
     private uint _lastBridgeHeartbeat;
     private int _bridgeStaleTicks = 999;
     public uint BridgeVersion { get; private set; }
+    public bool IsReady => _view != null;
 
     public BridgeIpc()
     {
         var size = Marshal.SizeOf<HSBridgeDataV4>();
-        if (size != 928)
-            throw new InvalidOperationException($"HSBridgeDataV4 size mismatch: expected 928, got {size}");
+        const int expectedSize = 160 + MaxLights * 96; // 2080 bytes
+        if (size != expectedSize)
+            throw new InvalidOperationException($"HSBridgeDataV4 size mismatch: expected {expectedSize}, got {size}");
 
         var statusSize = Marshal.SizeOf<HSBridgeStatusV1>();
         if (statusSize != 32)
             throw new InvalidOperationException($"HSBridgeStatusV1 size mismatch: expected 32, got {statusSize}");
 
-        _mmf = MemoryMappedFile.CreateOrOpen(MapName, size, MemoryMappedFileAccess.ReadWrite);
-        _view = _mmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.Write);
+        try
+        {
+            _mmf = MemoryMappedFile.CreateOrOpen(MapName, size, MemoryMappedFileAccess.ReadWrite);
+            _view = _mmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.Write);
+        }
+        catch
+        {
+            try { _view?.Dispose(); } catch { }
+            try { _mmf?.Dispose(); } catch { }
+            _view = null;
+            _mmf = null;
+        }
 
-        _statusMmf = MemoryMappedFile.CreateOrOpen(StatusMapName, statusSize, MemoryMappedFileAccess.ReadWrite);
-        _statusView = _statusMmf.CreateViewAccessor(0, statusSize, MemoryMappedFileAccess.Read);
+        try
+        {
+            _statusMmf = MemoryMappedFile.CreateOrOpen(StatusMapName, statusSize, MemoryMappedFileAccess.ReadWrite);
+            _statusView = _statusMmf.CreateViewAccessor(0, statusSize, MemoryMappedFileAccess.Read);
+        }
+        catch
+        {
+            try { _statusView?.Dispose(); } catch { }
+            try { _statusMmf?.Dispose(); } catch { }
+            _statusView = null;
+            _statusMmf = null;
+        }
     }
 
     public ShaderConnectionStatus PollStatus()
     {
+        if (_statusView == null)
+            return ShaderConnectionStatus.BridgeNotInstalled;
+
         _statusView.Read(0, out HSBridgeStatusV1 st);
         if (st.Magic != StatusMagicValue || st.Version != StatusVersionValue)
             return ShaderConnectionStatus.BridgeNotInstalled;
@@ -217,6 +267,7 @@ public sealed class BridgeIpc : IDisposable
 
     public void Publish(ref HSBridgeDataV4 data)
     {
+        if (_view == null) return;
         data.Magic = MagicValue;
         data.Version = VersionValue;
         data.Sequence = ++_sequence;
@@ -225,6 +276,7 @@ public sealed class BridgeIpc : IDisposable
 
     public void PublishStandby(uint requestEnableSeq = 0)
     {
+        if (_view == null) return;
         var standby = new HSBridgeDataV4
         {
             Magic = MagicValue,
@@ -240,6 +292,7 @@ public sealed class BridgeIpc : IDisposable
 
     public void PublishInactive()
     {
+        if (_view == null) return;
         var empty = new HSBridgeDataV4
         {
             Magic = MagicValue,
@@ -255,9 +308,9 @@ public sealed class BridgeIpc : IDisposable
     public void Dispose()
     {
         try { PublishInactive(); } catch { /* ignore on shutdown */ }
-        _statusView.Dispose();
-        _statusMmf.Dispose();
-        _view.Dispose();
-        _mmf.Dispose();
+        try { _statusView?.Dispose(); } catch { }
+        try { _statusMmf?.Dispose(); } catch { }
+        try { _view?.Dispose(); } catch { }
+        try { _mmf?.Dispose(); } catch { }
     }
 }

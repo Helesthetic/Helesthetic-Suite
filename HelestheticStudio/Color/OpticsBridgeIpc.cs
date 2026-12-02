@@ -46,8 +46,8 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
     private const uint StatusVersion = 1u;
     private const string StatusMapName = @"Local\HelestheticOpticsStatus_v1";
 
-    private readonly MemoryMappedFile _mmf;
-    private readonly MemoryMappedViewAccessor _view;
+    private readonly MemoryMappedFile? _mmf;
+    private readonly MemoryMappedViewAccessor? _view;
     private uint _sequence;
 
     private MemoryMappedFile? _statusMmf;
@@ -56,12 +56,23 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
     private int _staleStatusFrames = 999;
 
     public uint BridgeVersion { get; private set; }
+    public bool IsReady => _view != null;
 
     public OpticsBridgeIpc()
     {
-        int size = sizeof(HOBridgeDataV1);
-        _mmf = MemoryMappedFile.CreateOrOpen(IpcMapName, size, MemoryMappedFileAccess.ReadWrite);
-        _view = _mmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.ReadWrite);
+        try
+        {
+            int size = sizeof(HOBridgeDataV1);
+            _mmf = MemoryMappedFile.CreateOrOpen(IpcMapName, size, MemoryMappedFileAccess.ReadWrite);
+            _view = _mmf.CreateViewAccessor(0, size, MemoryMappedFileAccess.ReadWrite);
+        }
+        catch
+        {
+            try { _view?.Dispose(); } catch { }
+            try { _mmf?.Dispose(); } catch { }
+            _view = null;
+            _mmf = null;
+        }
     }
 
     public void Publish(
@@ -72,6 +83,7 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         int debugMode,
         uint requestEnableSeq)
     {
+        if (_view == null) return;
         HOBridgeDataV1 data = default;
         data.Magic            = IpcMagic;
         data.Version          = IpcVersion;
@@ -148,20 +160,23 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
 
     public void Dispose()
     {
-        try
+        if (_view != null)
         {
-            HOBridgeDataV1 off = default;
-            off.Magic = IpcMagic;
-            off.Version = IpcVersion;
-            off.Sequence = ++_sequence;
-            off.Active = 0;
-            _view.Write(0, ref off);
+            try
+            {
+                HOBridgeDataV1 off = default;
+                off.Magic = IpcMagic;
+                off.Version = IpcVersion;
+                off.Sequence = ++_sequence;
+                off.Active = 0;
+                _view.Write(0, ref off);
+            }
+            catch { }
         }
-        catch { }
 
-        _statusView?.Dispose();
-        _statusMmf?.Dispose();
-        _view.Dispose();
-        _mmf.Dispose();
+        try { _statusView?.Dispose(); } catch { }
+        try { _statusMmf?.Dispose(); } catch { }
+        try { _view?.Dispose(); } catch { }
+        try { _mmf?.Dispose(); } catch { }
     }
 }

@@ -26,23 +26,30 @@
 
 using namespace reshade::api;
 
-extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.0.0";
+extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.1.0";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "v1.0.0 - Unified Quad-Channel ReShade Bridge for Helesthetic Studio (Channel 1: StudioLight, Channel 2: ColorStudio, Channel 3: OpticsDOF, Channel 4: Live-FOV SSGI).";
+    "v1.1.0 - Unified Quad-Channel ReShade Bridge for Helesthetic Studio (StudioLight + Plane/Tube/Ring/Spline/IES Photometric Profiles, ColorStudio, OpticsDOF, Live-FOV SSGI).";
 
-static constexpr uint32_t HS_BRIDGE_VERSION = 10000u; // v1.0.0
+static constexpr uint32_t HS_BRIDGE_VERSION = 10100u; // v1.1.0
 
 // ============================================================================
-//  CHANNEL 1 — HELESTHETIC STUDIO LIGHT (IPC v4 + STATUS v1)
+//  CHANNEL 1 — HELESTHETIC STUDIO LIGHT (IPC v5 — 20 LIGHTS + STATUS v1)
 // ============================================================================
-static constexpr uint32_t HS_IPC_MAGIC      = 0x48534C34u; // 'HSL4'
-static constexpr uint32_t HS_IPC_VERSION    = 4u;
-static constexpr int      HS_MAX_LIGHTS     = 8;
-static constexpr const wchar_t *HS_IPC_NAME = L"Local\\HelestheticStudioIPC_v4";
+static constexpr uint32_t HS_IPC_MAGIC      = 0x48534C35u; // 'HSL5'
+static constexpr uint32_t HS_IPC_VERSION    = 5u;
+static constexpr int      HS_MAX_LIGHTS     = 20;
+static constexpr const wchar_t *HS_IPC_NAME = L"Local\\HelestheticStudioIPC_v5";
 
 static constexpr uint32_t HS_STATUS_MAGIC   = 0x48535331u; // 'HSS1'
 static constexpr uint32_t HS_STATUS_VERSION = 1u;
 static constexpr const wchar_t *HS_STATUS_NAME = L"Local\\HelestheticStudioStatus_v1";
+
+// Companion IES Photometric LUT Channel (4 simultaneous 32-sample polar curves = 32 float4)
+static constexpr uint32_t HI_IPC_MAGIC      = 0x48494553u; // 'HIES'
+static constexpr uint32_t HI_IPC_VERSION    = 1u;
+static constexpr int      HI_MAX_SLOTS      = 4;
+static constexpr int      HI_SAMPLES        = 32;
+static constexpr const wchar_t *HI_IPC_NAME = L"Local\\HelestheticIesIPC_v1";
 
 // ============================================================================
 //  CHANNEL 2 — HELESTHETIC COLOR STUDIO (IPC v1 + STATUS v1)
@@ -101,12 +108,12 @@ struct HSBridgeLightV4
     float range;
     float spotAngle;
     float spotSoftness;
-    float _pad0;
+    float visibleGlow;     // Visible 3D neon emission intensity (0 = invisible studio light)
 
     float shadowStrength;
     float shadowSoftness;
     float wrapSoftness;
-    float _pad1;
+    float extraParam;      // Ring tube thickness OR Spline cylindrical bend roll angle (radians)
 };
 
 struct HSBridgeDataV4
@@ -162,6 +169,9 @@ struct HSBridgeDataV4
     HSBridgeLightV4 lights[HS_MAX_LIGHTS];
 };
 
+static_assert(sizeof(HSBridgeLightV4) == 96, "HSBridgeLightV4 size mismatch");
+static_assert(sizeof(HSBridgeDataV4) == 160 + HS_MAX_LIGHTS * 96, "HSBridgeDataV4 size mismatch");
+
 struct HSBridgeStatusV1
 {
     uint32_t magic;
@@ -173,6 +183,17 @@ struct HSBridgeStatusV1
     uint32_t hasUniforms;
     uint32_t pad;
 };
+
+struct HSIesDataV1
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sequence;
+    uint32_t activeMask;
+    float    lut[HI_MAX_SLOTS][HI_SAMPLES]; // 4 slots x 32 polar samples (0..180 deg)
+};
+
+static_assert(sizeof(HSIesDataV1) == 16 + 4 * 32 * 4, "HSIesDataV1 size mismatch");
 
 // --- Channel 2 Structs (HelestheticColor IPC v1) ---
 struct HCBridgeDataV1
@@ -343,6 +364,7 @@ struct StudioUniforms
     effect_uniform_variable showGizmos = { 0 };
     effect_uniform_variable masterExposureEV = { 0 };
     effect_uniform_variable selectedLightIdx = { 0 };
+    effect_uniform_variable lightCount = { 0 };
 
     effect_uniform_variable mat0 = { 0 };
     effect_uniform_variable mat1 = { 0 };
@@ -357,11 +379,15 @@ struct StudioUniforms
     effect_uniform_variable arrParams = { 0 };
     effect_uniform_variable arrShadCfg = { 0 };
     effect_uniform_variable arrFlags = { 0 };
+    effect_uniform_variable arrIesLut = { 0 };
 
     bool resolved = false;
 };
 
 static StudioUniforms g_u;
+static HANDLE g_iesShmHandle = nullptr;
+static const HSIesDataV1 *g_iesShmView = nullptr;
+static uint32_t g_iesLastSeq = 0;
 
 // ============================================================================
 //  GLOBAL STATE — CHANNEL 2 (COLOR STUDIO)
@@ -543,6 +569,33 @@ static void CloseStatusMemory()
         g_statusView = nullptr;
     }
     if (g_statusHandle != nullptr) { CloseHandle(g_statusHandle); g_statusHandle = nullptr; }
+}
+
+static bool TryOpenIesSharedMemory()
+{
+    if (g_iesShmView != nullptr)
+        return true;
+
+    g_iesShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, HI_IPC_NAME);
+    if (g_iesShmHandle == nullptr)
+        return false;
+
+    g_iesShmView = reinterpret_cast<const HSIesDataV1 *>(
+        MapViewOfFile(g_iesShmHandle, FILE_MAP_READ, 0, 0, sizeof(HSIesDataV1)));
+
+    if (g_iesShmView == nullptr)
+    {
+        CloseHandle(g_iesShmHandle);
+        g_iesShmHandle = nullptr;
+        return false;
+    }
+    return true;
+}
+
+static void CloseIesSharedMemory()
+{
+    if (g_iesShmView != nullptr) { UnmapViewOfFile(g_iesShmView); g_iesShmView = nullptr; }
+    if (g_iesShmHandle != nullptr) { CloseHandle(g_iesShmHandle); g_iesShmHandle = nullptr; }
 }
 
 // ============================================================================
@@ -782,6 +835,7 @@ static void ResolveStudioUniforms(effect_runtime *runtime)
     g_u.showGizmos       = runtime->find_uniform_variable(FX, "HSB_ShowGizmos");
     g_u.masterExposureEV = runtime->find_uniform_variable(FX, "HSB_MasterExposureEV");
     g_u.selectedLightIdx = runtime->find_uniform_variable(FX, "HSB_SelectedLight");
+    g_u.lightCount       = runtime->find_uniform_variable(FX, "HSB_LightCount");
 
     g_u.mat0             = runtime->find_uniform_variable(FX, "HSB_Mat0");
     g_u.mat1             = runtime->find_uniform_variable(FX, "HSB_Mat1");
@@ -796,7 +850,11 @@ static void ResolveStudioUniforms(effect_runtime *runtime)
     g_u.arrParams        = runtime->find_uniform_variable(FX, "HSB_Params");
     g_u.arrShadCfg       = runtime->find_uniform_variable(FX, "HSB_ShadCfg");
     g_u.arrFlags         = runtime->find_uniform_variable(FX, "HSB_Flags");
+    const uint64_t prevIesHandle = g_u.arrIesLut.handle;
+    g_u.arrIesLut        = runtime->find_uniform_variable(FX, "HSB_IesLUT");
 
+    if (!g_u.resolved || g_u.arrIesLut.handle != prevIesHandle)
+        g_iesLastSeq = 0; // Force fresh IES LUT upload only after reload / handle change
     g_u.resolved = true;
 }
 
@@ -845,10 +903,12 @@ static void ResolveColorUniforms(effect_runtime *runtime)
     g_cu.finish0        = runtime->find_uniform_variable(FX, "HCB_Finish0");
     g_cu.finish1        = runtime->find_uniform_variable(FX, "HCB_Finish1");
     g_cu.userHSL        = runtime->find_uniform_variable(FX, "HCB_UserHSL");
+    const uint64_t prevCurveHandle = g_cu.curveLUT.handle;
     g_cu.curveLUT       = runtime->find_uniform_variable(FX, "HCB_CurveLUT");
 
+    if (!g_cu.resolved || g_cu.curveLUT.handle != prevCurveHandle)
+        g_cCurveDirty = true;
     g_cu.resolved = true;
-    g_cCurveDirty = true;
 }
 
 static void ResolveOpticsUniforms(effect_runtime *runtime)
@@ -962,7 +1022,7 @@ static void SetInt4(effect_runtime *rt, effect_uniform_variable v, int32_t x, in
 // ============================================================================
 static void UpdateStudioChannel(effect_runtime *runtime, uint32_t frameTick)
 {
-    if (!g_u.resolved || (g_u.active.handle == 0 && (frameTick % 30u) == 0u) || (frameTick % 120u) == 0u)
+    if (!g_u.resolved || (g_u.active.handle == 0 && (frameTick % 60u) == 0u))
         ResolveStudioUniforms(runtime);
 
     if (g_u.active.handle == 0)
@@ -1016,6 +1076,8 @@ static void UpdateStudioChannel(effect_runtime *runtime, uint32_t frameTick)
     SetFloat1(runtime, g_u.showGizmos,       snap.showShaderGizmos);
     SetFloat1(runtime, g_u.masterExposureEV, snap.masterExposureEV);
     SetInt1  (runtime, g_u.selectedLightIdx, snap.selectedLightIdx);
+    const int32_t clampedCount = (snap.lightCount < 0) ? 0 : ((snap.lightCount > HS_MAX_LIGHTS) ? HS_MAX_LIGHTS : snap.lightCount);
+    SetInt1  (runtime, g_u.lightCount,       clampedCount);
 
     SetFloat4(runtime, g_u.mat0,    snap.specularStrength, snap.surfaceRoughness, snap.wrapDiffuse, snap.backlightOcclusion);
     SetFloat4(runtime, g_u.mat1,    snap.skinSSSStrength, snap.skinSSSColor[0], snap.skinSSSColor[1], snap.skinSSSColor[2]);
@@ -1024,16 +1086,16 @@ static void UpdateStudioChannel(effect_runtime *runtime, uint32_t frameTick)
     SetFloat4(runtime, g_u.shad0,   snap.penumbraScale, snap.shadowMaxDistance, snap.shadowThickness, snap.shadowBias);
     SetFloat4(runtime, g_u.shad1,   snap.shadowStrength, snap.shadowBlurRadius, snap.skyCutoff, snap.splitPosition);
 
-    for (int i = 0; i < HS_MAX_LIGHTS; ++i)
+    for (int i = 0; i < clampedCount; ++i)
     {
         const HSBridgeLightV4 &L = snap.lights[i];
 
         const float   posInt[4]  = { L.viewPos[0], L.viewPos[1], L.viewPos[2], L.intensity };
         const float   tgtSize[4] = { L.viewTarget[0], L.viewTarget[1], L.viewTarget[2], L.size };
         const float   colKelv[4] = { L.color[0], L.color[1], L.color[2], L.kelvin };
-        const float   params[4]  = { L.range, L.spotAngle, L.spotSoftness, 0.0f };
-        const float   shadCfg[4] = { L.shadowStrength, L.shadowSoftness, L.wrapSoftness, 0.0f };
-        const int32_t flags[4]   = { (i < snap.lightCount) ? L.enabled : 0, L.type, L.gobo, L.castShadow };
+        const float   params[4]  = { L.range, L.spotAngle, L.spotSoftness, L.visibleGlow };
+        const float   shadCfg[4] = { L.shadowStrength, L.shadowSoftness, L.wrapSoftness, L.extraParam };
+        const int32_t flags[4]   = { L.enabled, L.type, L.gobo, L.castShadow };
 
         if (g_u.arrPosInt.handle  != 0) runtime->set_uniform_value_float(g_u.arrPosInt,  posInt,  4, static_cast<size_t>(i));
         if (g_u.arrTgtSize.handle != 0) runtime->set_uniform_value_float(g_u.arrTgtSize, tgtSize, 4, static_cast<size_t>(i));
@@ -1042,6 +1104,32 @@ static void UpdateStudioChannel(effect_runtime *runtime, uint32_t frameTick)
         if (g_u.arrShadCfg.handle != 0) runtime->set_uniform_value_float(g_u.arrShadCfg, shadCfg, 4, static_cast<size_t>(i));
         if (g_u.arrFlags.handle   != 0) runtime->set_uniform_value_int  (g_u.arrFlags,   flags,   4, static_cast<size_t>(i));
     }
+
+    // Companion IES Photometric LUT upload (only uploads when sequence changes!)
+    if (g_u.arrIesLut.handle != 0)
+    {
+        if (g_iesShmView == nullptr && (frameTick % 30u) == 5u)
+            TryOpenIesSharedMemory();
+
+        if (g_iesShmView != nullptr)
+        {
+            HSIesDataV1 iesSnap;
+            std::memcpy(&iesSnap, g_iesShmView, sizeof(HSIesDataV1));
+            if (iesSnap.magic == HI_IPC_MAGIC && iesSnap.version == HI_IPC_VERSION && iesSnap.sequence != g_iesLastSeq)
+            {
+                g_iesLastSeq = iesSnap.sequence;
+                // Upload 4 slots x 8 float4 = 32 float4 vectors
+                for (int s = 0; s < HI_MAX_SLOTS; ++s)
+                {
+                    for (int q = 0; q < 8; ++q)
+                    {
+                        const size_t idx = static_cast<size_t>(s * 8 + q);
+                        runtime->set_uniform_value_float(g_u.arrIesLut, &iesSnap.lut[s][q * 4], 4, idx);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1049,7 +1137,7 @@ static void UpdateStudioChannel(effect_runtime *runtime, uint32_t frameTick)
 // ============================================================================
 static void UpdateColorChannel(effect_runtime *runtime, uint32_t frameTick)
 {
-    if (!g_cu.resolved || (g_cu.active.handle == 0 && (frameTick % 30u) == 0u) || (frameTick % 120u) == 0u)
+    if (!g_cu.resolved || (g_cu.active.handle == 0 && (frameTick % 60u) == 15u))
         ResolveColorUniforms(runtime);
 
     if (g_cu.active.handle == 0)
@@ -1149,7 +1237,7 @@ static void UpdateColorChannel(effect_runtime *runtime, uint32_t frameTick)
 // ============================================================================
 static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
 {
-    if (!g_ou.resolved || (g_ou.active.handle == 0 && (frameTick % 30u) == 20u) || (frameTick % 120u) == 80u)
+    if (!g_ou.resolved || (g_ou.active.handle == 0 && (frameTick % 60u) == 30u))
         ResolveOpticsUniforms(runtime);
 
     if (g_ou.active.handle == 0)
@@ -1206,7 +1294,7 @@ static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
 // ============================================================================
 static void UpdateSsgiChannel(effect_runtime *runtime, uint32_t frameTick)
 {
-    if (!g_gu.resolved || (g_gu.active.handle == 0 && (frameTick % 30u) == 25u) || (frameTick % 120u) == 100u)
+    if (!g_gu.resolved || (g_gu.active.handle == 0 && (frameTick % 60u) == 45u))
         ResolveSsgiUniforms(runtime);
 
     if (g_gu.active.handle == 0)
@@ -1277,13 +1365,13 @@ static void OnPresent(effect_runtime *runtime)
     static uint32_t presentTick = 0;
     ++presentTick;
 
-    if (!g_u.resolved || (g_u.technique.handle == 0 && (presentTick % 30u) == 0u) || (presentTick % 120u) == 0u)
+    if (!g_u.resolved || (g_u.technique.handle == 0 && (presentTick % 60u) == 0u))
         ResolveStudioUniforms(runtime);
-    if (!g_cu.resolved || (g_cu.technique.handle == 0 && (presentTick % 30u) == 15u) || (presentTick % 120u) == 60u)
+    if (!g_cu.resolved || (g_cu.technique.handle == 0 && (presentTick % 60u) == 15u))
         ResolveColorUniforms(runtime);
-    if (!g_ou.resolved || (g_ou.technique.handle == 0 && (presentTick % 30u) == 20u) || (presentTick % 120u) == 80u)
+    if (!g_ou.resolved || (g_ou.technique.handle == 0 && (presentTick % 60u) == 30u))
         ResolveOpticsUniforms(runtime);
-    if (!g_gu.resolved || (g_gu.technique.handle == 0 && (presentTick % 30u) == 25u) || (presentTick % 120u) == 100u)
+    if (!g_gu.resolved || (g_gu.technique.handle == 0 && (presentTick % 60u) == 45u))
         ResolveSsgiUniforms(runtime);
 
     if (g_shmView == nullptr && (presentTick % 30u) == 1u)
@@ -1506,6 +1594,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         reshade::register_event<reshade::addon_event::reshade_present>(OnPresent);
         TryOpenStatusMemory();
         TryOpenSharedMemory();
+        TryOpenIesSharedMemory();
         TryOpenColorStatusMemory();
         TryOpenColorSharedMemory();
         TryOpenOpticsStatusMemory();
@@ -1519,6 +1608,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(OnBeginEffects);
         reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(OnReloadedEffects);
         CloseSharedMemory();
+        CloseIesSharedMemory();
         CloseStatusMemory();
         CloseColorSharedMemory();
         CloseColorStatusMemory();
