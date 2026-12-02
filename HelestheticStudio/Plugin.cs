@@ -54,6 +54,7 @@ public sealed class Plugin : IDalamudPlugin
     // Live UI & Bridge Status
     private bool _windowOpen = false;
     private int _workspaceMode = 0; // 0 = Studio Hub, 1 = Lighting & GI, 2 = Camera & Color
+    private int _hubSubTab = 0;     // 0 = Full Scene Presets, 1 = User Guide, 2 = Patch Notes
     private float _lastEffectiveFocalMm = 50f;
     private Vector2 _lastEffectiveFocusUV = new(0.5f, 0.45f);
 
@@ -359,7 +360,7 @@ public sealed class Plugin : IDalamudPlugin
         ImGui.SetNextWindowSizeConstraints(new Vector2(460, 420), new Vector2(1400, 1400));
         ImGui.SetNextWindowSize(new Vector2(580, 790), ImGuiCond.FirstUseEver);
         var winFlags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
-        if (!ImGui.Begin("Helesthetic Studio v1.0###HelestheticStudio", ref _windowOpen, winFlags))
+        if (!ImGui.Begin("Helesthetic Studio v1.0.1###HelestheticStudio", ref _windowOpen, winFlags))
         {
             ImGui.End();
             return;
@@ -471,67 +472,146 @@ public sealed class Plugin : IDalamudPlugin
             ImGui.Separator();
             ImGui.Spacing();
 
-            // Full-Scene Preset Manager (Lighting + SSGI + Optics + Color in 1 JSON!)
-            ImGui.TextUnformatted("Full Studio Scene Presets (Lighting + SSGI + Lens DoF + Color):");
-            ImGui.SetNextItemWidth(MathF.Max(180f, availW - 220f));
-            ImGui.InputTextWithHint("##fullSceneName", "Enter full scene preset name...", ref _newSceneName, 64);
-
-            ImGui.SameLine();
-            bool canSave = !string.IsNullOrWhiteSpace(_newSceneName);
-            ImGui.BeginDisabled(!canSave);
-            if (ImGui.Button("Save Scene"))
-            {
-                SaveFullScenePreset(_newSceneName);
-                _newSceneName = string.Empty;
-            }
-            ImGui.EndDisabled();
-
-            ImGui.SameLine();
-            if (ImGui.Button("Open Folder"))
-            {
-                try { Directory.CreateDirectory(_scenePresetDir); Process.Start(new ProcessStartInfo("explorer.exe", _scenePresetDir) { UseShellExecute = true }); }
-                catch { }
-            }
-
+            // Hub Sub-Tabs: Full Scene Presets | User Guide | Patch Notes
+            _hubSubTab = StudioIconButtons.DrawHubSubTabs(_hubSubTab);
             ImGui.Spacing();
-            ImGui.TextDisabled($"Saved Full Scenes ({_sceneFiles.Length}):");
-            ImGui.SameLine();
-            if (ImGui.SmallButton("Refresh##scn")) RefreshScenePresetList();
 
-            if (ImGui.BeginChild("FullSceneListChild", new Vector2(0, 180), true))
+            switch (_hubSubTab)
             {
-                if (_sceneFiles.Length == 0)
+                case 0: DrawHubFullScenePresets(availW); break;
+                case 1: DrawHubUserGuide(); break;
+                case 2: DrawHubPatchNotes(); break;
+            }
+        }
+        ImGui.EndChild();
+    }
+
+    private void DrawHubFullScenePresets(float availW)
+    {
+        ImGui.TextUnformatted("Save / Load Everything Together (Lights + SSGI + Lens DoF + Color):");
+        ImGui.SetNextItemWidth(MathF.Max(180f, availW - 220f));
+        ImGui.InputTextWithHint("##fullSceneName", "Enter full scene preset name...", ref _newSceneName, 64);
+
+        ImGui.SameLine();
+        bool canSave = !string.IsNullOrWhiteSpace(_newSceneName);
+        ImGui.BeginDisabled(!canSave);
+        if (ImGui.Button("Save Scene"))
+        {
+            SaveFullScenePreset(_newSceneName);
+            _newSceneName = string.Empty;
+        }
+        ImGui.EndDisabled();
+
+        ImGui.SameLine();
+        if (ImGui.Button("Open Folder"))
+        {
+            try { Directory.CreateDirectory(_scenePresetDir); Process.Start(new ProcessStartInfo("explorer.exe", _scenePresetDir) { UseShellExecute = true }); }
+            catch { }
+        }
+
+        ImGui.Spacing();
+        ImGui.TextDisabled($"Saved Full Scenes ({_sceneFiles.Length}):");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Refresh##scn")) RefreshScenePresetList();
+
+        if (ImGui.BeginChild("FullSceneListChild", new Vector2(0, MathF.Max(130f, ImGui.GetContentRegionAvail().Y - 36f)), true))
+        {
+            if (_sceneFiles.Length == 0)
+            {
+                ImGui.TextDisabled("No full scenes saved yet. Configure Lighting + SSGI + Color & click Save Scene!");
+            }
+            else
+            {
+                foreach (string file in _sceneFiles)
                 {
-                    ImGui.TextDisabled("No full scenes saved yet. Configure Lighting + SSGI + Color & click Save Scene!");
-                }
-                else
-                {
-                    foreach (string file in _sceneFiles)
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    if (ImGui.Selectable($"{name}##scn_{name}", false, ImGuiSelectableFlags.AllowDoubleClick))
                     {
-                        string name = Path.GetFileNameWithoutExtension(file);
-                        if (ImGui.Selectable($"{name}##scn_{name}", false, ImGuiSelectableFlags.AllowDoubleClick))
+                        if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+                            LoadFullScenePreset(file);
+                    }
+                    if (ImGui.BeginPopupContextItem($"scn_ctx_{name}"))
+                    {
+                        if (ImGui.MenuItem("Load Full Scene")) LoadFullScenePreset(file);
+                        if (ImGui.MenuItem("Delete Scene"))
                         {
-                            if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
-                                LoadFullScenePreset(file);
+                            try { File.Delete(file); RefreshScenePresetList(); _sceneToast = $"Deleted scene: {name}"; }
+                            catch (Exception ex) { _sceneToast = ex.Message; }
                         }
-                        if (ImGui.BeginPopupContextItem($"scn_ctx_{name}"))
-                        {
-                            if (ImGui.MenuItem("Load Full Scene")) LoadFullScenePreset(file);
-                            if (ImGui.MenuItem("Delete Scene"))
-                            {
-                                try { File.Delete(file); RefreshScenePresetList(); _sceneToast = $"Deleted scene: {name}"; }
-                                catch (Exception ex) { _sceneToast = ex.Message; }
-                            }
-                            ImGui.EndPopup();
-                        }
+                        ImGui.EndPopup();
                     }
                 }
             }
-            ImGui.EndChild();
-            ImGui.TextDisabled("Tip: Switch freely between Lighting & Color at any time — both run live together!");
+        }
+        ImGui.EndChild();
+        ImGui.TextDisabled("Double-click to load a full scene, or right-click to Load / Delete.");
 
-            if (!string.IsNullOrEmpty(_sceneToast))
-                ImGui.TextColored(new Vector4(0.45f, 0.85f, 1f, 1f), _sceneToast);
+        if (!string.IsNullOrEmpty(_sceneToast))
+            ImGui.TextColored(new Vector4(0.45f, 0.85f, 1f, 1f), _sceneToast);
+    }
+
+    private static void DrawWrappedBullet(string text)
+    {
+        ImGui.Bullet();
+        ImGui.TextWrapped(text);
+    }
+
+    private static void DrawHubUserGuide()
+    {
+        Vector4 hdrCol = new(0.35f, 0.88f, 1.00f, 1f);
+        Vector4 tipCol = new(0.32f, 0.94f, 0.62f, 1f);
+
+        if (ImGui.BeginChild("HubUserGuideChild", Vector2.Zero, true))
+        {
+            ImGui.TextColored(hdrCol, "1. Quick Start & Commands");
+            DrawWrappedBullet("/hstudio — Open this Hub (or return to your last workspace).");
+            DrawWrappedBullet("/hlight — Jump straight to Lighting & GI.");
+            DrawWrappedBullet("/hcolor (or /hgrade) — Jump straight to Camera, Lens & Color.");
+            DrawWrappedBullet("All 4 modules (Light, SSGI, DoF, Color) run live together! Switch workspaces anytime using the top bar.");
+            DrawWrappedBullet("If any shader shows amber (OFF) in the top status bar, simply click it for 1-Click Enable in ReShade.");
+
+            ImGui.Spacing();
+            ImGui.TextColored(hdrCol, "2. Lighting & GI Tips (GPose Studio)");
+            DrawWrappedBullet("Spawn Lights from Camera PoV: Keep Spawn Anchor on 'Camera Focus (Brio/Ktisis)' — new lights always spawn facing from your current camera (works with Ktisis Camera #2!).");
+            DrawWrappedBullet("Moved your camera to the other side? Click the crosshair 'Align to Camera' icon to swing your whole rig to face the new angle.");
+            DrawWrappedBullet("Photo Mode (Eye Icon): Click to hide all 3D light gizmos & wireframes cleanly right before taking your screenshot.");
+            DrawWrappedBullet("SSGI & Darkroom: SSGI syncs live to your camera FOV & motion (zero ghosting) and automatically dims outdoor sky bounce when Darkroom is active.");
+
+            ImGui.Spacing();
+            ImGui.TextColored(hdrCol, "3. Camera, Lens DoF & Color Grading Tips");
+            DrawWrappedBullet("Camera ISP vs Starter Looks: Picking a Camera ISP profile changes color science ONLY (your custom DoF stays safe). Picking a Starter Look in Presets loads the full calibrated grade + signature lens!");
+            DrawWrappedBullet("True 3D Head-Bone Eye-AF: Automatically locks onto your character's real 3D face bone (j_kao) in any race, emote, sitting/lying pose, or Ktisis/Brio pose.");
+            DrawWrappedBullet("Right-Click Reset: Hover any Tone, Color Wheel, Vibrance/Sat, or Selective HSL box (or band name) and Right-Click to reset cleanly to 0 (with full Undo support!).");
+            DrawWrappedBullet("Split-Screen Wipe: Left-click cycles Off -> Vertical -> Horizontal -> Diagonal; Right-click turns it Off immediately.");
+
+            ImGui.Spacing();
+            ImGui.TextColored(tipCol, "4. Performance Tip (0% Gameplay FPS Loss)");
+            DrawWrappedBullet("Leave 'SSGI GPose' and 'DoF GPose' checked to keep 0% GPU cost during Gameplay — they activate automatically the moment you enter /gpose!");
+        }
+        ImGui.EndChild();
+    }
+
+    private static void DrawHubPatchNotes()
+    {
+        Vector4 verCol = new(1.00f, 0.80f, 0.30f, 1f);
+        Vector4 subCol = new(0.32f, 0.94f, 0.62f, 1f);
+
+        if (ImGui.BeginChild("HubPatchNotesChild", Vector2.Zero, true))
+        {
+            ImGui.TextColored(verCol, "v1.0.1 — UI Polish & Built-In Studio Guide");
+            DrawWrappedBullet("Added proportional vector icons for Camera Sensor Formats (Medium Format 53.7mm / Full Frame 36.0mm / APS-C 23.5mm) with fixed alignment.");
+            DrawWrappedBullet("Replaced Curves channel/reset buttons and Shadows/SSGI quality presets with matching vector icons.");
+            DrawWrappedBullet("Added built-in User Guide and Patch Notes tabs directly inside the Studio Hub.");
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            ImGui.TextColored(subCol, "v1.0.0 — Official Unified Flagship Release");
+            DrawWrappedBullet("Unified Studio Hub + 1-Click Mode Switcher combining Lighting & GI and Camera, Lens & Color into one Dalamud plugin (/hstudio).");
+            DrawWrappedBullet("Quad-Channel Bridge (v1.0.0): Independent IPC channels for StudioLight, ColorStudio, OpticsDOF, and Live-FOV SSGI with 0% passthrough when OFF.");
+            DrawWrappedBullet("Lighting & GI: 8 world-space lights, Camera-PoV spawning (Ktisis Camera #2 ready), Align to Camera, 40-step Undo/Redo (including 3D ImGuizmo), Micro-Contact + Binary-Search Shadows, Curved Normal Smoothing, and Live-FOV / Motion-Aware SSGI.");
+            DrawWrappedBullet("Camera & Color: 33 Camera ISP Profiles & Signature-Lens Starter Looks across 7 brands, True 3D Head-Bone Eye-AF (j_kao), 2D Color Wheels, Selective HSL, Click-Drag Spline Curves, and Full-Scene Presets.");
         }
         ImGui.EndChild();
     }

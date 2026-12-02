@@ -1507,4 +1507,232 @@ public static class StudioIconButtons
 
         return clicked;
     }
+
+    // ========================================================================
+    //  CAMERA SENSOR FORMAT PROPORTIONAL ICONS (MedFmt 53.7 / FF 36.0 / APS-C 23.5)
+    // ========================================================================
+    public static bool DrawSensorFormatButton(string id, int formatKind, bool active, Vector2 size, string tooltip)
+    {
+        var accent = formatKind switch
+        {
+            0 => new Vector4(1.00f, 0.80f, 0.30f, 1f), // Medium Format (Gold)
+            1 => new Vector4(0.28f, 0.88f, 1.00f, 1f), // Full Frame (Cyan)
+            _ => new Vector4(0.32f, 0.94f, 0.62f, 1f), // APS-C (Mint)
+        };
+        bool clicked = DrawToolButtonBase(id, size, active, true, false, accent, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+
+        // Outer reference frame (Medium Format 53.7mm scale) so crop factor is visually obvious!
+        Vector2 refHalf = new(7.8f, 5.6f);
+        if (formatKind > 0)
+            dl.AddRect(c - refHalf, c + refHalf, U32(0.55f, 0.58f, 0.65f, 0.30f), 1.5f, ImDrawFlags.None, 1.0f);
+
+        Vector2 dieHalf = formatKind switch
+        {
+            0 => new(7.8f, 5.6f), // 53.7mm Medium Format (full reference)
+            1 => new(5.6f, 3.8f), // 36.0mm Full Frame
+            _ => new(3.8f, 2.6f), // 23.5mm APS-C crop
+        };
+
+        uint fillCol = active
+            ? ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, 0.36f))
+            : U32(0.75f, 0.78f, 0.84f, 0.14f);
+
+        dl.AddRectFilled(c - dieHalf, c + dieHalf, fillCol, 1.5f);
+        dl.AddRect(c - dieHalf, c + dieHalf, col, 1.5f, ImDrawFlags.None, active ? 1.55f : 1.35f);
+
+        // Subtle sensor center reticle dot
+        dl.AddCircleFilled(c, 1.2f, col, 8);
+        return clicked;
+    }
+
+    // ========================================================================
+    //  CURVES CHANNEL & RESET VECTOR ICONS (Master / R / G / B / Reset Ch / Reset All)
+    // ========================================================================
+    public static bool DrawCurveChannelButton(string id, int channel, bool active, Vector2 size, string tooltip)
+    {
+        Vector4 accent = channel switch
+        {
+            1 => new(1.00f, 0.34f, 0.34f, 1f), // Red
+            2 => new(0.28f, 0.94f, 0.45f, 1f), // Green
+            3 => new(0.32f, 0.62f, 1.00f, 1f), // Blue
+            _ => new(0.94f, 0.95f, 0.98f, 1f), // Master (Luma)
+        };
+        bool clicked = DrawToolButtonBase(id, size, active, true, false, accent, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+
+        float r = 5.4f;
+        if (channel == 0) // Master Luma: half-filled luminance/contrast disc
+        {
+            dl.AddCircle(c, r, col, 20, 1.45f);
+            const int segs = 10;
+            for (int s = 0; s < segs; s++)
+            {
+                float a0 = -MathF.PI * 0.5f + (s / (float)segs) * MathF.PI;
+                float a1 = -MathF.PI * 0.5f + ((s + 1) / (float)segs) * MathF.PI;
+                dl.AddTriangleFilled(c, c + new Vector2(MathF.Cos(a0), MathF.Sin(a0)) * r, c + new Vector2(MathF.Cos(a1), MathF.Sin(a1)) * r, col);
+            }
+        }
+        else // R / G / B luminous channel orb
+        {
+            uint orbFill = ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, active ? 0.88f : 0.48f));
+            uint orbRim  = ImGui.ColorConvertFloat4ToU32(new Vector4(
+                Math.Min(accent.X + 0.25f, 1f),
+                Math.Min(accent.Y + 0.25f, 1f),
+                Math.Min(accent.Z + 0.25f, 1f),
+                active ? 1.0f : 0.72f));
+            if (active)
+                dl.AddCircleFilled(c, r * 1.32f, ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, 0.22f)), 18);
+            dl.AddCircleFilled(c, r * 0.85f, orbFill, 18);
+            dl.AddCircle(c, r * 0.85f, orbRim, 18, 1.25f);
+        }
+        return clicked;
+    }
+
+    public static bool DrawCurveResetChannelButton(string id, int activeChannel, Vector2 size, string tooltip)
+    {
+        Vector4 accent = activeChannel switch
+        {
+            1 => new(1.00f, 0.38f, 0.38f, 1f),
+            2 => new(0.30f, 0.92f, 0.48f, 1f),
+            3 => new(0.36f, 0.65f, 1.00f, 1f),
+            _ => new(0.88f, 0.90f, 0.96f, 1f),
+        };
+        bool clicked = DrawToolButtonBase(id, size, false, true, false, accent, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+
+        // Diagonal linear reset line (identity curve) + tiny circular reset arc
+        dl.AddLine(c + new Vector2(-5.5f, 4.8f), c + new Vector2(5.5f, -4.8f), col, 1.6f);
+        dl.AddCircleFilled(c + new Vector2(-5.5f, 4.8f), 1.7f, col, 8);
+        dl.AddCircleFilled(c + new Vector2( 5.5f, -4.8f), 1.7f, col, 8);
+        // Subtle colored channel indicator dot at top-left
+        dl.AddCircleFilled(c + new Vector2(-4.8f, -4.2f), 2.1f, ImGui.ColorConvertFloat4ToU32(accent), 10);
+        return clicked;
+    }
+
+    public static bool DrawCurveResetAllButton(string id, Vector2 size, string tooltip)
+    {
+        return DrawToolResetButton(id, size, tooltip);
+    }
+
+    // ========================================================================
+    //  STUDIO HUB SUB-TABS (Full Scenes | User Guide | Patch Notes)
+    // ========================================================================
+    public static int DrawHubSubTabs(int activeSubTab)
+    {
+        string[] labels = ["Full Scene Presets", "User Guide", "Patch Notes"];
+        Vector4[] accents =
+        [
+            new(0.32f, 0.92f, 0.62f, 1f), // Mint
+            new(0.32f, 0.84f, 1.00f, 1f), // Cyan
+            new(1.00f, 0.78f, 0.30f, 1f), // Gold
+        ];
+
+        float availW = ImGui.GetContentRegionAvail().X;
+        const float gap = 5f;
+        float tabW = MathF.Max(80f, MathF.Floor((availW - gap * 2f) / 3f));
+        const float tabH = 26f;
+        var dl = ImGui.GetWindowDrawList();
+
+        for (int i = 0; i < 3; i++)
+        {
+            if (i > 0) ImGui.SameLine(0, gap);
+            Vector2 origin = ImGui.GetCursorScreenPos();
+            Vector2 size   = new(tabW, tabH);
+            Vector2 maxPos = origin + size;
+
+            if (ImGui.InvisibleButton($"##hub_subtab_{i}", size))
+                activeSubTab = i;
+
+            bool isAct = activeSubTab == i;
+            bool hov   = ImGui.IsItemHovered();
+
+            Vector4 bg = isAct
+                ? new Vector4(0.19f, 0.20f, 0.25f, 1f)
+                : (hov ? new Vector4(0.15f, 0.16f, 0.20f, 1f) : new Vector4(0.11f, 0.11f, 0.14f, 0.94f));
+            Vector4 border = isAct
+                ? new Vector4(accents[i].X, accents[i].Y, accents[i].Z, 0.70f)
+                : new Vector4(0.28f, 0.29f, 0.34f, hov ? 0.80f : 0.45f);
+
+            dl.AddRectFilled(origin, maxPos, ImGui.ColorConvertFloat4ToU32(bg), 4.5f);
+            dl.AddRect(origin, maxPos, ImGui.ColorConvertFloat4ToU32(border), 4.5f);
+
+            if (isAct)
+            {
+                dl.AddRectFilled(
+                    new Vector2(origin.X + 5f, maxPos.Y - 2.2f),
+                    new Vector2(maxPos.X - 5f, maxPos.Y),
+                    ImGui.ColorConvertFloat4ToU32(accents[i]), 1.2f);
+            }
+
+            Vector4 fg = isAct ? accents[i] : (hov ? new Vector4(0.92f, 0.94f, 0.98f, 1f) : new Vector4(0.70f, 0.73f, 0.80f, 0.92f));
+            Vector2 ts = ImGui.CalcTextSize(labels[i]);
+            dl.AddText(new Vector2(origin.X + (tabW - ts.X) * 0.5f, origin.Y + (tabH - ts.Y) * 0.5f - (isAct ? 0.5f : 0f)),
+                ImGui.ColorConvertFloat4ToU32(fg), labels[i]);
+        }
+
+        return activeSubTab;
+    }
+
+    // ========================================================================
+    //  QUALITY TIER VECTOR ICONS (0 = Fast Bolt, 1 = Balanced Bars, 2 = Ultra Diamond Star)
+    // ========================================================================
+    public static bool DrawQualityTierButton(string id, int tier, bool active, Vector2 size, string tooltip)
+    {
+        Vector4 accent = tier switch
+        {
+            0 => new(0.28f, 0.88f, 1.00f, 1f), // Fast (Cyan Bolt)
+            1 => new(0.32f, 0.94f, 0.62f, 1f), // Balanced (Mint)
+            _ => new(1.00f, 0.80f, 0.30f, 1f), // Ultra (Gold Star)
+        };
+        bool clicked = DrawToolButtonBase(id, size, active, true, false, accent, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+
+        if (tier == 0) // Fast: Crisp Lightning Bolt
+        {
+            Vector2 p0 = c + new Vector2( 1.2f, -6.2f);
+            Vector2 p1 = c + new Vector2(-4.2f,  0.6f);
+            Vector2 p2 = c + new Vector2(-0.2f,  0.6f);
+            Vector2 p3 = c + new Vector2(-1.5f,  6.2f);
+            Vector2 p4 = c + new Vector2( 4.2f, -0.8f);
+            Vector2 p5 = c + new Vector2( 0.2f, -0.8f);
+            dl.AddTriangleFilled(p0, p5, p1, col);
+            dl.AddTriangleFilled(p5, p4, p2, col);
+            dl.AddTriangleFilled(p2, p4, p3, col);
+        }
+        else if (tier == 1) // Balanced: 3-bar quality meter (low, medium, medium-high)
+        {
+            float bw = 2.6f;
+            float baseY = c.Y + 5.2f;
+            dl.AddRectFilled(new Vector2(c.X - 6.0f, baseY - 4.2f), new Vector2(c.X - 6.0f + bw, baseY), col, 0.8f);
+            dl.AddRectFilled(new Vector2(c.X - 1.3f, baseY - 7.4f), new Vector2(c.X - 1.3f + bw, baseY), col, 0.8f);
+            dl.AddRectFilled(new Vector2(c.X + 3.4f, baseY - 10.4f), new Vector2(c.X + 3.4f + bw, baseY),
+                ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, active ? 0.55f : 0.35f)), 0.8f);
+            dl.AddRect(new Vector2(c.X + 3.4f, baseY - 10.4f), new Vector2(c.X + 3.4f + bw, baseY), col, 0.8f);
+        }
+        else // Ultra: Luminous 4-Point Diamond Sparkle Star
+        {
+            float rOut = 6.5f;
+            float rIn  = 2.1f;
+            Vector2 top = c + new Vector2(0f, -rOut);
+            Vector2 bot = c + new Vector2(0f,  rOut);
+            Vector2 lft = c + new Vector2(-rOut, 0f);
+            Vector2 rgt = c + new Vector2( rOut, 0f);
+            Vector2 tl  = c + new Vector2(-rIn, -rIn);
+            Vector2 tr  = c + new Vector2( rIn, -rIn);
+            Vector2 br  = c + new Vector2( rIn,  rIn);
+            Vector2 bl  = c + new Vector2(-rIn,  rIn);
+
+            dl.AddTriangleFilled(c, top, tr, col);
+            dl.AddTriangleFilled(c, top, tl, col);
+            dl.AddTriangleFilled(c, rgt, tr, col);
+            dl.AddTriangleFilled(c, rgt, br, col);
+            dl.AddTriangleFilled(c, bot, br, col);
+            dl.AddTriangleFilled(c, bot, bl, col);
+            dl.AddTriangleFilled(c, lft, bl, col);
+            dl.AddTriangleFilled(c, lft, tl, col);
+        }
+
+        return clicked;
+    }
 }

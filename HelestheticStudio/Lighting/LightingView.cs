@@ -587,14 +587,45 @@ public sealed class LightingView
         bool prog = _studio.EnableProgressiveShadows;
         if (ImGui.Checkbox("Enable Progressive Area Shadows", ref prog)) { PushUndo(); _studio.EnableProgressiveShadows = prog; }
 
-        ImGui.TextDisabled("Quality:");
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Fast")) { PushUndo(); _studio.EnableProgressiveShadows = true; _studio.MaxAccumFrames = 16; _studio.ShadowSteps = 12; _studio.ShadowBlurRadius = 1.8f; }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Balanced")) { PushUndo(); _studio.EnableProgressiveShadows = true; _studio.MaxAccumFrames = 32; _studio.ShadowSteps = 18; _studio.ShadowBlurRadius = 1.5f; }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Ultra Portrait")) { PushUndo(); _studio.EnableProgressiveShadows = true; _studio.MaxAccumFrames = 48; _studio.ShadowSteps = 32; _studio.ShadowBlurRadius = 1.1f; }
+        ImGui.Dummy(new Vector2(0f, 4f));
+        Vector2 qBtn = new(30f, 24f);
+        float qBaseX = ImGui.GetCursorPosX();
+        float qRowY  = ImGui.GetCursorPosY();
+        float qTextY = qRowY + MathF.Max(0f, (qBtn.Y - ImGui.GetTextLineHeight()) * 0.5f);
+        float qRightX = qBaseX + ImGui.GetContentRegionAvail().X;
 
+        bool shFast = _studio.ShadowSteps <= 14;
+        bool shBal  = _studio.ShadowSteps > 14 && _studio.ShadowSteps <= 24;
+        bool shUlt  = _studio.ShadowSteps > 24;
+
+        ImGui.SetCursorPos(new Vector2(qBaseX, qTextY));
+        ImGui.TextDisabled("Quality:");
+
+        ImGui.SameLine(); ImGui.SetCursorPos(new Vector2(qBaseX + 92f, qRowY));
+        if (StudioIconButtons.DrawQualityTierButton("##shq_fast", 0, shFast, qBtn,
+            "Shadow Quality: Fast Setup\n16 Samples, 12 Steps, Blur 1.8 — silky fast preview."))
+        { PushUndo(); _studio.EnableProgressiveShadows = true; _studio.MaxAccumFrames = 16; _studio.ShadowSteps = 12; _studio.ShadowBlurRadius = 1.8f; }
+
+        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(qRowY);
+        if (StudioIconButtons.DrawQualityTierButton("##shq_bal", 1, shBal, qBtn,
+            "Shadow Quality: Balanced\n32 Samples, 18 Steps, Blur 1.5 — recommended everyday GPose."))
+        { PushUndo(); _studio.EnableProgressiveShadows = true; _studio.MaxAccumFrames = 32; _studio.ShadowSteps = 18; _studio.ShadowBlurRadius = 1.5f; }
+
+        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(qRowY);
+        if (StudioIconButtons.DrawQualityTierButton("##shq_ult", 2, shUlt, qBtn,
+            "Shadow Quality: Ultra Portrait\n48 Samples, 32 Steps, Blur 1.1 — maximum crisp studio detail."))
+        { PushUndo(); _studio.EnableProgressiveShadows = true; _studio.MaxAccumFrames = 48; _studio.ShadowSteps = 32; _studio.ShadowBlurRadius = 1.1f; }
+
+        ImGui.SameLine(0, 10); ImGui.SetCursorPosY(qTextY);
+        ImGui.TextDisabled(shUlt ? "Ultra Portrait" : (shFast ? "Fast" : "Balanced"));
+
+        ImGui.SameLine(0, 8);
+        float shRstX = MathF.Max(ImGui.GetCursorPosX(), qRightX - qBtn.X);
+        ImGui.SetCursorPos(new Vector2(shRstX, qRowY));
+        if (StudioIconButtons.DrawToolResetButton("##shq_rst", qBtn, "Reset Shadow Settings to Defaults (Undoable)"))
+        { PushUndo(); _studio.ResetShadowDefaults(); }
+
+        ImGui.SetCursorPos(new Vector2(qBaseX, qRowY + qBtn.Y + 6f));
         ImGui.Separator();
 
         int maxAcc = _studio.MaxAccumFrames;
@@ -637,16 +668,46 @@ public sealed class LightingView
         int qm = s.QualityMode;
         if (ImGui.Combo("Quality Mode", ref qm, SsgiQualityModes, SsgiQualityModes.Length)) { PushUndo(); s.QualityMode = qm; }
 
-        ImGui.TextDisabled("Quick Preset:");
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Fast Gameplay")) { PushUndo(); _ssgi.ApplyQualityPreset(0); }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Balanced")) { PushUndo(); _ssgi.ApplyQualityPreset(1); }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Ultra GPose")) { PushUndo(); _ssgi.ApplyQualityPreset(2); }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Reset SSGI")) { PushUndo(); _ssgi.ResetDefaults(); }
+        ImGui.Dummy(new Vector2(0f, 3f));
+        Vector2 gBtn = new(30f, 24f);
+        float gBaseX = ImGui.GetCursorPosX();
+        float gRowY  = ImGui.GetCursorPosY();
+        float gTextY = gRowY + MathF.Max(0f, (gBtn.Y - ImGui.GetTextLineHeight()) * 0.5f);
+        float gRightX = gBaseX + ImGui.GetContentRegionAvail().X;
 
+        bool gManual = s.QualityMode == 1;
+        bool gFast   = gManual && s.SliceCount <= 3;
+        bool gBal    = gManual && s.SliceCount == 4;
+        bool gUlt    = gManual && s.SliceCount >= 5;
+
+        ImGui.SetCursorPos(new Vector2(gBaseX, gTextY));
+        ImGui.TextDisabled("Quick Preset:");
+
+        ImGui.SameLine(); ImGui.SetCursorPos(new Vector2(gBaseX + 92f, gRowY));
+        if (StudioIconButtons.DrawQualityTierButton("##ssgi_fast", 0, gFast, gBtn,
+            "SSGI Preset: Fast Gameplay\n3 Slices x 6 Steps, high anti-ghosting — smooth FPS."))
+        { PushUndo(); _ssgi.ApplyQualityPreset(0); }
+
+        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(gRowY);
+        if (StudioIconButtons.DrawQualityTierButton("##ssgi_bal", 1, gBal, gBtn,
+            "SSGI Preset: Balanced\n4 Slices x 8 Steps — clean everyday GI & AO."))
+        { PushUndo(); _ssgi.ApplyQualityPreset(1); }
+
+        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(gRowY);
+        if (StudioIconButtons.DrawQualityTierButton("##ssgi_ult", 2, gUlt, gBtn,
+            "SSGI Preset: Ultra GPose\n6 Slices x 12 Steps — cinema-grade multi-bounce GI."))
+        { PushUndo(); _ssgi.ApplyQualityPreset(2); }
+
+        ImGui.SameLine(0, 10); ImGui.SetCursorPosY(gTextY);
+        ImGui.TextDisabled(!gManual ? "Auto" : (gUlt ? "Ultra GPose" : (gFast ? "Fast Gameplay" : "Balanced")));
+
+        ImGui.SameLine(0, 8);
+        float gRstX = MathF.Max(ImGui.GetCursorPosX(), gRightX - gBtn.X);
+        ImGui.SetCursorPos(new Vector2(gRstX, gRowY));
+        if (StudioIconButtons.DrawToolResetButton("##ssgi_rst", gBtn, "Reset SSGI & AO to Defaults (Undoable)"))
+        { PushUndo(); _ssgi.ResetDefaults(); }
+
+        ImGui.SetCursorPos(new Vector2(gBaseX, gRowY + gBtn.Y + 6f));
         ImGui.Separator();
 
         if (ImGui.CollapsingHeader("Global Illumination (Indirect Bounce)", ImGuiTreeNodeFlags.DefaultOpen))

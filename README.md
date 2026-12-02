@@ -1,4 +1,4 @@
-# Helesthetic Studio — FFXIV All-in-One Virtual Photography Ecosystem (`v1.0.0`)
+# Helesthetic Studio — FFXIV All-in-One Virtual Photography Ecosystem (`v1.0.1`)
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Dalamud API 15](https://img.shields.io/badge/Dalamud-API%2015-brightgreen.svg)](#installation)
@@ -28,7 +28,7 @@ Every module has an independent **ON/OFF** toggle and **GPose-Only** guard with 
 
 ## Studio Hub & Two Unified Workspaces
 
-Open `/hstudio` (or `/helesthetic`) from Gameplay or GPose to launch the **Studio Hub** with visual hero cards, quick module toggles, **Full-Scene Presets** *(Lights + SSGI + Lens DoF + Color in 1 JSON)*, and a persistent 1-click **Workspace Switcher** (`Hub` | `Lighting & GI` | `Camera & Color`) — both engines run live simultaneously while you switch!
+Open `/hstudio` (or `/helesthetic`) from Gameplay or GPose to launch the **Studio Hub** with visual hero cards, quick module toggles, **Full-Scene Presets** *(Lights + SSGI + Lens DoF + Color in 1 JSON)*, built-in **User Guide & Patch Notes**, and a persistent 1-click **Workspace Switcher** (`Hub` | `Lighting & GI` | `Camera & Color`) — both engines run live simultaneously while you switch!
 * Direct shortcuts: `/hlight` (opens **Lighting & GI**) and `/hcolor` / `/hgrade` (opens **Camera & Color**).
 
 ### Workspace 1 — Lighting & GI Engine

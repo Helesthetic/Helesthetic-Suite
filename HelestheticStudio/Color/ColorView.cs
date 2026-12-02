@@ -422,14 +422,24 @@ public sealed class ColorView
     {
         var opt = _state.Current.Optics;
 
+        float syncRowY = ImGui.GetCursorPosY();
+        float syncRightX = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        Vector2 syncRstSize = new(26f, 22f);
+
         bool autoSync = _state.AutoSyncLensWithCamera;
-        if (ImGui.Checkbox("Auto-Sync Sensor & Default Lens on Camera Change", ref autoSync))
+        if (ImGui.Checkbox("Auto-Sync Sensor & Lens on Camera Change", ref autoSync))
             _state.AutoSyncLensWithCamera = autoSync;
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("OFF (Default): Switching Camera ISP keeps your current Lens & DoF unchanged.\nStarter Looks in Presets always apply their signature Lens & DoF.");
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Reset to Camera Lens"))
+
+        ImGui.SameLine(0, 8);
+        float rstLensX = MathF.Max(ImGui.GetCursorPosX(), syncRightX - syncRstSize.X);
+        ImGui.SetCursorPos(new Vector2(rstLensX, syncRowY));
+        if (StudioIconButtons.DrawToolResetButton("##dof_rst_lens", syncRstSize,
+            "Reset Sensor & Lens to Current Camera's Signature Lens\n(Undoable via Undo button)"))
             _state.ResetOpticsToCurrentCamera();
+
+        ImGui.SetCursorPosY(syncRowY + MathF.Max(ImGui.GetFrameHeight(), syncRstSize.Y) + 4f);
 
         ImGui.Separator();
         ImGui.PushItemWidth(Math.Max(180f, ImGui.GetContentRegionAvail().X * 0.56f));
@@ -485,13 +495,39 @@ public sealed class ColorView
 
         if (ImGui.CollapsingHeader("Camera Sensor & Lens Optics", ImGuiTreeNodeFlags.DefaultOpen))
         {
-            ImGui.TextDisabled($"Quick Sensor Format ({opt.SensorFormatLabel}):");
+            Vector2 sensBtn = new(30f, 24f);
+            float sBaseX = ImGui.GetCursorPosX();
+            float sRowY  = ImGui.GetCursorPosY();
+            float sTextY = sRowY + MathF.Max(0f, (sensBtn.Y - ImGui.GetTextLineHeight()) * 0.5f);
+            float sIconX = sBaseX + 98f; // Fixed column X so icons NEVER shift when changing format!
+
+            ImGui.SetCursorPos(new Vector2(sBaseX, sTextY));
+            ImGui.TextDisabled("Sensor Format:");
+
             ImGui.SameLine();
-            if (ImGui.SmallButton("MedFmt 53.7")) { _state.PushUndo(); opt.SensorWidth = 53.7f; }
-            ImGui.SameLine();
-            if (ImGui.SmallButton("FF 36.0")) { _state.PushUndo(); opt.SensorWidth = 36.0f; }
-            ImGui.SameLine();
-            if (ImGui.SmallButton("APS-C 23.5")) { _state.PushUndo(); opt.SensorWidth = 23.5f; }
+            ImGui.SetCursorPos(new Vector2(sIconX, sRowY));
+            if (StudioIconButtons.DrawSensorFormatButton("##sens_mf", 0, opt.SensorWidth >= 48.0f, sensBtn,
+                "Medium Format (53.7mm)\nUltra-shallow creamy Hasselblad X2D / GFX depth of field."))
+            { _state.PushUndo(); opt.SensorWidth = 53.7f; }
+
+            ImGui.SameLine(0, 4); ImGui.SetCursorPosY(sRowY);
+            if (StudioIconButtons.DrawSensorFormatButton("##sens_ff", 1, opt.SensorWidth >= 31.0f && opt.SensorWidth < 48.0f, sensBtn,
+                "Full Frame 35mm (36.0mm)\nClassic Leica / Sony / Canon / Nikon full-frame depth of field."))
+            { _state.PushUndo(); opt.SensorWidth = 36.0f; }
+
+            ImGui.SameLine(0, 4); ImGui.SetCursorPosY(sRowY);
+            if (StudioIconButtons.DrawSensorFormatButton("##sens_apsc", 2, opt.SensorWidth < 31.0f, sensBtn,
+                "APS-C Crop (23.5mm)\nClassic Fujifilm X-Trans / cinema Super35 depth of field."))
+            { _state.PushUndo(); opt.SensorWidth = 23.5f; }
+
+            // Show active format name cleanly to the RIGHT of the fixed icons
+            ImGui.SameLine(0, 10); ImGui.SetCursorPosY(sTextY);
+            Vector4 fmtCol = opt.SensorWidth >= 48.0f
+                ? new(1.00f, 0.80f, 0.30f, 1f)
+                : (opt.SensorWidth >= 31.0f ? new(0.28f, 0.88f, 1.00f, 1f) : new(0.32f, 0.94f, 0.62f, 1f));
+            ImGui.TextColored(fmtCol, opt.SensorFormatLabel);
+
+            ImGui.SetCursorPos(new Vector2(sBaseX, sRowY + sensBtn.Y + 6f));
 
             float sw = opt.SensorWidth;
             if (SliderWithUndo("Sensor Width (mm)", ref sw, 8.0f, 70.0f, "%.1f mm")) opt.SensorWidth = sw;
@@ -746,26 +782,40 @@ public sealed class ColorView
         if (ImGui.Combo("Master Blend Mode", ref mb, MasterBlendModes, MasterBlendModes.Length)) { _state.PushUndo(); look.MasterBlendMode = mb; }
 
         ImGui.Spacing();
-        string[] chLabels = ["Master (Luma)", "Red", "Green", "Blue"];
-        Vector4[] chBg =
+        string[] chTips =
         [
-            new(0.38f, 0.38f, 0.42f, 1f),
-            new(0.68f, 0.22f, 0.22f, 1f),
-            new(0.20f, 0.58f, 0.28f, 1f),
-            new(0.22f, 0.42f, 0.78f, 1f),
+            "Master (Luma) Curve\nAdjust overall brightness & S-curve contrast.",
+            "Red Channel Curve\nShift Shadows/Midtones/Highlights Red <-> Cyan.",
+            "Green Channel Curve\nShift Shadows/Midtones/Highlights Green <-> Magenta.",
+            "Blue Channel Curve\nShift Shadows/Midtones/Highlights Blue <-> Yellow.",
         ];
+
+        Vector2 cBtn  = new(28f, 24f);
+        float cBaseX  = ImGui.GetCursorPosX();
+        float cRowY   = ImGui.GetCursorPosY();
+        float cRightX = cBaseX + Math.Clamp(ImGui.GetContentRegionAvail().X, 260f, 460f);
 
         for (int c = 0; c < 4; c++)
         {
-            if (c > 0) ImGui.SameLine();
-            bool sel = (_activeCurveChannel == c);
-            if (sel) ImGui.PushStyleColor(ImGuiCol.Button, chBg[c]);
-            if (ImGui.Button(chLabels[c])) _activeCurveChannel = c;
-            if (sel) ImGui.PopStyleColor();
+            if (c > 0) { ImGui.SameLine(0, 4); ImGui.SetCursorPosY(cRowY); }
+            if (StudioIconButtons.DrawCurveChannelButton($"##crv_ch_{c}", c, _activeCurveChannel == c, cBtn, chTips[c]))
+                _activeCurveChannel = c;
         }
 
-        ImGui.SameLine();
-        if (ImGui.Button("Reset Channel"))
+        ImGui.SameLine(0, 6); ImGui.SetCursorPosY(cRowY);
+        {
+            Vector2 dp = ImGui.GetCursorScreenPos();
+            ImGui.Dummy(new Vector2(2f, cBtn.Y));
+            ImGui.GetWindowDrawList().AddLine(
+                new Vector2(dp.X + 1f, dp.Y + 4f),
+                new Vector2(dp.X + 1f, dp.Y + cBtn.Y - 4f),
+                ImGui.ColorConvertFloat4ToU32(new Vector4(0.45f, 0.48f, 0.56f, 0.38f)), 1.0f);
+        }
+
+        string activeName = _activeCurveChannel switch { 1 => "Red", 2 => "Green", 3 => "Blue", _ => "Master (Luma)" };
+        ImGui.SameLine(0, 6); ImGui.SetCursorPosY(cRowY);
+        if (StudioIconButtons.DrawCurveResetChannelButton("##crv_rst_ch", _activeCurveChannel, cBtn,
+            $"Reset {activeName} Curve to Linear\n(Undoable via Undo button)"))
         {
             _state.PushUndo();
             var fresh = SplineMath.CreateIdentityPoints();
@@ -779,8 +829,12 @@ public sealed class ColorView
             _state.RebakeCurves();
         }
 
-        ImGui.SameLine();
-        if (ImGui.Button("Reset All Curves"))
+        // Far-right isolated Reset All Curves button aligned with canvas right edge
+        ImGui.SameLine(0, 8);
+        float rstAllX = MathF.Max(ImGui.GetCursorPosX(), cRightX - cBtn.X);
+        ImGui.SetCursorPos(new Vector2(rstAllX, cRowY));
+        if (StudioIconButtons.DrawCurveResetAllButton("##crv_rst_all", cBtn,
+            "Reset ALL 4 Curves (Master, Red, Green, Blue)\n(Undoable via Undo button)"))
         {
             _state.PushUndo();
             look.MasterCurve = SplineMath.CreateIdentityPoints();
@@ -790,7 +844,7 @@ public sealed class ColorView
             _state.RebakeCurves();
         }
 
-        ImGui.Spacing();
+        ImGui.SetCursorPos(new Vector2(cBaseX, cRowY + cBtn.Y + 8f));
         float canvasW = Math.Clamp(ImGui.GetContentRegionAvail().X, 260f, 460f);
         if (_curveEditor.Draw(_state, _activeCurveChannel, canvasW, 250f))
             _state.RebakeCurves();
