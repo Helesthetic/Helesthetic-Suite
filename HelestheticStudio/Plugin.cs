@@ -117,11 +117,11 @@ public sealed class Plugin : IDalamudPlugin
     {
         _commandManager.AddHandler(CmdStudio, new CommandInfo((_, _) => _windowOpen = !_windowOpen)
         {
-            HelpMessage = "Toggle Helesthetic Studio v1.0 (Hub / Lighting & GI / Camera & Color)."
+            HelpMessage = "Open Helesthetic Studio (Hub / Lighting & GI / Camera & Color)."
         });
         _commandManager.AddHandler(CmdAlt, new CommandInfo((_, _) => _windowOpen = !_windowOpen)
         {
-            HelpMessage = "Toggle Helesthetic Studio v1.0."
+            HelpMessage = "Open Helesthetic Studio."
         });
         _commandManager.AddHandler(CmdLight, new CommandInfo((_, _) =>
         {
