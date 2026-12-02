@@ -36,15 +36,9 @@ public sealed class LightingView
     private Vector3 _groupScale3 = Vector3.One;
 
     private static readonly string[] LightTypes =
-    [
-        "Softbox (Area)", "Spotlight (Cone)", "Point Light", "Directional (Sun)",
-        "Tube Light (LED Bar)", "Ring Light (Halo)", "Spline Light (3D Curve)", "Plane Light (Rect)", "IES Light (Photometric)",
-        "Game Point (FFXIV Engine)", "Game Spot (FFXIV Engine)", "Game Flat (FFXIV Engine)", "Game Sun (FFXIV Engine)",
-    ];
-    private static readonly string[] LightTypeBadges =
-        ["SOFT", "SPOT", "PNT", "SUN", "TUBE", "RING", "SPLN", "PLN", "IES", "G-PNT", "G-SPT", "G-FLT", "G-SUN"];
+        ["Softbox (Area)", "Spotlight (Cone)", "Point Light", "Directional (Sun)", "Tube Light (LED Bar)", "Ring Light (Halo)", "Spline Light (3D Curve)", "Plane Light (Rect)", "IES Light (Photometric)"];
+    private static readonly string[] LightTypeBadges = ["SOFT", "SPOT", "PNT", "SUN", "TUBE", "RING", "SPLN", "PLN", "IES"];
     private static readonly string[] GoboTypes = ["None", "Window Blinds", "Vertical Slats", "Studio Ring"];
-    private static readonly string[] GameFalloffTypes = ["Linear", "Quadratic (Natural)", "Cubic (Tight)"];
     private static readonly string[] SplineShapeTypes = ["Smooth Arch (Bezier)", "S-Curve Wave", "Closed Halo Loop"];
     private static readonly string[] SpawnAnchorModes =
         ["Camera Focus (Brio/Ktisis)", "Selected Target (GPose)", "Local Player"];
@@ -274,11 +268,11 @@ public sealed class LightingView
 
         int activeShadows = 0;
         for (int s = 0; s < _studio.Lights.Count; s++)
-            if (!_studio.Lights[s].IsGameLight && _studio.IsLightEffectivelyEnabled(_studio.Lights[s]) && _studio.Lights[s].CastShadow)
+            if (_studio.IsLightEffectivelyEnabled(_studio.Lights[s]) && _studio.Lights[s].CastShadow)
                 activeShadows++;
         int usedShadowSlots = Math.Min(activeShadows, BridgeIpc.MaxShadowSlots);
         string gposeNote = _clientState.IsGPosing
-            ? $"Studio: {_studio.StudioLightCount}/{StudioState.MaxStudioLights}  |  Game: {_studio.GameLightCount}/{StudioState.MaxGameLights}  |  Shad: {usedShadowSlots}/{BridgeIpc.MaxShadowSlots}"
+            ? $"Lights: {_studio.Lights.Count}/{StudioState.MaxLights}  |  Shadows: {usedShadowSlots}/{BridgeIpc.MaxShadowSlots}"
             : "Lights: GPose Standby";
         string ssgiMode = _ssgi.Settings.QualityMode == 0 ? (_clientState.IsGPosing ? "Auto (Ultra)" : "Auto (Fast)") : $"{_ssgi.Settings.SliceCount}x{_ssgi.Settings.StepsPerDirection}";
         ImGui.TextDisabled($"{gposeNote}  |  FOV: {_cam.FovDeg:F1}°  |  SSGI: {ssgiMode}");
@@ -316,7 +310,7 @@ public sealed class LightingView
         Vector2 rigBtn = new(28f, 25f);
         Vector2 spBtn  = new(28f, 25f);
         float baseX    = ImGui.GetCursorPosX();
-        float iconColX = baseX + MathF.Max(92f, ImGui.CalcTextSize($"Studio ({StudioState.MaxStudioLights}/{StudioState.MaxStudioLights}):").X + 8f); // Unified left alignment column for all rows!
+        float iconColX = baseX + MathF.Max(88f, ImGui.CalcTextSize($"Spawn ({StudioState.MaxLights}/{StudioState.MaxLights}):").X + 8f); // Unified left alignment column for all 3 rows!
 
         // Row 0: 3D Gizmo Mode (Move | Rotate | Scale  |  Whole Object | Edit Points  |  Select All)
         float gzRowY  = ImGui.GetCursorPosY();
@@ -424,42 +418,42 @@ public sealed class LightingView
 
         ImGui.SetCursorPos(new Vector2(baseX, rigRowY + rigBtn.Y + 5f));
 
-        // Row B: Spawn ReShade Studio Lights (up to 20)
-        bool canSpawnStudio = _studio.CanSpawnStudioLight;
+        // Row B: Spawn Light Icons (exact same column X & pixel-locked baseline!)
+        bool canSpawn = _studio.Lights.Count < StudioState.MaxLights;
         float spRowY = ImGui.GetCursorPosY();
         float spRightEdge = baseX + ImGui.GetContentRegionAvail().X;
         float spTextY = spRowY + MathF.Max(0f, (spBtn.Y - ImGui.GetTextLineHeight()) * 0.5f);
 
         ImGui.SetCursorPos(new Vector2(baseX, spTextY));
-        ImGui.TextUnformatted($"Studio ({_studio.StudioLightCount}/{StudioState.MaxStudioLights}):");
+        ImGui.TextUnformatted($"Spawn ({_studio.Lights.Count}/{StudioState.MaxLights}):");
 
         ImGui.SameLine();
         ImGui.SetCursorPos(new Vector2(iconColX, spRowY));
-        if (StudioIconButtons.DrawSpawnSoftboxButton("##sp_soft", canSpawnStudio, spBtn, "Spawn +Softbox (ReShade Area Light)\nSpawns in front of active Camera PoV aiming at subject."))
+        if (StudioIconButtons.DrawSpawnSoftboxButton("##sp_soft", canSpawn, spBtn, "Spawn +Softbox (Area Light)\nSpawns in front of active Camera PoV aiming at subject."))
             SpawnNewLight(0);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnSpotlightButton("##sp_spot", canSpawnStudio, spBtn, "Spawn +Spotlight (ReShade Cone + Gobo)\nSpawns in front of active Camera PoV aiming at subject."))
+        if (StudioIconButtons.DrawSpawnSpotlightButton("##sp_spot", canSpawn, spBtn, "Spawn +Spotlight (Cone + Gobo)\nSpawns in front of active Camera PoV aiming at subject."))
             SpawnNewLight(1);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnPointLightButton("##sp_point", canSpawnStudio, spBtn, "Spawn +Point Light (ReShade Omnidirectional)\nSpawns in front of active Camera PoV."))
+        if (StudioIconButtons.DrawSpawnPointLightButton("##sp_point", canSpawn, spBtn, "Spawn +Point Light (Omnidirectional)\nSpawns in front of active Camera PoV."))
             SpawnNewLight(2);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnSunLightButton("##sp_sun", canSpawnStudio, spBtn, "Spawn +Directional / Sun Light (ReShade)\nParallel directional rays from Camera PoV."))
+        if (StudioIconButtons.DrawSpawnSunLightButton("##sp_sun", canSpawn, spBtn, "Spawn +Directional / Sun Light\nParallel directional rays from Camera PoV."))
             SpawnNewLight(3);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnTubeLightButton("##sp_tube", canSpawnStudio, spBtn, "Spawn +Tube Light (3D LED Bar)\nDrag End A & End B in 3D with elongated reflections & optional Visible Neon."))
+        if (StudioIconButtons.DrawSpawnTubeLightButton("##sp_tube", canSpawn, spBtn, "Spawn +Tube Light (3D LED Bar)\nDrag End A & End B in 3D with elongated reflections & optional Visible Neon."))
             SpawnNewLight(4);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnRingLightButton("##sp_ring", canSpawnStudio, spBtn, "Spawn +Ring Light (3D Halo)\nWrap-around beauty light with circular catchlight & optional Visible Neon."))
+        if (StudioIconButtons.DrawSpawnRingLightButton("##sp_ring", canSpawn, spBtn, "Spawn +Ring Light (3D Halo)\nWrap-around beauty light with circular catchlight & optional Visible Neon."))
             SpawnNewLight(5);
         ImGui.SameLine(0, 3); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnSplineLightButton("##sp_spline", canSpawnStudio, spBtn, "Spawn +Spline Light (3D Curved Light)\nV-Ray style 3-point curve (Arch / S-Curve / Halo Loop) with Visible 3D Neon!"))
+        if (StudioIconButtons.DrawSpawnSplineLightButton("##sp_spline", canSpawn, spBtn, "Spawn +Spline Light (3D Curved Light)\nV-Ray style 3-point curve (Arch / S-Curve / Halo Loop) with Visible 3D Neon!"))
             SpawnNewLight(6);
         ImGui.SameLine(0, 3); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnPlaneLightButton("##sp_plane", canSpawnStudio, spBtn, "Spawn +Plane Light (V-Ray Rect Softbox)\nOriented W x H rectangular softbox with rectangular catchlights & optional Visible Panel."))
+        if (StudioIconButtons.DrawSpawnPlaneLightButton("##sp_plane", canSpawn, spBtn, "Spawn +Plane Light (V-Ray Rect Softbox)\nOriented W x H rectangular softbox with rectangular catchlights & optional Visible Panel."))
             SpawnNewLight(7);
         ImGui.SameLine(0, 3); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnIesLightButton("##sp_ies", canSpawnStudio, spBtn, "Spawn +IES Photometric Light\nSupports real IESNA LM-63 .ies files + 6 built-in studio photometric profiles!"))
+        if (StudioIconButtons.DrawSpawnIesLightButton("##sp_ies", canSpawn, spBtn, "Spawn +IES Photometric Light\nSupports real IESNA LM-63 .ies files + 6 built-in studio photometric profiles!"))
             SpawnNewLight(8);
 
         // Far-right isolated Clear All trash icon
@@ -467,45 +461,14 @@ public sealed class LightingView
         float clearX = MathF.Max(ImGui.GetCursorPosX(), spRightEdge - rigBtn.X);
         ImGui.SetCursorPos(new Vector2(clearX, spRowY));
         if (StudioIconButtons.DrawToolTrashButton("##sp_clear", _studio.Lights.Count > 0, rigBtn,
-            "Clear All Lights (Studio + Game)\nRemoves all spawned lights (Undoable via Undo button)."))
+            "Clear All Lights\nRemoves all studio lights (Undoable via Undo button)."))
         {
             PushUndo();
             _studio.ClearAllLights();
         }
 
-        // Row C: Spawn Native FFXIV Game Engine Lights (up to 16 — Real Character/Object Shadows & Specular!)
-        ImGui.SetCursorPos(new Vector2(baseX, spRowY + spBtn.Y + 5f));
-        bool canSpawnGame = _studio.CanSpawnGameLight;
-        float gmRowY  = ImGui.GetCursorPosY();
-        float gmTextY = gmRowY + MathF.Max(0f, (spBtn.Y - ImGui.GetTextLineHeight()) * 0.5f);
-
-        ImGui.SetCursorPos(new Vector2(baseX, gmTextY));
-        ImGui.TextColored(new Vector4(0.32f, 0.94f, 0.68f, 0.95f), $"Game ({_studio.GameLightCount}/{StudioState.MaxGameLights}):");
-
-        ImGui.SameLine();
-        ImGui.SetCursorPos(new Vector2(iconColX, gmRowY));
-        if (StudioIconButtons.DrawSpawnGameLightButton("##gm_point", 0, canSpawnGame, spBtn,
-            "Spawn +Game Point Light (Native FFXIV Engine)\nTrue FFXIV engine point light with real character/hair shadows & material specular!"))
-            SpawnNewLight(9);
-        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(gmRowY);
-        if (StudioIconButtons.DrawSpawnGameLightButton("##gm_spot", 1, canSpawnGame, spBtn,
-            "Spawn +Game Spotlight (Native FFXIV Engine)\nTrue FFXIV engine spotlight cone with real character & object shadow maps!"))
-            SpawnNewLight(10);
-        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(gmRowY);
-        if (StudioIconButtons.DrawSpawnGameLightButton("##gm_flat", 2, canSpawnGame, spBtn,
-            "Spawn +Game Flat / Area Light (Native FFXIV Engine)\nTrue FFXIV engine flat softbox light with real shadows & W x H scale!"))
-            SpawnNewLight(11);
-        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(gmRowY);
-        if (StudioIconButtons.DrawSpawnGameLightButton("##gm_sun", 3, canSpawnGame, spBtn,
-            "Spawn +Game Sun / World Light (Native FFXIV Engine)\nTrue FFXIV engine directional light with full-scene shading!"))
-            SpawnNewLight(12);
-
-        ImGui.SameLine(0, 10);
-        ImGui.SetCursorPosY(gmTextY);
-        ImGui.TextDisabled("Native FFXIV Engine Lights");
-
         // Clean 10px breathing space between Spawn icons and Light Lister box
-        ImGui.SetCursorPos(new Vector2(baseX, gmRowY + spBtn.Y + 10f));
+        ImGui.SetCursorPos(new Vector2(baseX, spRowY + spBtn.Y + 10f));
 
         // Light Lister with Crisp Vector Icons (Power, Solo Star, Duplicate, Delete)
         if (_studio.Lights.Count == 0)
@@ -521,18 +484,14 @@ public sealed class LightingView
                 Vector2 miniBtn = new(22f, 20f);
 
                 int shadowAssigned = 0;
-                int studioNum = 0;
-                int gameNum = 0;
                 for (int i = 0; i < _studio.Lights.Count; i++)
                 {
                     var l = _studio.Lights[i];
-                    var col = l.IsGameLight ? new Vector4(0.28f, 0.94f, 0.68f, 1f) : GizmoPalette[studioNum % GizmoPalette.Length];
-                    string numPrefix = l.IsGameLight ? $"G{++gameNum}" : $"{++studioNum}";
+                    var col = GizmoPalette[i % GizmoPalette.Length];
                     bool isSel = _studio.IsLightSelected(i);
                     bool effOn = _studio.IsLightEffectivelyEnabled(l);
-                    bool canDupThis = l.IsGameLight ? _studio.CanSpawnGameLight : _studio.CanSpawnStudioLight;
-                    bool getsShadowSlot = l.IsGameLight;
-                    if (!l.IsGameLight && effOn && l.CastShadow)
+                    bool getsShadowSlot = false;
+                    if (effOn && l.CastShadow)
                     {
                         if (shadowAssigned < BridgeIpc.MaxShadowSlots)
                         {
@@ -563,10 +522,10 @@ public sealed class LightingView
 
                     float availNameW = MathF.Max(110f, ImGui.GetContentRegionAvail().X - (miniBtn.X * 2f + 10f));
                     string badge = l.Type >= 0 && l.Type < LightTypeBadges.Length ? LightTypeBadges[l.Type] : "LGT";
-                    string shadTag = !l.CastShadow ? "" : (!l.IsGameLight && effOn && !getsShadowSlot ? " [Sh:Full]" : " [Sh]");
-                    if (ImGui.Selectable($"{numPrefix}. [{badge}] {l.Name}{shadTag}##sel", isSel, ImGuiSelectableFlags.None, new Vector2(availNameW, 20)))
+                    string shadTag = !l.CastShadow ? "" : (effOn && !getsShadowSlot ? " [Sh:Full]" : " [Sh]");
+                    if (ImGui.Selectable($"{i + 1}. [{badge}] {l.Name}{shadTag}##sel", isSel, ImGuiSelectableFlags.None, new Vector2(availNameW, 20)))
                     {
-                        if (IsAltHeld() && canDupThis)
+                        if (IsAltHeld() && canSpawn)
                             dupIdx = i;
                         else if (IsShiftHeld())
                             _studio.ToggleMultiSelectLight(i);
@@ -577,7 +536,7 @@ public sealed class LightingView
                         ImGui.SetTooltip("Click: Select | Shift+Click: Group | Alt+Click: Duplicate | Del: Delete\nTip: Hold Alt + Drag on the 3D Gizmo to duplicate while moving/rotating/scaling!");
 
                     ImGui.SameLine(0, 4);
-                    if (StudioIconButtons.DrawMiniDuplicateButton("##dup", canDupThis, miniBtn, "Duplicate Light"))
+                    if (StudioIconButtons.DrawMiniDuplicateButton("##dup", canSpawn, miniBtn, "Duplicate Light"))
                         dupIdx = i;
 
                     ImGui.SameLine(0, 3);
@@ -693,7 +652,7 @@ public sealed class LightingView
                     gl.WorldPos    = activePos + Vector3.Transform(gl.WorldPos - activePos, invQ);
                     gl.WorldTarget = activePos + Vector3.Transform(gl.WorldTarget - activePos, invQ);
                     gl.WorldMid    = activePos + Vector3.Transform(gl.WorldMid - activePos, invQ);
-                    if (gl.Type == 7 || gl.Type == 11) gl.SpotAngle = 0f;
+                    if (gl.Type == 7) gl.SpotAngle = 0f;
                     if (!isGroupSel) gl.GizmoEulerDeg = Vector3.Zero;
                 }
                 if (isGroupSel) _groupEulerDeg = Vector3.Zero;
@@ -704,14 +663,14 @@ public sealed class LightingView
                 {
                     var gl = _studio.Lights[gi];
                     Vector3 oldPlaneU = Vector3.Zero;
-                    if (gl.Type == 7 || gl.Type == 11)
+                    if (gl.Type == 7)
                         StudioState.GetPlaneWorldBasis(gl.WorldPos, gl.WorldTarget, gl.SpotAngle, out oldPlaneU, out _);
 
                     gl.WorldPos    = activePos + Vector3.Transform(gl.WorldPos - activePos, tr.RotationDelta);
                     gl.WorldTarget = activePos + Vector3.Transform(gl.WorldTarget - activePos, tr.RotationDelta);
                     gl.WorldMid    = activePos + Vector3.Transform(gl.WorldMid - activePos, tr.RotationDelta);
 
-                    if (gl.Type == 7 || gl.Type == 11)
+                    if (gl.Type == 7)
                     {
                         var newPlaneU = Vector3.Transform(oldPlaneU, tr.RotationDelta);
                         gl.SpotAngle = StudioState.ComputePlaneRollDeg(gl.WorldPos, gl.WorldTarget, newPlaneU);
@@ -758,13 +717,10 @@ public sealed class LightingView
                 ImGui.SameLine();
                 if (ImGui.RadioButton("End B", ref dragMode, 1)) { _studio.GizmoWholeObject = false; _studio.GizmoHandleMode = 1; _studio.GizmoOperationMode = 0; }
             }
-            else if (light.Type == 1 || light.Type == 3 || light.Type == 5 || light.Type == 7 || light.Type == 8
-                  || light.Type == 10 || light.Type == 11 || light.Type == 12)
+            else if (light.Type == 1 || light.Type == 3 || light.Type == 5 || light.Type == 7 || light.Type == 8)
             {
                 int dragMode = _studio.GizmoWholeObject ? -1 : (_studio.GizmoHandleMode == 1 ? 1 : 0);
-                string wholeLbl = light.Type == 5 ? "Whole Ring"
-                                : (light.Type == 7 || light.Type == 11 ? "Whole Plane"
-                                : (light.Type == 8 ? "Whole IES" : "Whole Light"));
+                string wholeLbl = light.Type == 5 ? "Whole Ring" : (light.Type == 7 ? "Whole Plane" : (light.Type == 8 ? "Whole IES" : "Whole Light"));
                 if (ImGui.RadioButton(wholeLbl, ref dragMode, -1)) { _studio.GizmoWholeObject = true; }
                 ImGui.SameLine();
                 if (ImGui.RadioButton("Origin", ref dragMode, 0)) { _studio.GizmoWholeObject = false; _studio.GizmoHandleMode = 0; _studio.GizmoOperationMode = 0; }
@@ -796,176 +752,122 @@ public sealed class LightingView
             var tint = light.Tint;
             if (ColorEdit3WithUndo("Creative Gel Tint", ref tint)) light.Tint = tint;
 
-            if (light.IsGameLight)
+            float intensity = light.Intensity;
+            if (SliderWithUndo("Intensity", ref intensity, 0f, 10f, "%.2f")) light.Intensity = intensity;
+
+            float size = light.Size;
+            if (light.Type == 4 || light.Type == 6)
             {
-                // Native FFXIV Engine Light Inspector (Point / Spot / Flat / Sun)
-                ImGui.TextColored(new Vector4(0.32f, 0.94f, 0.68f, 0.95f), "Native FFXIV Engine Light (Real Engine Shadows & Specular)");
-
-                float gInt = light.Intensity;
-                if (SliderWithUndo("Intensity", ref gInt, 0f, 15f, "%.2f")) light.Intensity = gInt;
-
-                float gRange = light.Range;
-                if (SliderWithUndo("Light Range (m)", ref gRange, 0.5f, 60f, "%.1f m")) light.Range = gRange;
-
-                int gFalloff = Math.Clamp(light.Gobo, 0, GameFalloffTypes.Length - 1);
-                if (ImGui.Combo("Falloff Curve", ref gFalloff, GameFalloffTypes, GameFalloffTypes.Length))
-                {
-                    PushUndo();
-                    light.Gobo = gFalloff;
-                }
-
-                float gPower = light.ShadowSoftness;
-                if (SliderWithUndo("Falloff Power", ref gPower, 0.10f, 4.00f, "%.2f")) light.ShadowSoftness = gPower;
-
-                if (light.Type == 10) // Game Spot
-                {
-                    float gAngle = light.SpotAngle;
-                    if (SliderWithUndo("Cone Angle (Deg)", ref gAngle, 5f, 175f, "%.1f°")) light.SpotAngle = gAngle;
-                    float gSoft = light.SpotSoftness;
-                    if (SliderWithUndo("Cone Softness", ref gSoft, 0.0f, 1.0f, "%.2f")) light.SpotSoftness = gSoft;
-                }
-                else if (light.Type == 11) // Game Flat
-                {
-                    float gW = light.Size;
-                    if (SliderWithUndo("Flat Width (m)", ref gW, 0.12f, 10.0f, "%.2f m")) light.Size = gW;
-                    float gH = light.PlaneHeight;
-                    if (SliderWithUndo("Flat Height (m)", ref gH, 0.12f, 10.0f, "%.2f m")) light.PlaneHeight = gH;
-                    float gRoll = light.SpotAngle;
-                    if (SliderWithUndo("Flat Roll (Deg)", ref gRoll, -180f, 180f, "%.1f°")) light.SpotAngle = gRoll;
-                }
-
-                bool gShad = light.CastShadow;
-                if (ImGui.Checkbox("Cast Native Character & Object Shadows", ref gShad))
-                {
-                    PushUndo();
-                    light.CastShadow = gShad;
-                }
-                bool gSpec = light.GameSpecular;
-                if (ImGui.Checkbox("Specular Highlights (Engine PBR)", ref gSpec))
-                {
-                    PushUndo();
-                    light.GameSpecular = gSpec;
-                }
+                if (SliderWithUndo("Tube Radius (m)", ref size, 0.015f, 0.40f, "%.3f m")) light.Size = size;
+            }
+            else if (light.Type == 5)
+            {
+                if (SliderWithUndo("Ring Radius (m)", ref size, 0.15f, 2.50f, "%.2f m")) light.Size = size;
+                float thick = light.TubeThickness;
+                if (SliderWithUndo("Ring Thickness (m)", ref thick, 0.015f, 0.25f, "%.3f m")) light.TubeThickness = thick;
+            }
+            else if (light.Type == 7)
+            {
+                if (SliderWithUndo("Plane Width (m)", ref size, 0.12f, 6.00f, "%.2f m")) light.Size = size;
+                float ph = light.PlaneHeight;
+                if (SliderWithUndo("Plane Height (m)", ref ph, 0.12f, 6.00f, "%.2f m")) light.PlaneHeight = ph;
+                float roll = light.SpotAngle;
+                if (SliderWithUndo("Plane Roll (Deg)", ref roll, -180f, 180f, "%.1f°")) light.SpotAngle = roll;
+                bool dbl = light.Gobo == 1;
+                if (ImGui.Checkbox("Double-Sided Emission (Plane)", ref dbl)) { PushUndo(); light.Gobo = dbl ? 1 : 0; }
             }
             else
             {
-                float intensity = light.Intensity;
-                if (SliderWithUndo("Intensity", ref intensity, 0f, 10f, "%.2f")) light.Intensity = intensity;
+                if (SliderWithUndo("Emitter Size (m)", ref size, 0.05f, 4f, "%.2f m")) light.Size = size;
+            }
 
-                float size = light.Size;
-                if (light.Type == 4 || light.Type == 6)
-                {
-                    if (SliderWithUndo("Tube Radius (m)", ref size, 0.015f, 0.40f, "%.3f m")) light.Size = size;
-                }
-                else if (light.Type == 5)
-                {
-                    if (SliderWithUndo("Ring Radius (m)", ref size, 0.15f, 2.50f, "%.2f m")) light.Size = size;
-                    float thick = light.TubeThickness;
-                    if (SliderWithUndo("Ring Thickness (m)", ref thick, 0.015f, 0.25f, "%.3f m")) light.TubeThickness = thick;
-                }
-                else if (light.Type == 7)
-                {
-                    if (SliderWithUndo("Plane Width (m)", ref size, 0.12f, 6.00f, "%.2f m")) light.Size = size;
-                    float ph = light.PlaneHeight;
-                    if (SliderWithUndo("Plane Height (m)", ref ph, 0.12f, 6.00f, "%.2f m")) light.PlaneHeight = ph;
-                    float roll = light.SpotAngle;
-                    if (SliderWithUndo("Plane Roll (Deg)", ref roll, -180f, 180f, "%.1f°")) light.SpotAngle = roll;
-                    bool dbl = light.Gobo == 1;
-                    if (ImGui.Checkbox("Double-Sided Emission (Plane)", ref dbl)) { PushUndo(); light.Gobo = dbl ? 1 : 0; }
-                }
-                else
-                {
-                    if (SliderWithUndo("Emitter Size (m)", ref size, 0.05f, 4f, "%.2f m")) light.Size = size;
-                }
+            float range = light.Range;
+            if (SliderWithUndo("Falloff Range (m)", ref range, 1f, 30f, "%.1f m")) light.Range = range;
 
-                float range = light.Range;
-                if (SliderWithUndo("Falloff Range (m)", ref range, 1f, 30f, "%.1f m")) light.Range = range;
-
-                if (light.Type == 1)
-                {
-                    float angle = light.SpotAngle;
-                    if (SliderWithUndo("Cone Angle (Deg)", ref angle, 5f, 85f, "%.1f°")) light.SpotAngle = angle;
-                    float soft = light.SpotSoftness;
-                    if (SliderWithUndo("Cone Softness", ref soft, 0.05f, 1f, "%.2f")) light.SpotSoftness = soft;
-                    int gobo = light.Gobo;
-                    if (ImGui.Combo("Gobo Pattern", ref gobo, GoboTypes, GoboTypes.Length)) { PushUndo(); light.Gobo = gobo; }
-                }
-                else if (light.Type == 6)
-                {
-                    int shape = Math.Clamp(light.Gobo, 0, SplineShapeTypes.Length - 1);
-                    if (ImGui.Combo("Spline Shape", ref shape, SplineShapeTypes, SplineShapeTypes.Length))
-                    {
-                        PushUndo();
-                        light.Gobo = shape;
-                    }
-                }
-                else if (light.Type == 8)
-                {
-                    DrawIesInspectorSection(light);
-                }
-
-                if (light.Type >= 4 && light.Type <= 7)
-                {
-                    float vGlow = light.VisibleGlow;
-                    if (SliderWithUndo("Visible 3D Neon (0=Off)", ref vGlow, 0f, 4f, "%.2f"))
-                        light.VisibleGlow = vGlow;
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip("0.00 = Invisible studio light (lighting & reflections only).\n> 0.00 = Renders a glowing depth-occluded 3D neon tube/ring/spline/plane right in the frame!");
-                }
-
-                int activeShadows = _studio.Lights.Count(l => !l.IsGameLight && _studio.IsLightEffectivelyEnabled(l) && l.CastShadow);
-                bool castShadow = light.CastShadow;
-                if (ImGui.Checkbox($"Cast Contact-Hardening Shadows ({Math.Min(activeShadows, BridgeIpc.MaxShadowSlots)}/{BridgeIpc.MaxShadowSlots} Slots)", ref castShadow))
+            if (light.Type == 1)
+            {
+                float angle = light.SpotAngle;
+                if (SliderWithUndo("Cone Angle (Deg)", ref angle, 5f, 85f, "%.1f°")) light.SpotAngle = angle;
+                float soft = light.SpotSoftness;
+                if (SliderWithUndo("Cone Softness", ref soft, 0.05f, 1f, "%.2f")) light.SpotSoftness = soft;
+                int gobo = light.Gobo;
+                if (ImGui.Combo("Gobo Pattern", ref gobo, GoboTypes, GoboTypes.Length)) { PushUndo(); light.Gobo = gobo; }
+            }
+            else if (light.Type == 6)
+            {
+                int shape = Math.Clamp(light.Gobo, 0, SplineShapeTypes.Length - 1);
+                if (ImGui.Combo("Spline Shape", ref shape, SplineShapeTypes, SplineShapeTypes.Length))
                 {
                     PushUndo();
-                    light.CastShadow = castShadow;
+                    light.Gobo = shape;
                 }
-                if (light.CastShadow && activeShadows > BridgeIpc.MaxShadowSlots)
-                {
-                    ImGui.TextColored(new Vector4(1.00f, 0.78f, 0.24f, 1f),
-                        $"Note: Max {BridgeIpc.MaxShadowSlots} shadow slots active — lights beyond the first {BridgeIpc.MaxShadowSlots} shadow-casters illuminate without shadows.");
-                }
-
-                if (light.CastShadow)
-                {
-                    Vector2 shBtn = new(28f, 24f);
-                    float shBaseX = ImGui.GetCursorPosX();
-                    float shRowY  = ImGui.GetCursorPosY();
-                    float shTextY = shRowY + MathF.Max(0f, (shBtn.Y - ImGui.GetTextLineHeight()) * 0.5f);
-
-                    bool isHard = light.ShadowSoftness < 0.30f;
-                    bool isBal  = light.ShadowSoftness >= 0.30f && light.ShadowSoftness <= 1.15f;
-                    bool isSilk = light.ShadowSoftness > 1.15f;
-
-                    ImGui.SetCursorPos(new Vector2(shBaseX, shTextY));
-                    ImGui.TextDisabled("Shadow Style:");
-
-                    ImGui.SameLine(0, 8); ImGui.SetCursorPosY(shRowY);
-                    if (StudioIconButtons.DrawShadowStyleButton("##sh_hard", 0, isHard, shBtn,
-                        "Shadow Style: Hard / Crisp\nRazor-sharp shadow edge (Strength 1.00, Softness 0.12)."))
-                    { PushUndo(); light.ShadowStrength = 1.0f; light.ShadowSoftness = 0.12f; light.WrapSoftness = 0.12f; }
-
-                    ImGui.SameLine(0, 4); ImGui.SetCursorPosY(shRowY);
-                    if (StudioIconButtons.DrawShadowStyleButton("##sh_bal", 1, isBal, shBtn,
-                        "Shadow Style: Balanced\nNatural studio penumbra (Strength 0.90, Softness 0.75)."))
-                    { PushUndo(); light.ShadowStrength = 0.90f; light.ShadowSoftness = 0.75f; light.WrapSoftness = 0.48f; }
-
-                    ImGui.SameLine(0, 4); ImGui.SetCursorPosY(shRowY);
-                    if (StudioIconButtons.DrawShadowStyleButton("##sh_silk", 2, isSilk, shBtn,
-                        "Shadow Style: Silky / Soft\nDiffused softbox penumbra (Strength 0.70, Softness 1.50)."))
-                    { PushUndo(); light.ShadowStrength = 0.70f; light.ShadowSoftness = 1.50f; light.WrapSoftness = 0.85f; }
-
-                    ImGui.SetCursorPos(new Vector2(shBaseX, shRowY + shBtn.Y + 5f));
-
-                    float ss = light.ShadowStrength;
-                    if (SliderWithUndo("Shadow Strength", ref ss, 0f, 1f, "%.2f")) light.ShadowStrength = ss;
-                    float ssoft = light.ShadowSoftness;
-                    if (SliderWithUndo("Shadow Softness", ref ssoft, 0f, 2f, "%.2f")) light.ShadowSoftness = ssoft;
-                }
-
-                float wrapSoft = light.WrapSoftness;
-                if (SliderWithUndo("Terminator Softness", ref wrapSoft, 0f, 1f, "%.2f")) light.WrapSoftness = wrapSoft;
             }
+            else if (light.Type == 8)
+            {
+                DrawIesInspectorSection(light);
+            }
+
+            if (light.Type >= 4 && light.Type <= 7)
+            {
+                float vGlow = light.VisibleGlow;
+                if (SliderWithUndo("Visible 3D Neon (0=Off)", ref vGlow, 0f, 4f, "%.2f"))
+                    light.VisibleGlow = vGlow;
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("0.00 = Invisible studio light (lighting & reflections only).\n> 0.00 = Renders a glowing depth-occluded 3D neon tube/ring/spline/plane right in the frame!");
+            }
+
+            int activeShadows = _studio.Lights.Count(l => _studio.IsLightEffectivelyEnabled(l) && l.CastShadow);
+            bool castShadow = light.CastShadow;
+            if (ImGui.Checkbox($"Cast Contact-Hardening Shadows ({Math.Min(activeShadows, BridgeIpc.MaxShadowSlots)}/{BridgeIpc.MaxShadowSlots} Slots)", ref castShadow))
+            {
+                PushUndo();
+                light.CastShadow = castShadow;
+            }
+            if (light.CastShadow && activeShadows > BridgeIpc.MaxShadowSlots)
+            {
+                ImGui.TextColored(new Vector4(1.00f, 0.78f, 0.24f, 1f),
+                    $"Note: Max {BridgeIpc.MaxShadowSlots} shadow slots active — lights beyond the first {BridgeIpc.MaxShadowSlots} shadow-casters illuminate without shadows.");
+            }
+
+            if (light.CastShadow)
+            {
+                Vector2 shBtn = new(28f, 24f);
+                float shBaseX = ImGui.GetCursorPosX();
+                float shRowY  = ImGui.GetCursorPosY();
+                float shTextY = shRowY + MathF.Max(0f, (shBtn.Y - ImGui.GetTextLineHeight()) * 0.5f);
+
+                bool isHard = light.ShadowSoftness < 0.30f;
+                bool isBal  = light.ShadowSoftness >= 0.30f && light.ShadowSoftness <= 1.15f;
+                bool isSilk = light.ShadowSoftness > 1.15f;
+
+                ImGui.SetCursorPos(new Vector2(shBaseX, shTextY));
+                ImGui.TextDisabled("Shadow Style:");
+
+                ImGui.SameLine(0, 8); ImGui.SetCursorPosY(shRowY);
+                if (StudioIconButtons.DrawShadowStyleButton("##sh_hard", 0, isHard, shBtn,
+                    "Shadow Style: Hard / Crisp\nRazor-sharp shadow edge (Strength 1.00, Softness 0.12)."))
+                { PushUndo(); light.ShadowStrength = 1.0f; light.ShadowSoftness = 0.12f; light.WrapSoftness = 0.12f; }
+
+                ImGui.SameLine(0, 4); ImGui.SetCursorPosY(shRowY);
+                if (StudioIconButtons.DrawShadowStyleButton("##sh_bal", 1, isBal, shBtn,
+                    "Shadow Style: Balanced\nNatural studio penumbra (Strength 0.90, Softness 0.75)."))
+                { PushUndo(); light.ShadowStrength = 0.90f; light.ShadowSoftness = 0.75f; light.WrapSoftness = 0.48f; }
+
+                ImGui.SameLine(0, 4); ImGui.SetCursorPosY(shRowY);
+                if (StudioIconButtons.DrawShadowStyleButton("##sh_silk", 2, isSilk, shBtn,
+                    "Shadow Style: Silky / Soft\nDiffused softbox penumbra (Strength 0.70, Softness 1.50)."))
+                { PushUndo(); light.ShadowStrength = 0.70f; light.ShadowSoftness = 1.50f; light.WrapSoftness = 0.85f; }
+
+                ImGui.SetCursorPos(new Vector2(shBaseX, shRowY + shBtn.Y + 5f));
+
+                float ss = light.ShadowStrength;
+                if (SliderWithUndo("Shadow Strength", ref ss, 0f, 1f, "%.2f")) light.ShadowStrength = ss;
+                float ssoft = light.ShadowSoftness;
+                if (SliderWithUndo("Shadow Softness", ref ssoft, 0f, 2f, "%.2f")) light.ShadowSoftness = ssoft;
+            }
+
+            float wrapSoft = light.WrapSoftness;
+            if (SliderWithUndo("Terminator Softness", ref wrapSoft, 0f, 1f, "%.2f")) light.WrapSoftness = wrapSoft;
 
             if (ImGui.TreeNode("Exact Control Point Coordinates"))
             {
@@ -1082,15 +984,10 @@ public sealed class LightingView
                 gl.WorldTarget = pivot + (gl.WorldTarget - pivot) * ratio;
                 gl.WorldMid    = pivot + (gl.WorldMid - pivot) * ratio;
             }
-            else if (selGroup.Count == 1 && (gl.Type == 7 || gl.Type == 11))
+            else if (selGroup.Count == 1 && gl.Type == 7)
             {
-                float maxDim = gl.Type == 11 ? 10.00f : 6.00f;
-                gl.Size        = Math.Clamp(gl.Size * ratio.X, 0.12f, maxDim);
-                gl.PlaneHeight = Math.Clamp(gl.PlaneHeight * ratio.Y, 0.12f, maxDim);
-            }
-            else if (selGroup.Count == 1 && gl.IsGameLight)
-            {
-                gl.Range = Math.Clamp(gl.Range * uRatio, 0.5f, 60f);
+                gl.Size        = Math.Clamp(gl.Size * ratio.X, 0.12f, 6.00f);
+                gl.PlaneHeight = Math.Clamp(gl.PlaneHeight * ratio.Y, 0.12f, 6.00f);
             }
             else if (selGroup.Count == 1)
             {
@@ -1498,10 +1395,9 @@ public sealed class LightingView
 
     public void DrawViewportImGuizmo(float gizmoScale = 1.0f, bool suppressed = false)
     {
-        bool anyLightActive = _studio.BridgeActive || _studio.GameLightCount > 0;
-        if (suppressed || !_clientState.IsGPosing || !anyLightActive || _studio.PhotoModeHideGizmos || !_studio.ShowViewportGizmo || !_cam.HasCamera)
+        if (suppressed || !_clientState.IsGPosing || !_studio.BridgeActive || _studio.PhotoModeHideGizmos || !_studio.ShowViewportGizmo || !_cam.HasCamera)
         {
-            if (!_clientState.IsGPosing || !anyLightActive)
+            if (!_clientState.IsGPosing || !_studio.BridgeActive)
                 _wasDelKeyDown = _keyState[VirtualKey.DELETE];
             _wasGizmoUsing = false;
             return;
@@ -1561,8 +1457,7 @@ public sealed class LightingView
             {
                 var l0 = _studio.Lights[selectedPre[0]];
                 int hm = (l0.Type == 6) ? Math.Clamp(_studio.GizmoHandleMode, 0, 2)
-                       : ((l0.Type == 1 || l0.Type == 3 || l0.Type == 4 || l0.Type == 5 || l0.Type == 7 || l0.Type == 8
-                        || l0.Type == 10 || l0.Type == 11 || l0.Type == 12) && _studio.GizmoHandleMode == 1 ? 1 : 0);
+                       : ((l0.Type == 1 || l0.Type == 3 || l0.Type == 4 || l0.Type == 5 || l0.Type == 7 || l0.Type == 8) && _studio.GizmoHandleMode == 1 ? 1 : 0);
                 gPivot = hm == 1 ? l0.WorldTarget : (hm == 2 ? l0.WorldMid : l0.WorldPos);
             }
             else
@@ -1586,8 +1481,7 @@ public sealed class LightingView
         if (_studio.SelectedLightIndex >= 0 && _studio.SelectedLightIndex < _studio.Lights.Count && selectedPre.Count == 1)
         {
             var selL = _studio.Lights[_studio.SelectedLightIndex];
-            if (_studio.IsLightEffectivelyEnabled(selL) && (selL.IsGameLight || _studio.BridgeActive)
-                && (selL.Type == 1 || selL.Type == 3 || (selL.Type >= 4 && selL.Type != 9)))
+            if (_studio.IsLightEffectivelyEnabled(selL) && (selL.Type == 1 || selL.Type == 3 || selL.Type >= 4))
             {
                 var subPts = new List<(int Handle, Vector3 World, string Tag)>();
                 if (selL.Type == 4)
@@ -1646,14 +1540,10 @@ public sealed class LightingView
             }
         }
 
-        // Draw & click-enable numbered light pivot badges (1..20 Studio + G1..G16 Native Game)
-        int studioBadgeIdx = 0;
-        int gameBadgeIdx = 0;
+        // Draw & click-enable numbered light pivot badges (1..20) for all enabled lights
         for (int i = 0; i < _studio.Lights.Count; i++)
         {
             var l = _studio.Lights[i];
-            int localNum = l.IsGameLight ? ++gameBadgeIdx : ++studioBadgeIdx;
-            if (!l.IsGameLight && !_studio.BridgeActive) continue;
             if (!_studio.IsLightEffectivelyEnabled(l)) continue;
 
             Vector3 pivotW = StudioState.GetLightPivot(l);
@@ -1662,13 +1552,6 @@ public sealed class LightingView
             bool isSel = _studio.IsLightSelected(i);
             bool isPrimary = _studio.SelectedLightIndex == i;
             bool isHov = false;
-
-            // Draw crisp 3D aim guide vector for directional Native Game Lights (Spot / Flat / Sun)
-            if (l.IsGameLight && l.Type >= 10 && TryProjectWorldToScreen(l.WorldTarget, vp.Pos, vp.Size, out var tgtSp))
-            {
-                uint aimCol = ImGui.ColorConvertFloat4ToU32(new Vector4(0.28f, 0.94f, 0.68f, isSel ? 0.78f : 0.30f));
-                dl.AddLine(sp, tgtSp, aimCol, isSel ? 1.6f : 1.0f);
-            }
 
             // Spawn real transparent 26x26 click target (never stolen by Ktisis/Brio or FFXIV!)
             bool overlapGizmo = isPrimary && _studio.GizmoWholeObject && Vector2.Distance(sp, activeGizmoScreen) < 20f;
@@ -1682,7 +1565,7 @@ public sealed class LightingView
                 {
                     if (ImGui.InvisibleButton($"##btn_lgt_{i}", new Vector2(26f, 26f)))
                     {
-                        if (IsAltHeld() && (l.IsGameLight ? _studio.CanSpawnGameLight : _studio.CanSpawnStudioLight))
+                        if (IsAltHeld() && _studio.Lights.Count < StudioState.MaxLights)
                         {
                             PushUndo();
                             _studio.DuplicateLight(i);
@@ -1697,24 +1580,21 @@ public sealed class LightingView
                         }
                     }
                     isHov = ImGui.IsItemHovered();
-                    string tagPrefix = l.IsGameLight ? $"G{localNum}" : $"{localNum}";
-                    if (isHov) ImGui.SetTooltip($"{tagPrefix}: {l.Name}\nClick: Select | Shift+Click: Group | Alt+Click: Duplicate | Del: Delete\nTip: Hold Alt + Drag 3D Gizmo to duplicate in-place!");
+                    if (isHov) ImGui.SetTooltip($"{i + 1}: {l.Name}\nClick: Select | Shift+Click: Group | Alt+Click: Duplicate | Del: Delete\nTip: Hold Alt + Drag 3D Gizmo to duplicate in-place!");
                 }
                 ImGui.End();
                 ImGui.PopStyleVar(2);
             }
 
-            var pCol = l.IsGameLight ? new Vector4(0.28f, 0.94f, 0.68f, 1f) : GizmoPalette[(localNum - 1) % GizmoPalette.Length];
-            float rad = isPrimary ? 12.0f : (isSel ? 11.0f : (isHov ? 11.5f : 9.6f));
+            var pCol = GizmoPalette[i % GizmoPalette.Length];
+            float rad = isPrimary ? 11.5f : (isSel ? 10.5f : (isHov ? 11.0f : 9.2f));
             if (isSel || isHov)
                 dl.AddCircleFilled(sp, rad + 4.5f, ImGui.ColorConvertFloat4ToU32(new Vector4(pCol.X, pCol.Y, pCol.Z, 0.28f)), 20);
 
             dl.AddCircleFilled(sp, rad, ImGui.ColorConvertFloat4ToU32(new Vector4(0.08f, 0.09f, 0.13f, isSel ? 0.92f : 0.80f)), 20);
             dl.AddCircle(sp, rad, ImGui.ColorConvertFloat4ToU32(isHov ? new Vector4(1f, 1f, 1f, 1f) : pCol), 20, isSel ? 2.2f : 1.5f);
-            if (l.IsGameLight)
-                dl.AddCircle(sp, rad + 2.2f, ImGui.ColorConvertFloat4ToU32(new Vector4(0.28f, 0.94f, 0.68f, 0.45f)), 20, 1.0f);
 
-            string numStr = l.IsGameLight ? $"G{localNum}" : localNum.ToString();
+            string numStr = (i + 1).ToString();
             var ns = ImGui.CalcTextSize(numStr);
             dl.AddText(sp - ns * 0.5f, ImGui.ColorConvertFloat4ToU32(isSel ? new Vector4(1f, 1f, 1f, 1f) : pCol), numStr);
         }
@@ -1744,8 +1624,7 @@ public sealed class LightingView
         {
             var l = _studio.Lights[selectedList[0]];
             singleHandleMode = (l.Type == 6) ? Math.Clamp(_studio.GizmoHandleMode, 0, 2)
-                             : ((l.Type == 1 || l.Type == 3 || l.Type == 4 || l.Type == 5 || l.Type == 7 || l.Type == 8
-                              || l.Type == 10 || l.Type == 11 || l.Type == 12) && _studio.GizmoHandleMode == 1 ? 1 : 0);
+                             : ((l.Type == 1 || l.Type == 3 || l.Type == 4 || l.Type == 5 || l.Type == 7 || l.Type == 8) && _studio.GizmoHandleMode == 1 ? 1 : 0);
             livePivot = singleHandleMode switch
             {
                 1 => l.WorldTarget,
@@ -1828,7 +1707,7 @@ public sealed class LightingView
                     l.WorldPos    = Vector3.Transform(snap.Pos - _dragPivot, _dragModel);
                     l.WorldTarget = Vector3.Transform(snap.Tgt - _dragPivot, _dragModel);
                     l.WorldMid    = Vector3.Transform(snap.Mid - _dragPivot, _dragModel);
-                    if (l.Type == 7 || l.Type == 11)
+                    if (l.Type == 7)
                     {
                         StudioState.GetPlaneWorldBasis(snap.Pos, snap.Tgt, snap.SpotAng, out var oldU, out _);
                         var newU = Vector3.TransformNormal(oldU, _dragModel);
@@ -1858,11 +1737,10 @@ public sealed class LightingView
                         l.WorldTarget = Vector3.Transform(snap.Tgt - _dragPivot, _dragModel);
                         l.WorldMid    = Vector3.Transform(snap.Mid - _dragPivot, _dragModel);
                     }
-                    else if (_dragSnapshots.Count == 1 && (l.Type == 7 || l.Type == 11))
+                    else if (_dragSnapshots.Count == 1 && l.Type == 7)
                     {
-                        float maxDim = l.Type == 11 ? 10.00f : 6.00f;
-                        l.Size        = Math.Clamp(snap.Size * sx, 0.12f, maxDim);
-                        l.PlaneHeight = Math.Clamp(snap.PlaneH * sy, 0.12f, maxDim);
+                        l.Size        = Math.Clamp(snap.Size * sx, 0.12f, 6.00f);
+                        l.PlaneHeight = Math.Clamp(snap.PlaneH * sy, 0.12f, 6.00f);
                     }
                     else if (_dragSnapshots.Count == 1)
                     {

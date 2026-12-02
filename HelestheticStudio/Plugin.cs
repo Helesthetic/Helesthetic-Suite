@@ -35,7 +35,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly OpticsBridgeIpc _opticsIpc;
     private readonly SsgiBridgeIpc _ssgiIpc;
     private readonly IesProfileManager _iesManager;
-    private readonly NativeGameLightManager _nativeGameLights = new();
 
     // Unified States
     private readonly StudioState _studioState = new();
@@ -284,7 +283,6 @@ public sealed class Plugin : IDalamudPlugin
         try { _commandManager.RemoveHandler(CmdColor); } catch { }
         try { _commandManager.RemoveHandler(CmdGrade); } catch { }
 
-        SafeDispose(_nativeGameLights);
         SafeDispose(_iesManager);
         SafeDispose(_ssgiIpc);
         SafeDispose(_opticsIpc);
@@ -345,18 +343,14 @@ public sealed class Plugin : IDalamudPlugin
         PersistModuleStatesIfChanged();
 
         bool lightActive  = inGpose && _studioState.BridgeActive;
-        bool hasGameLights = inGpose && _studioState.GameLightCount > 0;
         bool colorActive  = _colorState.GradingEnabled && (!_colorState.RestrictToGposeOnly || inGpose);
         bool dofActive    = _colorState.DoFEnabled && (!_colorState.DoFGposeOnly || inGpose);
         bool ssgiActive   = _ssgiState.Enabled && (!_ssgiState.GposeOnly || inGpose);
 
         // Single 1x/frame FFXIVClientStructs 3D camera + target tracker update
         var opt = _colorState.ActiveLook.Optics;
-        if (lightActive || hasGameLights || dofActive || ssgiActive || _windowOpen)
+        if (lightActive || dofActive || ssgiActive || _windowOpen)
             _cam.Update(_targetManager, _objectTable, opt.TargetHeadOffsetY);
-
-        // --- Native FFXIV Engine Lights (Scene.Light / Render.Light in GPose) ---
-        _nativeGameLights.Sync(_studioState, inGpose);
 
         // --- Channel 1: StudioLight (GPose 20-Light World-Space Lighting) ---
         PublishStudioLightChannel(lightActive);
@@ -447,23 +441,15 @@ public sealed class Plugin : IDalamudPlugin
             SplitPosition = _studioState.SplitPosition,
         };
 
-        int packedCount = 0;
-        int packedSelected = -1;
         int nextShadowSlot = 0;
-        for (int i = 0; i < _studioState.Lights.Count && packedCount < BridgeIpc.MaxLights; i++)
+        for (int i = 0; i < data.LightCount; i++)
         {
             var l = _studioState.Lights[i];
-            if (l.IsGameLight) continue;
-            if (i == _studioState.SelectedLightIndex)
-                packedSelected = packedCount;
             int shadowSlot = -1;
             if (_studioState.IsLightEffectivelyEnabled(l) && l.CastShadow && nextShadowSlot < BridgeIpc.MaxShadowSlots)
                 shadowSlot = nextShadowSlot++;
-            data.SetLight(packedCount, PackLight(l, shadowSlot));
-            packedCount++;
+            data.SetLight(i, PackLight(l, shadowSlot));
         }
-        data.LightCount = packedCount;
-        data.SelectedLightIdx = packedSelected;
 
         _lightIpc.Publish(ref data);
     }
@@ -566,7 +552,6 @@ public sealed class Plugin : IDalamudPlugin
         for (int i = 0; i < _studioState.Lights.Count; i++)
         {
             var l = _studioState.Lights[i];
-            if (l.IsGameLight) continue;
             float k = (i + 1) * 7.1f;
             float en = _studioState.IsLightEffectivelyEnabled(l) && l.CastShadow ? 1f : 0f;
             h += (l.WorldPos.X * 1.3f + l.WorldPos.Y * 2.7f + l.WorldPos.Z * 3.9f

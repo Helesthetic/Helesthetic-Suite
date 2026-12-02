@@ -18,8 +18,7 @@ It pairs a **Single Unified Dalamud Plugin (`/hstudio`)** with a **Quad-Channel 
 
 ```mermaid
 flowchart LR
-    CORE["Helesthetic Studio v1.1 (/hstudio)"] -->|"Native FFXIV Engine Lights"| GAME["Scene.Light / Render.Light (16 Game Lights)"]
-    CORE -->|"1x/frame Shared 3D Camera & Head Bone Tracker"| BR["HelestheticStudioBridge.addon64 (v1.1.0 Quad-Channel + IES)"]
+    CORE["Helesthetic Studio v1.1 (/hstudio)"] -->|"1x/frame Shared 3D Camera & Head Bone Tracker"| BR["HelestheticStudioBridge.addon64 (v1.1.0 Quad-Channel + IES)"]
     BR -->|"Ch 4: SsgiIPC_v1"| S4["Helesthetic_SSGI_Studio.fx"]
     BR -->|"Ch 1: StudioIPC_v5 + IesIPC_v1"| S1["Helesthetic_StudioLight.fx"]
     BR -->|"Ch 3: OpticsIPC_v1"| S3["Helesthetic_OpticsDOF.fx"]
@@ -27,19 +26,18 @@ flowchart LR
     S4 --> S1 --> S3 --> S2 --> AA["Helesthetic_AA.fx"] --> FIN["Helesthetic_FinishingSuite.fx"]
 ```
 
-Every module has an independent **ON/OFF** toggle and **GPose-Only** guard with **0% GPU passthrough** when inactive.
+Every module has an independent **ON/OFF** toggle and **GPose-Only** guard with **0% GPU passthrough** when inactive. Designed as a **seamless studio companion alongside Ktisis & Brio** (pair Ktisis/Brio posing & native engine lighting with Helesthetic's 3D neon studio fixtures, IES, SSGI, Eye-AF DoF, and 32-bit color grading!).
 
 ---
 
 ## Studio Hub, Two Unified Workspaces & Settings
 
-Open `/hstudio` (or `/helesthetic`) from Gameplay or GPose to launch the **Studio Hub** with visual hero cards, quick module toggles, **Full-Scene Presets** *(Lights + Game Lights + SSGI + Lens DoF + Color in 1 JSON)*, built-in **User Guide & Patch Notes**, a dedicated **Settings Tab** *(GPose auto-open/close, auto-load presets, opacity, gizmo scale, live 4-channel telemetry)*, and a persistent 1-click **Workspace Switcher** (`Hub` | `Lighting & GI` | `Camera & Color` | `Settings`) — all engines run live simultaneously while you switch!
+Open `/hstudio` (or `/helesthetic`) from Gameplay or GPose to launch the **Studio Hub** with visual hero cards, quick module toggles, **Full-Scene Presets** *(Lights + SSGI + Lens DoF + Color in 1 JSON)*, built-in **User Guide & Patch Notes**, a dedicated **Settings Tab** *(GPose auto-open/close, auto-load presets, opacity, gizmo scale, live 4-channel telemetry)*, and a persistent 1-click **Workspace Switcher** (`Hub` | `Lighting & GI` | `Camera & Color` | `Settings`) — all engines run live simultaneously while you switch!
 * Direct shortcuts: `/hlight` (opens **Lighting & GI**) and `/hcolor` / `/hgrade` (opens **Camera & Color**).
 
-### Workspace 1 — Unified Hybrid Lighting & GI Engine
-* **20 World-Space Studio Lights (`Helesthetic_StudioLight.fx` v1.5.0):** Softbox, Spotlight (with Gobo patterns), Point, Sun, **Tube (3D LED Bar)**, **Ring (3D Halo)**, **3D Curved Spline (Arch / S-Curve / Closed Halo Loop)**, **Plane Light (W×H Oriented Rect Softbox)**, and **IES Photometric Light (real `.ies` LM-63 import + 6 built-in profiles)** — with optional depth-occluded **Visible 3D Neon** and **8 Dynamic Contact-Hardening Shadow Slots** (zero extra VRAM, 0% extra GPU cost for unused lights).
-* **16 Native FFXIV Game Engine Lights (Zero Brio/Ktisis Dependency):** Spawn true native FFXIV **Game Point**, **Game Spot**, **Game Flat**, and **Game Sun** lights directly in the same Light Lister with real engine character/object shadow maps and PBR material specular — controlled with the exact same 3D ImGuizmo, 3D Trackball, Group Multi-Select, and Presets!
-* **Pro 3D Viewport & Trackball Workflow:** Direct on-screen badge clicking (`1–20` Studio + `G1–G16` Game), **Axis-Selectable 3D Rotation Trackball (X/Y/Z rings)**, **Whole-Object vs Edit Points** gizmo modes (`Move / Rotate / Scale`), **`Shift+Click`** group multi-select, **`Alt+Drag` & `Alt+Click`** instant duplicate, **`Delete`** key removal, 40-step Undo/Redo, and 6 Quick Rigs (`3-Point`, `Rembrandt`, `Clamshell`, `Gobo Spot`, `Dual Neon Tubes`, `Beauty Ring + Spline Halo`).
+### Workspace 1 — Lighting & GI Engine
+* **20 World-Space Studio Lights (`Helesthetic_StudioLight.fx` v1.5.0):** Softbox, Spotlight (with Gobo patterns), Point, Sun, **Tube (3D LED Bar)**, **Ring (3D Halo)**, **3D Curved Spline (Arch / S-Curve / Closed Halo Loop)**, **Plane Light (W×H World-Locked Rect Softbox)**, and **IES Photometric Light (real `.ies` LM-63 import + 6 built-in profiles)** — with optional depth-occluded **Visible 3D Neon** and **8 Dynamic Contact-Hardening Shadow Slots** (zero extra VRAM, 0% extra GPU cost for unused lights).
+* **Pro 3D Viewport & Trackball Workflow:** Direct on-screen badge clicking (`1–20`) even while Ktisis/Brio are open, **Axis-Selectable 3D Rotation Trackball (X/Y/Z rings)**, **Whole-Object vs Edit Points** gizmo modes (`Move / Rotate / Scale`), **`Shift+Click`** group multi-select, **`Alt+Drag` & `Alt+Click`** instant duplicate, **`Delete`** key removal, 40-step Undo/Redo, and 6 Quick Rigs (`3-Point`, `Rembrandt`, `Clamshell`, `Gobo Spot`, `Dual Neon Tubes`, `Beauty Ring + Spline Halo`).
 * **Next-Gen Screen-Space Shadow & Skin Engine:** Median5 Depth+Shadow Seal for clean dithered hair, 4-Step Micro-Contact Shadow Pass, 3-Step Binary Search refinement, Progressive multi-frame convergence, Close-Up Adaptive Curved-Surface A-Trous Normal Smoothing, Darkroom backdrop falloff, and Skin Subsurface Scattering (SSS).
 * **Live-FOV & Motion-Aware SSGI/AO (`Helesthetic_SSGI_Studio.fx`):** Real-time FFXIV camera FOV 3D projection sync, true 3D camera-motion anti-ghosting, Auto Quality (GPose Ultra / Gameplay Fast), and Darkroom Sky-Bounce auto-attenuation.
 

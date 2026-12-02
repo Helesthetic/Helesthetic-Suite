@@ -5,13 +5,10 @@ namespace HelestheticStudio;
 
 public sealed class StudioLight
 {
-    public Guid Id { get; set; } = Guid.NewGuid();
     public string Name { get; set; } = "Studio Light";
     public bool Enabled { get; set; } = true;
     public bool Solo { get; set; } = false;
-    public int Type { get; set; } = 0; // 0..8 = ReShade Studio Lights, 9..12 = Native FFXIV Game Lights (Point/Spot/Flat/Sun)
-    public bool IsGameLight => Type >= 9 && Type <= 12;
-    public bool GameSpecular { get; set; } = true; // Native FFXIV LightFlags.SpecularHighlights
+    public int Type { get; set; } = 0; // 0=Softbox, 1=Spot, 2=Point, 3=Sun, 4=Tube, 5=Ring, 6=Spline, 7=Plane, 8=IES
     public float Kelvin { get; set; } = 5000f;
     public Vector3 Tint { get; set; } = Vector3.One;
     public float Intensity { get; set; } = 2.0f;
@@ -59,7 +56,6 @@ public sealed class StudioLight
         TubeThickness = TubeThickness,
         PlaneHeight = PlaneHeight,
         IesProfileId = IesProfileId,
-        GameSpecular = GameSpecular,
         GizmoEulerDeg = GizmoEulerDeg,
         GizmoScale3 = GizmoScale3,
     };
@@ -90,7 +86,6 @@ public sealed class PresetLightDto
     public float? TubeThickness { get; set; }
     public float? PlaneHeight { get; set; }
     public string? IesProfileId { get; set; }
-    public bool? GameSpecular { get; set; }
 }
 
 public sealed class StudioPresetDto
@@ -131,14 +126,7 @@ public sealed class StudioPresetDto
 
 public sealed class StudioState
 {
-    public const int MaxStudioLights = BridgeIpc.MaxLights;
-    public const int MaxGameLights   = NativeGameLightManager.MaxGameLights;
-    public const int MaxLights       = MaxStudioLights + MaxGameLights;
-
-    public int StudioLightCount => Lights.Count(l => !l.IsGameLight);
-    public int GameLightCount   => Lights.Count(l => l.IsGameLight);
-    public bool CanSpawnStudioLight => StudioLightCount < MaxStudioLights;
-    public bool CanSpawnGameLight   => GameLightCount   < MaxGameLights;
+    public const int MaxLights = BridgeIpc.MaxLights;
 
     public bool BridgeActive { get; set; } = false;
     public bool PhotoModeHideGizmos { get; set; } = false;
@@ -355,13 +343,11 @@ public sealed class StudioState
 
     public bool SpawnLight(int lightType, Vector3 subjectChestWorld, Vector3 subjectForward)
     {
-        bool isGame = lightType >= 9 && lightType <= 12;
-        if (isGame ? !CanSpawnGameLight : !CanSpawnStudioLight)
+        if (Lights.Count >= MaxLights)
             return false;
 
         var (right, up, fwd) = BuildCharacterBasis(subjectForward);
         int idx = Lights.Count;
-        int engineIdx = isGame ? GameLightCount : StudioLightCount;
 
         // Always spawn on the active Camera PoV front hemisphere aiming straight at the subject
         // (Light 1 straight from camera PoV slightly elevated; subsequent lights fan left/right in front)
@@ -377,34 +363,29 @@ public sealed class StudioState
 
         string baseName = lightType switch
         {
-            0  => $"Softbox {engineIdx + 1}",
-            1  => $"Spotlight {engineIdx + 1}",
-            2  => $"Point Light {engineIdx + 1}",
-            3  => $"Sun / Window {engineIdx + 1}",
-            4  => $"Tube Light {engineIdx + 1}",
-            5  => $"Ring Light {engineIdx + 1}",
-            6  => $"Spline Light {engineIdx + 1}",
-            7  => $"Plane Light {engineIdx + 1}",
-            8  => $"IES Light {engineIdx + 1}",
-            9  => $"Game Point {engineIdx + 1}",
-            10 => $"Game Spot {engineIdx + 1}",
-            11 => $"Game Flat {engineIdx + 1}",
-            12 => $"Game Sun {engineIdx + 1}",
-            _  => $"Studio Light {engineIdx + 1}",
+            0 => $"Softbox {idx + 1}",
+            1 => $"Spotlight {idx + 1}",
+            2 => $"Point Light {idx + 1}",
+            3 => $"Sun / Window {idx + 1}",
+            4 => $"Tube Light {idx + 1}",
+            5 => $"Ring Light {idx + 1}",
+            6 => $"Spline Light {idx + 1}",
+            7 => $"Plane Light {idx + 1}",
+            8 => $"IES Light {idx + 1}",
+            _ => $"Studio Light {idx + 1}",
         };
 
         var targetPos = subjectChestWorld;
         var midPos = subjectChestWorld + up * 0.85f;
         float defaultSize = lightType switch
         {
-            0  => 1.1f,
-            4  => 0.055f, // Tube radius
-            5  => 0.65f,  // Ring radius
-            6  => 0.050f, // Spline tube radius
-            7  => 1.25f,  // Plane width
-            8  => 0.25f,  // IES emitter size
-            11 => 1.20f,  // Game Flat width
-            _  => 0.45f,
+            0 => 1.1f,
+            4 => 0.055f, // Tube radius
+            5 => 0.65f,  // Ring radius
+            6 => 0.050f, // Spline tube radius
+            7 => 1.25f,  // Plane width
+            8 => 0.25f,  // IES emitter size
+            _ => 0.45f,
         };
         float defaultGlow = (lightType == 4 || lightType == 6) ? 0.85f : 0.0f;
 
@@ -438,30 +419,27 @@ public sealed class StudioState
             Name = baseName,
             Enabled = true,
             Type = lightType,
-            Kelvin = (lightType == 1 || lightType == 10) ? 4800f : 5400f,
+            Kelvin = lightType == 1 ? 4500f : 5200f,
             Tint = lightType == 4
                 ? ((idx % 2 == 0) ? new Vector3(1.00f, 0.74f, 0.34f) : new Vector3(0.32f, 0.92f, 0.96f))
                 : (lightType == 6 ? new Vector3(0.95f, 0.55f, 1.00f) : Vector3.One),
-            Intensity = isGame
-                ? (lightType == 10 ? 3.2f : (lightType == 12 ? 1.6f : 2.2f))
-                : (lightType == 1 ? 2.4f : (lightType >= 4 ? 2.0f : 1.8f)),
+            Intensity = lightType == 1 ? 2.4f : (lightType >= 4 ? 2.0f : 1.8f),
             WorldPos = pos,
             WorldTarget = targetPos,
             WorldMid = midPos,
             Size = defaultSize,
-            Range = lightType == 12 ? 30f : 12f,
-            SpotAngle = (lightType == 7 || lightType == 11) ? 0f : (lightType == 10 ? 45f : 35f),
+            Range = 12f,
+            SpotAngle = lightType == 7 ? 0f : 35f,
             SpotSoftness = 0.45f,
-            Gobo = isGame ? (lightType == 12 ? 0 : 1) : 0, // Game Lights: 0=Linear, 1=Quadratic, 2=Cubic falloff
-            CastShadow = isGame ? true : (Lights.Count(l => !l.IsGameLight && l.CastShadow) < 3),
+            Gobo = 0,
+            CastShadow = Lights.Count(l => l.CastShadow) < 3,
             ShadowStrength = 0.95f,
-            ShadowSoftness = isGame ? 1.00f : ((lightType == 0 || (lightType >= 4 && lightType <= 7)) ? 1.20f : (lightType == 1 || lightType == 8 ? 0.35f : 0.25f)),
+            ShadowSoftness = (lightType == 0 || (lightType >= 4 && lightType <= 7)) ? 1.20f : (lightType == 1 || lightType == 8 ? 0.35f : 0.25f),
             WrapSoftness = (lightType == 0 || (lightType >= 4 && lightType <= 7)) ? 0.70f : 0.25f,
             VisibleGlow = defaultGlow,
             TubeThickness = 0.045f,
-            PlaneHeight = lightType == 11 ? 0.90f : 0.85f,
+            PlaneHeight = 0.85f,
             IesProfileId = "builtin:scallop",
-            GameSpecular = true,
         };
 
         Lights.Add(newLight);
@@ -475,13 +453,10 @@ public sealed class StudioState
 
     public bool DuplicateLight(int idx)
     {
-        if (idx < 0 || idx >= Lights.Count)
+        if (idx < 0 || idx >= Lights.Count || Lights.Count >= MaxLights)
             return false;
 
         var src = Lights[idx];
-        if (src.IsGameLight ? !CanSpawnGameLight : !CanSpawnStudioLight)
-            return false;
-
         var copy = src.Clone($"{src.Name} Copy", new Vector3(0.45f, 0.25f, 0.0f));
         Lights.Add(copy);
         SelectSingleLight(Lights.Count - 1);
@@ -490,16 +465,7 @@ public sealed class StudioState
 
     public bool DuplicateInPlaceForDrag(IReadOnlyList<int> indices)
     {
-        if (indices.Count == 0)
-            return false;
-
-        int addStudio = 0, addGame = 0;
-        foreach (int idx in indices)
-        {
-            if (idx < 0 || idx >= Lights.Count) continue;
-            if (Lights[idx].IsGameLight) addGame++; else addStudio++;
-        }
-        if (StudioLightCount + addStudio > MaxStudioLights || GameLightCount + addGame > MaxGameLights)
+        if (indices.Count == 0 || Lights.Count + indices.Count > MaxLights)
             return false;
 
         foreach (int idx in indices)
@@ -779,7 +745,6 @@ public sealed class StudioState
                 TubeThickness = l.TubeThickness,
                 PlaneHeight = l.PlaneHeight,
                 IesProfileId = l.Type == 8 ? l.IesProfileId : null,
-                GameSpecular = l.IsGameLight ? l.GameSpecular : null,
             }).ToList(),
         };
     }
@@ -841,23 +806,10 @@ public sealed class StudioState
 
         // Build and validate the entire light list BEFORE mutating current state so malformed data never wipes the user's rig
         var parsedLights = new List<StudioLight>(Math.Min(dto.Lights.Count, MaxLights));
-        int parsedStudio = 0;
-        int parsedGame = 0;
         foreach (var item in dto.Lights)
         {
-            if (item == null) continue;
-            int type = Math.Clamp(item.Type, 0, 12);
-            bool isGame = type >= 9 && type <= 12;
-            if (isGame)
-            {
-                if (parsedGame >= MaxGameLights) continue;
-                parsedGame++;
-            }
-            else
-            {
-                if (parsedStudio >= MaxStudioLights) continue;
-                parsedStudio++;
-            }
+            if (item == null || parsedLights.Count >= MaxLights) continue;
+            int type = Math.Clamp(item.Type, 0, 8);
 
             var t = item.Tint is { Length: >= 3 }
                 ? new Vector3(
@@ -878,26 +830,25 @@ public sealed class StudioState
                 Type = type,
                 Kelvin = ClampF(item.Kelvin, 1800f, 10000f, 5200f),
                 Tint = t,
-                Intensity = ClampF(item.Intensity, 0f, isGame ? 20f : 10f, 2.0f),
+                Intensity = ClampF(item.Intensity, 0f, 10f, 2.0f),
                 WorldPos = wPos,
                 WorldTarget = wTgt,
                 WorldMid = wMid,
-                Size = ClampF(item.Size, 0.015f, isGame ? 12.0f : 6.0f, 1.0f),
-                Range = ClampF(item.Range, 0.25f, isGame ? 100.0f : 30.0f, 12.0f),
-                SpotAngle = (type == 7 || type == 11)
+                Size = ClampF(item.Size, 0.015f, 6.0f, 1.0f),
+                Range = ClampF(item.Range, 0.25f, 30.0f, 12.0f),
+                SpotAngle = type == 7
                     ? ClampF(item.SpotAngle, -180f, 180f, 0f)
-                    : ClampF(item.SpotAngle, 5f, isGame ? 175f : 85f, 35f),
+                    : ClampF(item.SpotAngle, 5f, 85f, 35f),
                 SpotSoftness = ClampF(item.SpotSoftness, 0.0f, 1.0f, 0.45f),
                 Gobo = Math.Clamp(item.Gobo, 0, 3),
                 CastShadow = item.CastShadow,
                 ShadowStrength = ClampF(item.ShadowStrength, 0f, 1f, 0.95f),
-                ShadowSoftness = ClampF(item.ShadowSoftness, 0f, isGame ? 4.0f : 2.0f, 1.0f),
+                ShadowSoftness = ClampF(item.ShadowSoftness, 0f, 2.0f, 1.0f),
                 WrapSoftness = ClampF(item.WrapSoftness, 0f, 1f, 0.5f),
                 VisibleGlow = ClampF(item.VisibleGlow ?? 0f, 0f, 5f, 0f),
                 TubeThickness = ClampF(item.TubeThickness ?? 0.045f, 0.015f, 0.35f, 0.045f),
-                PlaneHeight = ClampF(item.PlaneHeight ?? 0.85f, 0.12f, isGame ? 12.0f : 6.0f, 0.85f),
+                PlaneHeight = ClampF(item.PlaneHeight ?? 0.85f, 0.12f, 6.0f, 0.85f),
                 IesProfileId = string.IsNullOrWhiteSpace(item.IesProfileId) ? "builtin:scallop" : item.IesProfileId,
-                GameSpecular = item.GameSpecular ?? true,
             });
         }
 
