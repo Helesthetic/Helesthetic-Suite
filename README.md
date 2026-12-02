@@ -6,7 +6,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Dalamud API 15](https://img.shields.io/badge/Dalamud-API%2015-brightgreen.svg)](#dalamud-custom-repository)
-[![ReShade 6.6+](https://img.shields.io/badge/ReShade-6.6%2B%20Add--on%20Support-orange.svg)](#dalamud-custom-repository)
+[![ReShade 6.0+](https://img.shields.io/badge/ReShade-6.0%2B%20Add--on%20Support-orange.svg)](#dalamud-custom-repository)
 
 **Helesthetic Studio** is a **100% free, original, zero-dependency** all-in-one virtual photography studio for **Final Fantasy XIV** (GPose & Gameplay). It combines a single unified Dalamud plugin (`/hstudio`), an auto-loaded ReShade add-on bridge, and **18 native ReShade shaders** — built to complement **Ktisis** & **Brio** with 3D studio lighting, global illumination, physically-based lens DoF, and 32-bit camera color grading.
 
@@ -33,7 +33,7 @@ Every module includes an independent **ON/OFF** toggle and **GPose-Only** guard 
 ## Dalamud Custom Repository
 
 ### Requirements
-* **ReShade 6.6+** installed with **Full Add-on Support** enabled *(GShade without ReShade 6 add-on API is not supported)*.
+* **ReShade 6.0+** installed with **Full Add-on Support** enabled *(GShade without ReShade 6 add-on API is not supported)*.
 * **FFXIV / Dalamud** (API 15).
 
 ### 1-Click Installation

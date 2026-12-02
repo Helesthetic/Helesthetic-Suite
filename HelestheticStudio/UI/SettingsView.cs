@@ -91,7 +91,7 @@ public sealed class SettingsView
                 BridgeHostState.Ready                   => ($"Active ({EmbeddedBridgeLoader.FormatVersion(bridgeLoader.EmbeddedBridgeVersion)} — auto-loaded from plugin folder)", colG),
                 BridgeHostState.UsingLegacyManualBridge => ("Active via Legacy Manual Bridge in game\\", colA),
                 BridgeHostState.NoReShade               => ("ReShade Not Detected", colR),
-                BridgeHostState.NoAddonSupport          => ("ReShade Without Add-on Support (or < 6.6)", colR),
+                BridgeHostState.NoAddonSupport          => ("ReShade Without Add-on Support (or < 6.0)", colR),
                 BridgeHostState.GShadeIncompatible      => ("GShade Detected (Incompatible Add-on API)", colR),
                 BridgeHostState.BundledBinaryMissing    => ("Bundled Bridge Binary Missing", colA),
                 _                                       => ("Bridge Load Failed", colR),

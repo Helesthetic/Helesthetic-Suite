@@ -1,6 +1,6 @@
 // ============================================================================
 //  HelestheticStudioBridge.cpp  (v1.5.0 — Unified Quad-Channel Bridge)
-//  GShade 5.x / ReShade 6.6+ Add-on Bridge for:
+//  ReShade 6.0+ (API v10+) Add-on Bridge for:
 //    - Channel 1: HelestheticStudio  (GPose 8-Light Studio Lighting IPC v4)
 //    - Channel 2: HelestheticColor   (Camera ISP & Color Grading Studio IPC v1)
 //    - Channel 3: HelestheticOptics  (Camera Optics & 3D Target-AF DoF IPC v1)
@@ -603,7 +603,7 @@ static bool TryOpenSharedMemory()
         return false;
     }
 
-    reshade::log::message(reshade::log::level::info,
+    reshade::log_message(reshade::log_level::info,
         "HelestheticUnifiedBridge v1.2.0: Connected to Channel 1 (HelestheticStudio IPC v6).");
     return true;
 }
@@ -705,7 +705,7 @@ static bool TryOpenColorSharedMemory()
     }
 
     g_cCurveDirty = true;
-    reshade::log::message(reshade::log::level::info,
+    reshade::log_message(reshade::log_level::info,
         "HelestheticUnifiedBridge v1.2.0: Connected to Channel 2 (HelestheticColor IPC v2).");
     return true;
 }
@@ -777,7 +777,7 @@ static bool TryOpenOpticsSharedMemory()
         return false;
     }
 
-    reshade::log::message(reshade::log::level::info,
+    reshade::log_message(reshade::log_level::info,
         "HelestheticUnifiedBridge v1.2.0: Connected to Channel 3 (HelestheticOptics DoF IPC v2).");
     return true;
 }
@@ -849,7 +849,7 @@ static bool TryOpenSsgiSharedMemory()
         return false;
     }
 
-    reshade::log::message(reshade::log::level::info,
+    reshade::log_message(reshade::log_level::info,
         "HelestheticUnifiedBridge v1.2.0: Connected to Channel 4 (HelestheticSSGI IPC v2).");
     return true;
 }

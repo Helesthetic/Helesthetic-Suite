@@ -168,8 +168,8 @@ public sealed class EmbeddedBridgeLoader : IDisposable
             {
                 State = IsGShadeDetected ? BridgeHostState.GShadeIncompatible : BridgeHostState.NoReShade;
                 DetailMessage = IsGShadeDetected
-                    ? "GShade detected without compatible ReShade 6 Add-on API. Install ReShade 6.6+ (with full add-on support)."
-                    : "ReShade is not loaded in FFXIV. Install ReShade 6.6+ (with full add-on support).";
+                    ? "GShade detected without compatible ReShade 6 Add-on API. Install ReShade 6.0+ (with full add-on support)."
+                    : "ReShade is not loaded in FFXIV. Install ReShade 6.0+ (with full add-on support).";
                 _shutdownFn = null;
                 SafeFreeUnattachedHandle();
             }
@@ -178,7 +178,7 @@ public sealed class EmbeddedBridgeLoader : IDisposable
                 State = IsGShadeDetected ? BridgeHostState.GShadeIncompatible : BridgeHostState.NoAddonSupport;
                 DetailMessage = IsGShadeDetected
                     ? "GShade detected, but ReShadeRegisterAddon was rejected (add-on support disabled or API version too old)."
-                    : "ReShade detected without Add-on Support (or older than ReShade 6.6 / API v18). Install ReShade 6.6+ with full add-on support.";
+                    : "ReShade detected without Add-on Support (or older than ReShade 6.0 / API v10). Install ReShade 6.0+ with full add-on support.";
                 _shutdownFn = null;
                 SafeFreeUnattachedHandle();
             }

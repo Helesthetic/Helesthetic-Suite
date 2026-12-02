@@ -974,7 +974,7 @@ public sealed class Plugin : IDalamudPlugin
         if (ImGui.BeginChild("HubPatchNotesChild", Vector2.Zero, true))
         {
             ImGui.TextColored(verCol, "v1.2.0 — Zero-Step Embedded Bridge, Guided Shader Setup & Reliability/Security Hardening");
-            DrawWrappedBullet("Zero-Step Embedded ReShade Bridge: Automatically shadow-loads the bundled HelestheticStudioBridge.addon64 directly from the plugin folder — no manual copy to game\\ and no game restarts required on future updates (requires ReShade 6.6+ with full add-on support).");
+            DrawWrappedBullet("Zero-Step Embedded ReShade Bridge: Automatically shadow-loads the bundled HelestheticStudioBridge.addon64 directly from the plugin folder — no manual copy to game\\ and no game restarts required on future updates (requires ReShade 6.0+ with full add-on support).");
             DrawWrappedBullet("Opt-In Guided Shader Setup (Settings): Automatically detects EffectSearchPaths from ReShade.ini, tracks SHA-256 hashes, uses atomic file replacement, and never overwrites user-modified shaders unless explicitly forced.");
             DrawWrappedBullet("Upgraded IPC v1.2.0 (Per-PID + Lock-Free Seqlock): Full multi-client FFXIV isolation, tear-free shared memory snapshots across all 4 channels + IES LUT, and strict GPU loop/float clamping inside the native bridge.");
             DrawWrappedBullet("Reliability & Security Hardening: Safe render-thread callback draining & swapchain runtime tracking, stricter Havok skeleton pointer validation, 60-frame IPC retry throttling, IPluginLog diagnostics, safe folder launcher (supports spaces in paths), and hardened .ies/JSON preset validation.");
@@ -1055,9 +1055,9 @@ public sealed class Plugin : IDalamudPlugin
                 : new Vector4(1.00f, 0.38f, 0.38f, 1f);
             string diagLine = _bridgeLoader.State switch
             {
-                BridgeHostState.NoReShade            => "● ReShade not detected — install ReShade 6.6+ (with full add-on support).",
-                BridgeHostState.NoAddonSupport       => "● ReShade without Add-on Support (or < 6.6) — ReShade 6.6+ with add-on support required.",
-                BridgeHostState.GShadeIncompatible   => "● GShade detected (add-on API disabled/incompatible) — ReShade 6.6+ recommended.",
+                BridgeHostState.NoReShade            => "● ReShade not detected — install ReShade 6.0+ (with full add-on support).",
+                BridgeHostState.NoAddonSupport       => "● ReShade without Add-on Support (or < 6.0) — ReShade 6.0+ with add-on support required.",
+                BridgeHostState.GShadeIncompatible   => "● GShade detected (add-on API disabled/incompatible) — ReShade 6.0+ recommended.",
                 BridgeHostState.Ready                => "● Connecting to embedded ReShade Bridge...",
                 BridgeHostState.UsingLegacyManualBridge => "● Connecting to legacy manual Bridge...",
                 BridgeHostState.BundledBinaryMissing => "● Bundled Bridge missing next to DLL (copy HelestheticStudioBridge.addon64 or reinstall).",
