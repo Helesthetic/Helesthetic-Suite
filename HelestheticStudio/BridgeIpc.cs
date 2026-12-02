@@ -160,6 +160,7 @@ public sealed class BridgeIpc : IDisposable
     private uint _sequence;
     private uint _lastBridgeHeartbeat;
     private int _bridgeStaleTicks = 999;
+    public uint BridgeVersion { get; private set; }
 
     public BridgeIpc()
     {
@@ -195,7 +196,12 @@ public sealed class BridgeIpc : IDisposable
         }
 
         if (_lastBridgeHeartbeat == 0 || _bridgeStaleTicks >= 90)
+        {
+            BridgeVersion = 0;
             return ShaderConnectionStatus.BridgeNotInstalled;
+        }
+
+        BridgeVersion = st.BridgeVersion;
 
         if (st.ShaderState == 0)
             return ShaderConnectionStatus.ShaderNotInstalled;

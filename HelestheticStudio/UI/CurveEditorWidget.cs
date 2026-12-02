@@ -1,7 +1,7 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 
-namespace HelestheticColor.UI;
+namespace HelestheticStudio.UI;
 
 /// <summary>
 /// Interactive DaVinci / Lightroom-style Click-Drag Monotone Spline Curve Editor.

@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace HelestheticColor;
+namespace HelestheticStudio;
 
 public static class SplineMath
 {

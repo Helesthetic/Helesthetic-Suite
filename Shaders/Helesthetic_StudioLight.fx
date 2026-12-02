@@ -306,8 +306,17 @@ namespace HelestheticStudioLight
     }
 
     // ========================================================================
-    //  PROGRESSIVE CONTACT-HARDENING AREA-LIGHT SHADOW TRACE
+    //  PROGRESSIVE CONTACT-HARDENING AREA-LIGHT SHADOW TRACE (v2.0)
+    //  - 4-Step Micro-Contact Detail Pass (0.5cm..9.5cm, zero peter-panning)
+    //  - Main Quadratic Raymarch + 3-Step Binary Search Hit Refinement
+    //  - Smooth Screen-Edge Fade & Adaptive Grazing Slope Bias
     // ========================================================================
+    float ComputeScreenEdgeFade(float2 uv)
+    {
+        float2 edgeDist = min(uv, 1.0 - uv);
+        return smoothstep(0.0, 0.035, min(edgeDist.x, edgeDist.y));
+    }
+
     float TraceScreenSpaceShadow(
         float3 viewPos,
         float3 normal,
@@ -363,51 +372,134 @@ namespace HelestheticStudioLight
         if (dot(normal, toLight) < -0.82)
             return 1.0;
 
-        float NdotL_ray = saturate(dot(normal, toLight));
-        float grazingScale = lerp(2.2, 1.0, smoothstep(0.0, 0.35, NdotL_ray));
-        float3 rayOrigin = viewPos + normal * (GetShadowBias() * max(viewPos.z * 0.10, 0.18) * grazingScale);
-        int   steps      = GetShadowSteps();
-        float invSteps   = rcp(float(max(steps, 1)));
-        float baseThick  = GetShadowThickness();
-        float occlusion  = 0.0;
+        float NdotL_ray    = saturate(dot(normal, toLight));
+        float grazingScale = lerp(2.6, 1.0, smoothstep(0.0, 0.42, NdotL_ray));
+        float baseBias     = GetShadowBias();
+        float baseThick    = GetShadowThickness();
+        float occlusion    = 0.0;
 
-        float softFactor = clamp(Lgt.size * 0.20 * max(Lgt.shadowSoftness, 0.15), 0.03, 0.55);
-
-        [loop]
-        for (int i = 0; i < HSL_MAX_STEPS; ++i)
+        // --------------------------------------------------------------------
+        //  STAGE A: 4-Step Ultra-Tight Micro-Contact Pass (0.5cm .. 9.5cm)
+        //  Pins fine shadows directly to nose, eyes, hair bangs, collars & fingers
+        // --------------------------------------------------------------------
+        float microMaxDist = min(maxDist, 0.095);
+        if (microMaxDist > 0.012 && NdotL_ray > 0.04)
         {
-            if (i >= steps)
-                break;
+            float3 microOrigin = viewPos + normal * (baseBias * 0.28 * max(viewPos.z * 0.07, 0.08) * grazingScale);
+            float  microThick  = clamp(baseThick * 0.34, 0.014, 0.075);
+            float  microBias   = (0.0018 + baseBias * 0.08) * lerp(1.8, 1.0, smoothstep(0.0, 0.40, NdotL_ray));
 
-            float u = (float(i) + rayJitter) * invSteps;
-            float t = maxDist * lerp(u, u * u, 0.72);
-            float3 samplePos = rayOrigin + toLight * t;
-
-            if (samplePos.z <= 0.05)
-                break;
-
-            float2 sampleUV = ViewPosToUV(samplePos);
-            if (any(sampleUV < 0.0) || any(sampleUV > 1.0))
-                break;
-
-            float sceneDepthLinear = ReShade::GetLinearizedDepth(sampleUV);
-            float sceneZ = sceneDepthLinear * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * depthScale;
-
-            float deltaZ = samplePos.z - sceneZ;
-
-            float nearMask   = smoothstep(0.0, 0.22, t);
-            float localBias  = (lerp(0.0045, 0.008, nearMask) + t * 0.012) * lerp(1.6, 1.0, smoothstep(0.0, 0.35, NdotL_ray));
-            float localThick = lerp(baseThick * 0.42, baseThick * (1.0 + t * softFactor), nearMask);
-
-            if (deltaZ > localBias && deltaZ < localThick)
+            [unroll]
+            for (int m = 0; m < 4; ++m)
             {
-                float enterSpan = lerp(0.004, 0.010, nearMask);
-                float enterFade = smoothstep(localBias, localBias * 2.1 + enterSpan, deltaZ);
-                float exitFade  = 1.0 - smoothstep(localThick * 0.52, localThick, deltaZ);
-                float distFade  = 1.0 - smoothstep(maxDist * 0.65, maxDist, t);
-                occlusion = max(occlusion, enterFade * exitFade * distFade);
-                if (occlusion >= 0.99)
+                float mu = (float(m) + rayJitter) * 0.25;
+                float mt = microMaxDist * lerp(mu, mu * mu, 0.55);
+                float3 mPos = microOrigin + toLight * mt;
+                float2 mUV  = ViewPosToUV(mPos);
+
+                if (mPos.z > 0.05 && all(mUV >= 0.0) && all(mUV <= 1.0))
+                {
+                    float mSceneZ = ReShade::GetLinearizedDepth(mUV) * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * depthScale;
+                    float mDeltaZ = mPos.z - mSceneZ;
+                    float mLocalB = microBias + mt * 0.018;
+
+                    if (mDeltaZ > mLocalB && mDeltaZ < microThick)
+                    {
+                        float eIn  = smoothstep(mLocalB, mLocalB * 2.2 + 0.0025, mDeltaZ);
+                        float eOut = 1.0 - smoothstep(microThick * 0.55, microThick, mDeltaZ);
+                        float eFad = ComputeScreenEdgeFade(mUV);
+                        occlusion  = max(occlusion, eIn * eOut * eFad);
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        //  STAGE B: Main Quadratic Raymarch + 3-Step Binary Search Refinement
+        // --------------------------------------------------------------------
+        if (occlusion < 0.99)
+        {
+            float3 rayOrigin = viewPos + normal * (baseBias * max(viewPos.z * 0.10, 0.16) * grazingScale);
+            int    steps     = GetShadowSteps();
+            float  invSteps  = rcp(float(max(steps, 1)));
+            float  softFactor = clamp(Lgt.size * 0.20 * max(Lgt.shadowSoftness, 0.15), 0.03, 0.55);
+            float  prevT     = 0.0;
+
+            [loop]
+            for (int i = 0; i < HSL_MAX_STEPS; ++i)
+            {
+                if (i >= steps)
                     break;
+
+                float u = (float(i) + rayJitter) * invSteps;
+                float t = maxDist * lerp(u, u * u, 0.72);
+                float3 samplePos = rayOrigin + toLight * t;
+
+                if (samplePos.z <= 0.05)
+                    break;
+
+                float2 sampleUV = ViewPosToUV(samplePos);
+                if (any(sampleUV < 0.0) || any(sampleUV > 1.0))
+                    break;
+
+                float sceneDepthLinear = ReShade::GetLinearizedDepth(sampleUV);
+                float sceneZ = sceneDepthLinear * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * depthScale;
+                float deltaZ = samplePos.z - sceneZ;
+
+                float nearMask   = smoothstep(0.0, 0.22, t);
+                float localBias  = (lerp(0.0042, 0.0078, nearMask) + t * 0.012) * lerp(1.75, 1.0, smoothstep(0.0, 0.38, NdotL_ray));
+                float localThick = lerp(baseThick * 0.42, baseThick * (1.0 + t * softFactor), nearMask);
+
+                if (deltaZ > localBias && deltaZ < localThick)
+                {
+                    // 3-Step Binary Search Refinement between [prevT .. t] for razor-clean thin-object contacts
+                    float tLo = prevT;
+                    float tHi = t;
+                    float bestDeltaZ = deltaZ;
+                    float bestT      = t;
+                    float2 bestUV    = sampleUV;
+
+                    [unroll]
+                    for (int b = 0; b < 3; ++b)
+                    {
+                        float tMid = 0.5 * (tLo + tHi);
+                        float3 midPos = rayOrigin + toLight * tMid;
+                        float2 midUV  = ViewPosToUV(midPos);
+                        bool inBounds = (midPos.z > 0.05) && all(midUV >= 0.0) && all(midUV <= 1.0);
+                        float midZ    = inBounds ? (ReShade::GetLinearizedDepth(midUV) * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * depthScale) : (midPos.z + 10.0);
+                        float midDZ   = midPos.z - midZ;
+                        float midNear = smoothstep(0.0, 0.22, tMid);
+                        float midBias = (lerp(0.0042, 0.0078, midNear) + tMid * 0.012) * lerp(1.75, 1.0, smoothstep(0.0, 0.38, NdotL_ray));
+                        float midThk  = lerp(baseThick * 0.42, baseThick * (1.0 + tMid * softFactor), midNear);
+
+                        if (midDZ > midBias && midDZ < midThk)
+                        {
+                            tHi = tMid;
+                            bestDeltaZ = midDZ;
+                            bestT      = tMid;
+                            bestUV     = midUV;
+                        }
+                        else
+                        {
+                            tLo = tMid;
+                        }
+                    }
+
+                    float bNear  = smoothstep(0.0, 0.22, bestT);
+                    float bBias  = (lerp(0.0042, 0.0078, bNear) + bestT * 0.012) * lerp(1.75, 1.0, smoothstep(0.0, 0.38, NdotL_ray));
+                    float bThick = lerp(baseThick * 0.42, baseThick * (1.0 + bestT * softFactor), bNear);
+
+                    float enterSpan = lerp(0.0035, 0.009, bNear);
+                    float enterFade = smoothstep(bBias, bBias * 2.0 + enterSpan, bestDeltaZ);
+                    float exitFade  = 1.0 - smoothstep(bThick * 0.54, bThick, bestDeltaZ);
+                    float distFade  = 1.0 - smoothstep(maxDist * 0.65, maxDist, bestT);
+                    float edgeFade  = ComputeScreenEdgeFade(bestUV);
+                    occlusion = max(occlusion, enterFade * exitFade * distFade * edgeFade);
+                    if (occlusion >= 0.99)
+                        break;
+                }
+
+                prevT = t;
             }
         }
 
@@ -592,13 +684,19 @@ namespace HelestheticStudioLight
         float  centerD   = center.a;
         float3 centerPos = GetViewPos(uv, centerD);
 
-        float2 stepUV     = ReShade::PixelSize * stridePx * GetResolutionScale();
-        float  planeScale = planeTightness / max(centerPos.z * 0.25, 0.30);
-        float  zSigmaInv  = 1.0 / max(centerPos.z * 0.055, 0.065);
-        float  normPower  = GetNormalEdgePreserve();
+        // Close-up portrait auto-scale: bridges wide low-poly neck/cheek/shoulder facets
+        // while staying tight at normal/far distances
+        float closeUpScale = clamp(2.35 / max(centerPos.z, 0.80), 1.0, 2.25);
+        float2 stepUV      = ReShade::PixelSize * stridePx * closeUpScale * GetResolutionScale();
 
-        float3 nSum = centerN * 0.25;
-        float  wSum = 0.25;
+        // Relaxed plane weight so curved cylinders (neck/arms/cheeks) smooth across polygon seams,
+        // paired with tight depth discontinuity rejection so chin/jaw silhouettes stay razor sharp!
+        float planeScale = planeTightness / max(centerPos.z * 0.45, 0.45);
+        float zSigmaInv  = 1.0 / max(centerPos.z * 0.028, 0.032);
+        float normPower  = clamp(GetNormalEdgePreserve() * 0.65, 0.25, 4.5);
+
+        float3 nSum = centerN * 0.20;
+        float  wSum = 0.20;
 
         static const float2 offsets[8] = {
             float2(-1.0,  0.0), float2( 1.0,  0.0), float2( 0.0, -1.0), float2( 0.0,  1.0),
@@ -622,10 +720,13 @@ namespace HelestheticStudioLight
 
             float planeDist = abs(dot(sPos - centerPos, centerN));
             float zDiffNorm = (sPos.z - centerPos.z) * zSigmaInv;
+            float ndot      = dot(centerN, sN);
 
             float wPlane = exp(-planeDist * planeScale);
             float wDepth = exp(-zDiffNorm * zDiffNorm);
-            float wNorm  = pow(saturate(dot(centerN, sN) * 0.5 + 0.5), normPower);
+            // Smooth across 0..45° curved skin polygon seams, while blocking sharp ~90° hard corners
+            float wCrease = smoothstep(0.25, 0.72, ndot);
+            float wNorm   = pow(saturate(ndot * 0.5 + 0.5), normPower) * wCrease;
 
             float w = kWeights[i] * skyMask * wPlane * wDepth * wNorm;
             nSum += sN * w;
@@ -635,10 +736,10 @@ namespace HelestheticStudioLight
         return float4(normalize(nSum / max(wSum, 1e-5)), centerD);
     }
 
-    float4 PS_NormalAtrous1(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalRaw, uv, 1.0 * GetNormalSmoothRadius(), 75.0); }
-    float4 PS_NormalAtrous2(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalH,   uv, 2.0 * GetNormalSmoothRadius(), 55.0); }
-    float4 PS_NormalAtrous3(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalV,   uv, 4.0 * GetNormalSmoothRadius(), 38.0); }
-    float4 PS_NormalAtrous4(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalH,   uv, 8.0 * GetNormalSmoothRadius(), 26.0); }
+    float4 PS_NormalAtrous1(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalRaw, uv, 1.4 * GetNormalSmoothRadius(), 14.0); }
+    float4 PS_NormalAtrous2(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalH,   uv, 3.0 * GetNormalSmoothRadius(), 10.0); }
+    float4 PS_NormalAtrous3(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalV,   uv, 6.0 * GetNormalSmoothRadius(),  7.0); }
+    float4 PS_NormalAtrous4(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return AtrousNormalPass(sNormalH,   uv, 11.0 * GetNormalSmoothRadius(), 4.5); }
 
     // ========================================================================
     //  PASS 1 — 8-LIGHT STOCHASTIC CONTACT-HARDENING SHADOWS (MRT)
@@ -840,6 +941,8 @@ namespace HelestheticStudioLight
         float conf = GetEnableProgShadows() ? meta.b : 0.0;
         float effRadius = blurRad * lerp(1.0, 0.34, conf);
 
+        float3 cN = normalize(tex2Dlod(sNormalV, float4(uv, 0, 0)).xyz + 1e-6);
+
         float2 texel = float2(1.0 / HSL_SHAD_W, 1.0 / HSL_SHAD_H) * effRadius * GetResolutionScale();
         float4 sumA = cA;
         float4 sumB = cB;
@@ -857,8 +960,17 @@ namespace HelestheticStudioLight
             float dP = tex2Dlod(sShadowMetaCur, float4(uvP, 0, 0)).r;
             float dN = tex2Dlod(sShadowMetaCur, float4(uvN, 0, 0)).r;
 
-            float wP = weights[i - 1] * exp(-abs(dP - cD) / max(cD, 1e-4) * 55.0);
-            float wN = weights[i - 1] * exp(-abs(dN - cD) / max(cD, 1e-4) * 55.0);
+            // Normal-aware + Depth-aware bilateral weights (keeps 90° creases sharp while keeping curved skin smooth!)
+            float3 nP = normalize(tex2Dlod(sNormalV, float4(uvP, 0, 0)).xyz + 1e-6);
+            float3 nN = normalize(tex2Dlod(sNormalV, float4(uvN, 0, 0)).xyz + 1e-6);
+            float wnP = smoothstep(0.30, 0.88, dot(cN, nP));
+            float wnN = smoothstep(0.30, 0.88, dot(cN, nN));
+
+            float wdP = exp(-abs(dP - cD) / max(cD, 1e-4) * 55.0);
+            float wdN = exp(-abs(dN - cD) / max(cD, 1e-4) * 55.0);
+
+            float wP = weights[i - 1] * wdP * wnP;
+            float wN = weights[i - 1] * wdN * wnN;
 
             sumA += tex2Dlod(sampA, float4(uvP, 0, 0)) * wP + tex2Dlod(sampA, float4(uvN, 0, 0)) * wN;
             sumB += tex2Dlod(sampB, float4(uvP, 0, 0)) * wP + tex2Dlod(sampB, float4(uvN, 0, 0)) * wN;

@@ -1,15 +1,17 @@
 // ============================================================================
-//  HelestheticStudioBridge.cpp  (v1.4.0 — Unified Tri-Channel Bridge)
+//  HelestheticStudioBridge.cpp  (v1.5.0 — Unified Quad-Channel Bridge)
 //  GShade 5.x / ReShade 6.6+ Add-on Bridge for:
 //    - Channel 1: HelestheticStudio  (GPose 8-Light Studio Lighting IPC v4)
 //    - Channel 2: HelestheticColor   (Camera ISP & Color Grading Studio IPC v1)
 //    - Channel 3: HelestheticOptics  (Camera Optics & 3D Target-AF DoF IPC v1)
+//    - Channel 4: HelestheticSSGI    (Live-FOV & Motion-Aware SSGI/AO IPC v1)
 //
 //  Changelog:
-//    - v1.4.0: Added independent Channel 3 (Local\HelestheticOpticsIPC_v1 +
-//              Local\HelestheticOpticsStatus_v1 -> Helesthetic_OpticsDOF.fx)
-//              with live status detection & 1-click Enable. 100% backward
-//              compatible with Channel 1 (StudioLight) & Channel 2 (ColorStudio).
+//    - v1.5.0: Added independent Channel 4 (Local\HelestheticSsgiIPC_v1 +
+//              Local\HelestheticSsgiStatus_v1 -> Helesthetic_SSGI_Studio.fx)
+//              with Live Camera FOV, 3D Camera-Motion Anti-Ghosting, status
+//              detection & 1-click Enable. 100% backward compatible with v1.x.
+//    - v1.4.0: Added independent Channel 3 (Helesthetic_OpticsDOF.fx).
 //    - v1.3.0: Unified Dual-Channel Bridge (StudioLight + ColorStudio).
 //    - v1.2.3: Real-time Shader & ReShade status reporting + 1-click Enable.
 // ============================================================================
@@ -24,11 +26,11 @@
 
 using namespace reshade::api;
 
-extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.4.0";
+extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.0.0";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "v1.4.0 - Unified Tri-Channel ReShade Bridge for HelestheticStudio (GPose Lighting IPC v4), HelestheticColor (Universal Camera ISP + Color Grading IPC v1), and HelestheticOptics (Camera Sensor & 3D Target-AF Depth of Field IPC v1).";
+    "v1.0.0 - Unified Quad-Channel ReShade Bridge for Helesthetic Studio (Channel 1: StudioLight, Channel 2: ColorStudio, Channel 3: OpticsDOF, Channel 4: Live-FOV SSGI).";
 
-static constexpr uint32_t HS_BRIDGE_VERSION = 10400u; // v1.4.0
+static constexpr uint32_t HS_BRIDGE_VERSION = 10000u; // v1.0.0
 
 // ============================================================================
 //  CHANNEL 1 — HELESTHETIC STUDIO LIGHT (IPC v4 + STATUS v1)
@@ -65,6 +67,17 @@ static constexpr const wchar_t *HO_IPC_NAME  = L"Local\\HelestheticOpticsIPC_v1"
 static constexpr uint32_t HO_STATUS_MAGIC    = 0x484F5331u; // 'HOS1'
 static constexpr uint32_t HO_STATUS_VERSION  = 1u;
 static constexpr const wchar_t *HO_STATUS_NAME = L"Local\\HelestheticOpticsStatus_v1";
+
+// ============================================================================
+//  CHANNEL 4 — HELESTHETIC SSGI STUDIO (IPC v1 + STATUS v1)
+// ============================================================================
+static constexpr uint32_t HG_IPC_MAGIC       = 0x48534731u; // 'HSG1'
+static constexpr uint32_t HG_IPC_VERSION     = 1u;
+static constexpr const wchar_t *HG_IPC_NAME  = L"Local\\HelestheticSsgiIPC_v1";
+
+static constexpr uint32_t HG_STATUS_MAGIC    = 0x48475331u; // 'HGS1'
+static constexpr uint32_t HG_STATUS_VERSION  = 1u;
+static constexpr const wchar_t *HG_STATUS_NAME = L"Local\\HelestheticSsgiStatus_v1";
 
 #pragma pack(push, 4)
 
@@ -263,10 +276,43 @@ struct HOBridgeStatusV1
     uint32_t pad;
 };
 
+// --- Channel 4 Structs (Live-FOV & Motion-Aware SSGI Studio) ---
+struct HGBridgeDataV1
+{
+    uint32_t magic;             // 'HSG1'
+    uint32_t version;           // 1
+    uint32_t sequence;
+    uint32_t active;            // 0 = Passthrough, 1 = Active
+    uint32_t requestEnableSeq;
+    uint32_t pad0;
+
+    float    gi0[4];            // giIntensity, giSaturation, skyBounceIntensity, emissiveBoost
+    float    gi1[4];            // highlightClamp, aoIntensity, aoPower, multiBounceAOStrength
+    float    ray0[4];           // rayRadius, aoRadius, maxScreenRadius, thickness
+    float    ray1[4];           // normalBias, liveFovDeg, cameraMotionDelta, splitPosition
+    float    denoise0[4];       // temporalStrength, antiGhosting, denoiseRadius, edgeSharpness
+    float    fade0[4];          // highlightProtection, fadeOutStart, fadeOutEnd, 0
+    int32_t  modesInt[4];       // sliceCount, stepsPerDirection, enableTemporal, debugView
+};
+
+struct HGBridgeStatusV1
+{
+    uint32_t magic;             // 'HGS1'
+    uint32_t version;           // 1
+    uint32_t bridgeHeartbeat;
+    uint32_t shaderState;       // 0 = Not Loaded, 1 = Loaded Disabled, 2 = Loaded & Enabled
+    uint32_t effectsEnabled;
+    uint32_t bridgeVersion;
+    uint32_t hasUniforms;
+    uint32_t pad;
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(HOBridgeDataV1) == 136, "HOBridgeDataV1 size mismatch");
 static_assert(sizeof(HOBridgeStatusV1) == 32, "HOBridgeStatusV1 size mismatch");
+static_assert(sizeof(HGBridgeDataV1) == 136, "HGBridgeDataV1 size mismatch");
+static_assert(sizeof(HGBridgeStatusV1) == 32, "HGBridgeStatusV1 size mismatch");
 
 // ============================================================================
 //  GLOBAL STATE — CHANNEL 1 (STUDIO LIGHT)
@@ -400,6 +446,36 @@ struct OpticsUniforms
 };
 
 static OpticsUniforms g_ou;
+
+// ============================================================================
+//  GLOBAL STATE — CHANNEL 4 (SSGI STUDIO)
+// ============================================================================
+static HANDLE g_gShmHandle = nullptr;
+static const HGBridgeDataV1 *g_gShmView = nullptr;
+static uint32_t g_gLastSeq = 0;
+static uint32_t g_gStaleFrames = 999;
+
+static HANDLE g_gStatusHandle = nullptr;
+static HGBridgeStatusV1 *g_gStatusView = nullptr;
+static uint32_t g_gStatusHeartbeat = 0;
+static uint32_t g_gLastEnableReqSeq = 0;
+static bool     g_gHasInitEnableReq = false;
+
+struct SsgiUniforms
+{
+    effect_technique technique = { 0 };
+    effect_uniform_variable active   = { 0 };
+    effect_uniform_variable gi0      = { 0 };
+    effect_uniform_variable gi1      = { 0 };
+    effect_uniform_variable ray0     = { 0 };
+    effect_uniform_variable ray1     = { 0 };
+    effect_uniform_variable denoise0 = { 0 };
+    effect_uniform_variable fade0    = { 0 };
+    effect_uniform_variable modesInt = { 0 };
+    bool resolved = false;
+};
+
+static SsgiUniforms g_gu;
 
 // ============================================================================
 //  SHARED MEMORY HELPERS — CHANNEL 1 (STUDIO LIGHT)
@@ -607,6 +683,74 @@ static void CloseOpticsStatusMemory()
 }
 
 // ============================================================================
+//  SHARED MEMORY HELPERS — CHANNEL 4 (SSGI STUDIO)
+// ============================================================================
+static bool TryOpenSsgiSharedMemory()
+{
+    if (g_gShmView != nullptr)
+        return true;
+
+    g_gShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, HG_IPC_NAME);
+    if (g_gShmHandle == nullptr)
+        return false;
+
+    g_gShmView = static_cast<const HGBridgeDataV1 *>(
+        MapViewOfFile(g_gShmHandle, FILE_MAP_READ, 0, 0, sizeof(HGBridgeDataV1)));
+
+    if (g_gShmView == nullptr)
+    {
+        CloseHandle(g_gShmHandle);
+        g_gShmHandle = nullptr;
+        return false;
+    }
+
+    reshade::log::message(reshade::log::level::info,
+        "HelestheticUnifiedBridge v1.5.0: Connected to Channel 4 (HelestheticSSGI IPC v1).");
+    return true;
+}
+
+static void CloseSsgiSharedMemory()
+{
+    if (g_gShmView != nullptr) { UnmapViewOfFile(g_gShmView); g_gShmView = nullptr; }
+    if (g_gShmHandle != nullptr) { CloseHandle(g_gShmHandle); g_gShmHandle = nullptr; }
+}
+
+static bool TryOpenSsgiStatusMemory()
+{
+    if (g_gStatusView != nullptr)
+        return true;
+
+    g_gStatusHandle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HGBridgeStatusV1), HG_STATUS_NAME);
+    if (g_gStatusHandle == nullptr)
+        return false;
+
+    g_gStatusView = static_cast<HGBridgeStatusV1 *>(
+        MapViewOfFile(g_gStatusHandle, FILE_MAP_WRITE, 0, 0, sizeof(HGBridgeStatusV1)));
+
+    if (g_gStatusView == nullptr)
+    {
+        CloseHandle(g_gStatusHandle);
+        g_gStatusHandle = nullptr;
+        return false;
+    }
+
+    std::memset(g_gStatusView, 0, sizeof(HGBridgeStatusV1));
+    return true;
+}
+
+static void CloseSsgiStatusMemory()
+{
+    if (g_gStatusView != nullptr)
+    {
+        std::memset(g_gStatusView, 0, sizeof(HGBridgeStatusV1));
+        UnmapViewOfFile(g_gStatusView);
+        g_gStatusView = nullptr;
+    }
+    if (g_gStatusHandle != nullptr) { CloseHandle(g_gStatusHandle); g_gStatusHandle = nullptr; }
+}
+
+// ============================================================================
 //  UNIFORM RESOLUTION
 // ============================================================================
 static void ResolveStudioUniforms(effect_runtime *runtime)
@@ -736,14 +880,45 @@ static void ResolveOpticsUniforms(effect_runtime *runtime)
     g_ou.resolved = true;
 }
 
+static void ResolveSsgiUniforms(effect_runtime *runtime)
+{
+    constexpr const char *FX = nullptr;
+
+    g_gu.technique = runtime->find_technique(FX, "Helesthetic_SSGI_Studio");
+    if (g_gu.technique.handle == 0)
+    {
+        runtime->enumerate_techniques(FX, [](effect_runtime *rt, effect_technique tech) {
+            if (g_gu.technique.handle != 0)
+                return;
+            char name[256] = {};
+            rt->get_technique_name(tech, name);
+            if (std::strstr(name, "Helesthetic_SSGI_Studio") != nullptr)
+                g_gu.technique = tech;
+        });
+    }
+
+    g_gu.active   = runtime->find_uniform_variable(FX, "HSG_Active");
+    g_gu.gi0      = runtime->find_uniform_variable(FX, "HSG_GI0");
+    g_gu.gi1      = runtime->find_uniform_variable(FX, "HSG_GI1");
+    g_gu.ray0     = runtime->find_uniform_variable(FX, "HSG_Ray0");
+    g_gu.ray1     = runtime->find_uniform_variable(FX, "HSG_Ray1");
+    g_gu.denoise0 = runtime->find_uniform_variable(FX, "HSG_Denoise0");
+    g_gu.fade0    = runtime->find_uniform_variable(FX, "HSG_Fade0");
+    g_gu.modesInt = runtime->find_uniform_variable(FX, "HSG_ModesInt");
+
+    g_gu.resolved = true;
+}
+
 static void OnReloadedEffects(effect_runtime *runtime)
 {
     g_u = {};
     g_cu = {};
     g_ou = {};
+    g_gu = {};
     ResolveStudioUniforms(runtime);
     ResolveColorUniforms(runtime);
     ResolveOpticsUniforms(runtime);
+    ResolveSsgiUniforms(runtime);
 }
 
 // ============================================================================
@@ -1026,6 +1201,63 @@ static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
     SetInt4     (runtime, g_ou.bokehInt, snap.bokehInt[0], snap.bokehInt[1], snap.bokehInt[2], snap.bokehInt[3]);
 }
 
+// ============================================================================
+//  PER-FRAME UPDATE: CHANNEL 4 (SSGI STUDIO)
+// ============================================================================
+static void UpdateSsgiChannel(effect_runtime *runtime, uint32_t frameTick)
+{
+    if (!g_gu.resolved || (g_gu.active.handle == 0 && (frameTick % 30u) == 25u) || (frameTick % 120u) == 100u)
+        ResolveSsgiUniforms(runtime);
+
+    if (g_gu.active.handle == 0)
+        return;
+
+    if (g_gShmView == nullptr)
+    {
+        if ((frameTick % 30u) == 26u)
+            TryOpenSsgiSharedMemory();
+
+        if (g_gShmView == nullptr)
+        {
+            SetInt1(runtime, g_gu.active, 0);
+            return;
+        }
+    }
+
+    HGBridgeDataV1 snap;
+    std::memcpy(&snap, g_gShmView, sizeof(HGBridgeDataV1));
+
+    if (snap.magic != HG_IPC_MAGIC || snap.version != HG_IPC_VERSION)
+    {
+        SetInt1(runtime, g_gu.active, 0);
+        return;
+    }
+
+    if (snap.sequence != g_gLastSeq)
+    {
+        g_gLastSeq = snap.sequence;
+        g_gStaleFrames = 0;
+    }
+    else if (g_gStaleFrames < 1000)
+    {
+        ++g_gStaleFrames;
+    }
+
+    const int32_t ssgiState = (g_gStaleFrames < 90) ? static_cast<int32_t>(snap.active) : 0;
+    SetInt1(runtime, g_gu.active, ssgiState);
+
+    if (ssgiState != 1)
+        return;
+
+    SetFloat4Ptr(runtime, g_gu.gi0,      snap.gi0);
+    SetFloat4Ptr(runtime, g_gu.gi1,      snap.gi1);
+    SetFloat4Ptr(runtime, g_gu.ray0,     snap.ray0);
+    SetFloat4Ptr(runtime, g_gu.ray1,     snap.ray1);
+    SetFloat4Ptr(runtime, g_gu.denoise0, snap.denoise0);
+    SetFloat4Ptr(runtime, g_gu.fade0,    snap.fade0);
+    SetInt4     (runtime, g_gu.modesInt, snap.modesInt[0], snap.modesInt[1], snap.modesInt[2], snap.modesInt[3]);
+}
+
 static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_view, resource_view)
 {
     static uint32_t frameTick = 0;
@@ -1034,10 +1266,11 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
     UpdateStudioChannel(runtime, frameTick);
     UpdateColorChannel(runtime, frameTick);
     UpdateOpticsChannel(runtime, frameTick);
+    UpdateSsgiChannel(runtime, frameTick);
 }
 
 // ============================================================================
-//  PRESENT CALLBACK — STATUS REPORTING & 1-CLICK ENABLE FOR BOTH CHANNELS
+//  PRESENT CALLBACK — STATUS REPORTING & 1-CLICK ENABLE FOR ALL 4 CHANNELS
 // ============================================================================
 static void OnPresent(effect_runtime *runtime)
 {
@@ -1050,6 +1283,8 @@ static void OnPresent(effect_runtime *runtime)
         ResolveColorUniforms(runtime);
     if (!g_ou.resolved || (g_ou.technique.handle == 0 && (presentTick % 30u) == 20u) || (presentTick % 120u) == 80u)
         ResolveOpticsUniforms(runtime);
+    if (!g_gu.resolved || (g_gu.technique.handle == 0 && (presentTick % 30u) == 25u) || (presentTick % 120u) == 100u)
+        ResolveSsgiUniforms(runtime);
 
     if (g_shmView == nullptr && (presentTick % 30u) == 1u)
         TryOpenSharedMemory();
@@ -1057,6 +1292,8 @@ static void OnPresent(effect_runtime *runtime)
         TryOpenColorSharedMemory();
     if (g_oShmView == nullptr && (presentTick % 30u) == 21u)
         TryOpenOpticsSharedMemory();
+    if (g_gShmView == nullptr && (presentTick % 30u) == 26u)
+        TryOpenSsgiSharedMemory();
 
     bool effectsOn = runtime->get_effects_state();
 
@@ -1206,6 +1443,55 @@ static void OnPresent(effect_runtime *runtime)
         ost.pad             = 0u;
         std::memcpy(g_oStatusView, &ost, sizeof(HOBridgeStatusV1));
     }
+
+    // --- Channel 4 (SSGI Studio) Status & 1-Click Enable ---
+    uint32_t ssgiShaderState = 0;
+    if (g_gu.technique.handle != 0)
+        ssgiShaderState = runtime->get_technique_state(g_gu.technique) ? 2u : 1u;
+
+    if (g_gShmView != nullptr)
+    {
+        HGBridgeDataV1 gsnap;
+        std::memcpy(&gsnap, g_gShmView, sizeof(HGBridgeDataV1));
+        if (gsnap.magic == HG_IPC_MAGIC && gsnap.version == HG_IPC_VERSION)
+        {
+            if (!g_gHasInitEnableReq)
+            {
+                g_gHasInitEnableReq = true;
+                g_gLastEnableReqSeq = gsnap.requestEnableSeq;
+            }
+            else if (gsnap.requestEnableSeq != g_gLastEnableReqSeq)
+            {
+                g_gLastEnableReqSeq = gsnap.requestEnableSeq;
+                if (gsnap.requestEnableSeq != 0)
+                {
+                    if (!effectsOn) { runtime->set_effects_state(true); effectsOn = true; }
+                    if (g_gu.technique.handle != 0 && ssgiShaderState == 1u)
+                    {
+                        runtime->set_technique_state(g_gu.technique, true);
+                        ssgiShaderState = 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_gStatusView == nullptr && (presentTick % 30u) == 26u)
+        TryOpenSsgiStatusMemory();
+
+    if (g_gStatusView != nullptr)
+    {
+        HGBridgeStatusV1 gst;
+        gst.magic           = HG_STATUS_MAGIC;
+        gst.version         = HG_STATUS_VERSION;
+        gst.bridgeHeartbeat = ++g_gStatusHeartbeat;
+        gst.shaderState     = ssgiShaderState;
+        gst.effectsEnabled  = effectsOn ? 1u : 0u;
+        gst.bridgeVersion   = HS_BRIDGE_VERSION;
+        gst.hasUniforms     = (g_gu.active.handle != 0) ? 1u : 0u;
+        gst.pad             = 0u;
+        std::memcpy(g_gStatusView, &gst, sizeof(HGBridgeStatusV1));
+    }
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
@@ -1224,6 +1510,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         TryOpenColorSharedMemory();
         TryOpenOpticsStatusMemory();
         TryOpenOpticsSharedMemory();
+        TryOpenSsgiStatusMemory();
+        TryOpenSsgiSharedMemory();
         break;
 
     case DLL_PROCESS_DETACH:
@@ -1236,6 +1524,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         CloseColorStatusMemory();
         CloseOpticsSharedMemory();
         CloseOpticsStatusMemory();
+        CloseSsgiSharedMemory();
+        CloseSsgiStatusMemory();
         reshade::unregister_addon(hModule);
         break;
     }

@@ -1,7 +1,7 @@
 using System.Numerics;
 using Newtonsoft.Json;
 
-namespace HelestheticColor;
+namespace HelestheticStudio;
 
 public sealed class ColorGradingSnapshot
 {

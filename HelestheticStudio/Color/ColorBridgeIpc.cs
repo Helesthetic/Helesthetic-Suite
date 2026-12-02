@@ -2,7 +2,7 @@ using System.IO.MemoryMappedFiles;
 using System.Numerics;
 using System.Runtime.InteropServices;
 
-namespace HelestheticColor;
+namespace HelestheticStudio;
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public unsafe struct HCBridgeDataV1

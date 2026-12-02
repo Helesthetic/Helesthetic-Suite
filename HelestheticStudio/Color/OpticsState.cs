@@ -1,4 +1,4 @@
-namespace HelestheticColor;
+namespace HelestheticStudio;
 
 public sealed class OpticsDofSettings
 {

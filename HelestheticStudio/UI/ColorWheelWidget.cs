@@ -1,7 +1,7 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 
-namespace HelestheticColor.UI;
+namespace HelestheticStudio.UI;
 
 /// <summary>
 /// Interactive DaVinci Resolve-style 2D Color Wheel widget for Lift / Gamma / Gain.

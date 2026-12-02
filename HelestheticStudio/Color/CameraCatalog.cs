@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace HelestheticColor;
+namespace HelestheticStudio;
 
 /// <summary>
 /// Data-driven camera sensor color science profile.

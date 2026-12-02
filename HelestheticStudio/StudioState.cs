@@ -101,6 +101,7 @@ public sealed class StudioPresetDto
     public float? ShadowBlurRadius { get; set; }
     public float? SkyCutoff { get; set; }
 
+    public SsgiSettings? Ssgi { get; set; }
     public List<PresetLightDto> Lights { get; set; } = [];
 }
 
@@ -108,7 +109,7 @@ public sealed class StudioState
 {
     public const int MaxLights = BridgeIpc.MaxLights;
 
-    public bool BridgeActive { get; set; } = true;
+    public bool BridgeActive { get; set; } = false;
     public bool PhotoModeHideGizmos { get; set; } = false;
     public bool ShowViewportGizmo { get; set; } = true;
     public bool ShowShaderWireframe { get; set; } = true;
@@ -221,13 +222,17 @@ public sealed class StudioState
         var (right, up, fwd) = BuildCharacterBasis(subjectForward);
         int idx = Lights.Count;
 
-        // Spread newly spawned lights nicely around an arc so they never stack on top of each other
-        float angle = (idx * 0.85f) - 0.8f;
-        float dist = 1.8f;
+        // Always spawn on the active Camera PoV front hemisphere aiming straight at the subject
+        // (Light 1 straight from camera PoV slightly elevated; subsequent lights fan left/right in front)
+        float[] povAnglesDeg = [0f, -32f, 32f, -54f, 54f, -18f, 18f, 0f];
+        float[] povHeights   = [0.60f, 0.75f, 0.45f, 0.85f, 0.55f, 1.05f, 1.05f, -0.35f];
+        float angle = povAnglesDeg[idx % povAnglesDeg.Length] * (MathF.PI / 180f);
+        float heightOff = povHeights[idx % povHeights.Length];
+        float dist = 1.85f;
         var pos = subjectChestWorld
             + right * (MathF.Sin(angle) * dist)
             + fwd * (MathF.Cos(angle) * dist)
-            + up * (0.65f + (idx % 3) * 0.35f);
+            + up * heightOff;
 
         string baseName = lightType switch
         {
@@ -406,7 +411,7 @@ public sealed class StudioState
         EditTargetMode = false;
     }
 
-    public void SavePresetToFile(string filePath, Vector3 subjectChestWorld, Vector3 subjectForward)
+    public StudioPresetDto ExportPresetDto(Vector3 subjectChestWorld, Vector3 subjectForward, SsgiSettings? ssgi = null)
     {
         var (right, up, fwd) = BuildCharacterBasis(subjectForward);
 
@@ -416,7 +421,7 @@ public sealed class StudioState
             return [Vector3.Dot(d, r), Vector3.Dot(d, u), Vector3.Dot(d, f)];
         }
 
-        var dto = new StudioPresetDto
+        return new StudioPresetDto
         {
             FormatVersion = 2,
             MasterExposureEV = MasterExposureEV,
@@ -443,6 +448,7 @@ public sealed class StudioState
             ShadowStrength = ShadowStrength,
             ShadowBlurRadius = ShadowBlurRadius,
             SkyCutoff = SkyCutoff,
+            Ssgi = ssgi?.Clone(),
             Lights = Lights.Select(l => new PresetLightDto
             {
                 Name = l.Name,
@@ -464,12 +470,16 @@ public sealed class StudioState
                 WrapSoftness = l.WrapSoftness,
             }).ToList(),
         };
+    }
 
+    public void SavePresetToFile(string filePath, Vector3 subjectChestWorld, Vector3 subjectForward, SsgiSettings? ssgi = null)
+    {
+        var dto = ExportPresetDto(subjectChestWorld, subjectForward, ssgi);
         Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
         File.WriteAllText(filePath, JsonConvert.SerializeObject(dto, Formatting.Indented));
     }
 
-    public bool LoadPresetFromFile(string filePath, Vector3 subjectChestWorld, Vector3 subjectForward)
+    public bool LoadPresetFromFile(string filePath, Vector3 subjectChestWorld, Vector3 subjectForward, SsgiState? ssgiTarget = null)
     {
         if (!File.Exists(filePath))
             return false;
@@ -478,6 +488,12 @@ public sealed class StudioState
         if (dto == null)
             return false;
 
+        ImportPresetDto(dto, subjectChestWorld, subjectForward, ssgiTarget);
+        return true;
+    }
+
+    public void ImportPresetDto(StudioPresetDto dto, Vector3 subjectChestWorld, Vector3 subjectForward, SsgiState? ssgiTarget = null)
+    {
         var (right, up, fwd) = BuildCharacterBasis(subjectForward);
 
         static Vector3 FromLocal(float[]? v, Vector3 origin, Vector3 r, Vector3 u, Vector3 f)
@@ -513,6 +529,9 @@ public sealed class StudioState
         if (dto.ShadowBlurRadius.HasValue) ShadowBlurRadius = Math.Clamp(dto.ShadowBlurRadius.Value, 0f, 4f);
         if (dto.SkyCutoff.HasValue) SkyCutoff = Math.Clamp(dto.SkyCutoff.Value, 0.5f, 1f);
 
+        if (ssgiTarget != null && dto.Ssgi != null)
+            ssgiTarget.Settings = dto.Ssgi.Clone();
+
         SubjectAnchorWorld = subjectChestWorld;
         HasInitializedRig = true;
 
@@ -544,6 +563,5 @@ public sealed class StudioState
 
         ClampSelection();
         EditTargetMode = false;
-        return true;
     }
 }

@@ -1,10 +1,11 @@
-﻿{
+{
   "Author": "Helesthetic",
-  "Name": "Helesthetic Studio Light",
+  "Name": "Helesthetic Studio",
   "InternalName": "HelestheticStudio",
-  "AssemblyVersion": "1.2.3.0",`r`n  "Punchline": "GPose 8-Light World-Space Studio Lighting & Contact Shadows (/hstudio).",
-  "Description": "v1.2.3 - All-in-One GPose World-Space Studio Lighting Suite (Live Shader/Bridge Status Indicator + 1-Click Enable, Camera Focus Spawn default aligned with Brio/Ktisis, 100% Plugin-Driven UI with Tabs for 8 Lights, Material & Skin SSS, Contact-Hardening Shadows, Darkroom & Debug, and Full Presets; zero-slider ReShade renderer).",
+  "AssemblyVersion": "1.0.0.0",
+  "Punchline": "All-in-One Studio Hub: 8-Light Lighting, Live-FOV SSGI, 33 Camera ISP, 3D Eye-AF DoF & Color Grading (/hstudio).",
+  "Description": "Helesthetic Studio v1.0.0 — Unified All-in-One Virtual Photography Suite for FFXIV (Gameplay & GPose). Features a Studio Hub Card Launcher & 1-Click Mode Switcher combining: (1) Lighting & GI Engine (8 World-Space Studio Lights, 3D ImGuizmo, Micro-Contact + Binary-Search Shadows, Curved Normal Smoothing, Darkroom & Skin SSS, plus Live-FOV & Motion-Aware SSGI/AO), and (2) Camera, Lens & Color Engine (33 Camera ISP Profiles & Signature-Lens Starter Looks, True 3D Head-Bone Eye-AF DoF, 2D Color Wheels, Selective HSL, Click-Drag Spline Curves, and Full-Scene Presets) powered by Quad-Channel HelestheticStudioBridge v1.0.0.",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
-  "Tags": [ "gpose", "lighting", "studio", "shader", "reshade" ]
+  "Tags": [ "gpose", "lighting", "ssgi", "color", "grading", "camera", "dof", "bokeh", "studio", "shader", "reshade" ]
 }
