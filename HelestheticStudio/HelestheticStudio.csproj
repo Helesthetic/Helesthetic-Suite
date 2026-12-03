@@ -68,6 +68,14 @@
       <Link>BundledShaders\Helesthetic_VerticalPreview.fx</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="..\Presets\Dalamud_Master_Base\Helesthetic_Studio_Master_GPose.ini" Condition="Exists('..\Presets\Dalamud_Master_Base\Helesthetic_Studio_Master_GPose.ini')">
+      <Link>BundledPresets\Helesthetic_Studio_Master_GPose.ini</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\Presets\Dalamud_Master_Base\Helesthetic_Studio_Master_Gameplay.ini" Condition="Exists('..\Presets\Dalamud_Master_Base\Helesthetic_Studio_Master_Gameplay.ini')">
+      <Link>BundledPresets\Helesthetic_Studio_Master_Gameplay.ini</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="..\Shaders\Helesthetic_ColorStudio.fx" Condition="Exists('..\Shaders\Helesthetic_ColorStudio.fx')">
       <Link>BundledShaders\Helesthetic_ColorStudio.fx</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

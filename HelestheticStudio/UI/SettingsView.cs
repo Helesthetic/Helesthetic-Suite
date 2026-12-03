@@ -28,6 +28,8 @@ public sealed class SettingsView
     private string _toast = string.Empty;
     private string _shaderTargetDir = string.Empty;
     private bool   _shaderTargetInit = false;
+    private string _presetTargetDir = string.Empty;
+    private bool   _presetTargetInit = false;
     private bool   _forceOverwriteModified = false;
     private string _lastReloadNoteShown = string.Empty;
 
@@ -65,6 +67,11 @@ public sealed class SettingsView
         {
             _shaderTargetDir = shaderInstaller.DetectedTargetDir;
             _shaderTargetInit = true;
+        }
+        if (!_presetTargetInit)
+        {
+            _presetTargetDir = shaderInstaller.DetectedPresetDir;
+            _presetTargetInit = true;
         }
 
         if (!string.IsNullOrEmpty(reloadStatusNote) && reloadStatusNote != _lastReloadNoteShown)
@@ -252,9 +259,9 @@ public sealed class SettingsView
                     ImGui.Spacing();
                 }
 
-                ImGui.Checkbox("Force overwrite locally modified .fx files", ref _forceOverwriteModified);
+                ImGui.Checkbox("Force overwrite locally modified files", ref _forceOverwriteModified);
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Unchecked (Default): files you edited manually are NEVER overwritten.\nChecked: replaces all 5 core shaders with the version shipped in this plugin.");
+                    ImGui.SetTooltip("Unchecked (Default): files you edited manually are NEVER overwritten.\nChecked: replaces all 6 core shaders / base presets with the version shipped in this plugin.");
 
                 ImGui.BeginDisabled(isForbiddenGShade);
                 if (ImGui.Button("Install / Update Core Shaders"))
@@ -289,7 +296,13 @@ public sealed class SettingsView
                     if (string.IsNullOrWhiteSpace(_shaderTargetDir) || ShaderInstaller.IsManagedGShadePath(_shaderTargetDir))
                         _shaderTargetDir = shaderInstaller.DetectedTargetDir;
                     shaderInstaller.RefreshStatuses(_shaderTargetDir);
-                    _toast = "Re-scanned ReShade shader folders.";
+
+                    shaderInstaller.DetectPresetDirs(bridgeLoader.ReShadeBasePath);
+                    if (string.IsNullOrWhiteSpace(_presetTargetDir) || ShaderInstaller.IsManagedGShadePath(_presetTargetDir))
+                        _presetTargetDir = shaderInstaller.DetectedPresetDir;
+                    shaderInstaller.RefreshPresetStatuses(_presetTargetDir);
+
+                    _toast = "Re-scanned ReShade shader & preset folders.";
                 }
                 ImGui.SameLine(0, 6);
                 if (ImGui.Button("Open Target"))
@@ -297,6 +310,68 @@ public sealed class SettingsView
                 ImGui.SameLine(0, 6);
                 if (ImGui.Button("Open Bundled"))
                     OpenFolder(shaderInstaller.BundledDir, createIfMissing: false);
+            }
+
+            if (shaderInstaller.HasBundledPresets)
+            {
+                ImGui.Spacing();
+                ImGui.Separator();
+                ImGui.Spacing();
+                ImGui.TextColored(hdrCyan, "Master Base ReShade Presets (Pre-Sorted Pipeline Order):");
+                ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.72f, 0.75f, 0.82f, 1f));
+                ImGui.TextUnformatted($"Preset Source: {shaderInstaller.PresetDetectionSource}");
+                ImGui.PopStyleColor();
+
+                if (shaderInstaller.CandidatePresetDirs.Count > 1)
+                {
+                    int pIdx = shaderInstaller.CandidatePresetDirs.FindIndex(d => d.Equals(_presetTargetDir, StringComparison.OrdinalIgnoreCase));
+                    if (pIdx < 0) pIdx = 0;
+                    string[] pCands = shaderInstaller.CandidatePresetDirs.ToArray();
+                    ImGui.SetNextItemWidth(Math.Max(260f, ImGui.GetContentRegionAvail().X - 110f));
+                    if (ImGui.Combo("Preset Paths", ref pIdx, pCands, pCands.Length))
+                    {
+                        _presetTargetDir = pCands[pIdx];
+                        shaderInstaller.RefreshPresetStatuses(_presetTargetDir);
+                    }
+                }
+
+                ImGui.SetNextItemWidth(Math.Max(260f, ImGui.GetContentRegionAvail().X - 110f));
+                if (ImGui.InputText("Preset Folder", ref _presetTargetDir, 512))
+                    shaderInstaller.RefreshPresetStatuses(_presetTargetDir);
+
+                ImGui.Spacing();
+                foreach (var pst in shaderInstaller.PresetStatuses)
+                {
+                    (string tag, Vector4 tc) = pst.State switch
+                    {
+                        ShaderInstallState.UpToDate        => ("Up-to-date", colG),
+                        ShaderInstallState.UpdateAvailable => ("Update available", hdrCyan),
+                        ShaderInstallState.UserModified    => ("Locally modified (protected)", colA),
+                        _                                  => ("Missing", colR),
+                    };
+                    ImGui.Bullet();
+                    ImGui.TextUnformatted(pst.FileName);
+                    ImGui.SameLine(0, 8);
+                    DrawColoredStatus(tag, tc);
+                }
+
+                ImGui.Spacing();
+                bool isForbiddenPresetGShade = ShaderInstaller.IsManagedGShadePath(_presetTargetDir);
+                ImGui.BeginDisabled(isForbiddenPresetGShade);
+                if (ImGui.Button("Install / Update Base Presets"))
+                {
+                    var res = shaderInstaller.InstallOrUpdatePresets(_presetTargetDir, _forceOverwriteModified);
+                    _toast = res.Message;
+                }
+                ImGui.EndDisabled();
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Copies Helesthetic_Studio_Master_GPose.ini & Gameplay.ini with all 6 core shaders pre-arranged in the optimal ReShade pipeline order.");
+                ImGui.SameLine(0, 6);
+                if (ImGui.Button("Open Preset Folder"))
+                    OpenFolder(_presetTargetDir, createIfMissing: false);
+                ImGui.SameLine(0, 6);
+                if (ImGui.Button("Open Bundled Presets"))
+                    OpenFolder(shaderInstaller.BundledPresetDir, createIfMissing: false);
             }
 
             ImGui.Unindent(6f);

@@ -42,6 +42,12 @@ public sealed class ShaderInstaller
         "Helesthetic_VerticalPreview.fx",
     ];
 
+    public static readonly string[] CorePresetFiles =
+    [
+        "Helesthetic_Studio_Master_GPose.ini",
+        "Helesthetic_Studio_Master_Gameplay.ini",
+    ];
+
     private static readonly Dictionary<string, string[]> KnownOfficialBaselineHashes = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Helesthetic_StudioLight.fx"] =
@@ -65,6 +71,14 @@ public sealed class ShaderInstaller
             "0354C27D96B4B7455166EB80CA8D33C0B5CCDC1A9B37F4EE4EFB481C7CD9AA9C", // Official standalone Helesthetic_GodRays.fx
             "01D8442736DECE7B28D25975B82F93A85FF5B2698F291720832D057D4F5A1140", // Pre-@version official v1.2.0 (Directional)
         ],
+        ["Helesthetic_Studio_Master_GPose.ini"] =
+        [
+            "E535CC36AD2ED73253CFF58030B32EBB9E82A425909128B82F865BFF423B8D9E", // Official v1.0 base preset
+        ],
+        ["Helesthetic_Studio_Master_Gameplay.ini"] =
+        [
+            "ACA2964379627BCC968F680C4E7484C59B72236B6A91FE49681ECF75757E828C", // Official v1.0 base preset
+        ],
     };
 
     private static readonly Regex RxAtVersion = new(@"@version\s+v?(\d+\.\d+(?:\.\d+)?)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -72,6 +86,7 @@ public sealed class ShaderInstaller
     private static readonly Regex RxUiLabelVer = new(@"ui_label\s*=\s*""[^""]*?\bv(\d+\.\d+(?:\.\d+)?)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly string _bundledDir;
+    private readonly string _bundledPresetDir;
     private readonly string _hashRecordPath;
     private readonly List<string> _allSearchDirs = [];
     private Dictionary<string, string> _installedHashes = new(StringComparer.OrdinalIgnoreCase);
@@ -88,6 +103,14 @@ public sealed class ShaderInstaller
     public bool AnyMissingOrOutdated => Statuses.Any(s => s.State is ShaderInstallState.Missing or ShaderInstallState.UpdateAvailable);
     public bool HasDuplicateOrMisplaced => MisplacedGShadeDirs.Count > 0 || DuplicateShaderWarnings.Count > 0;
     public uint LastModifiedCoreMask { get; private set; }
+
+    public string BundledPresetDir => _bundledPresetDir;
+    public string DetectedPresetDir { get; private set; } = string.Empty;
+    public string PresetDetectionSource { get; private set; } = string.Empty;
+    public List<string> CandidatePresetDirs { get; } = [];
+    public List<ShaderFileStatus> PresetStatuses { get; } = [];
+    public bool HasBundledPresets => Directory.Exists(_bundledPresetDir) && CorePresetFiles.Any(f => File.Exists(Path.Combine(_bundledPresetDir, f)));
+    public bool AnyPresetMissingOrOutdated => PresetStatuses.Any(s => s.State is ShaderInstallState.Missing or ShaderInstallState.UpdateAvailable);
 
     public void ClearLastModifiedCoreMask() => LastModifiedCoreMask = 0u;
 
@@ -113,10 +136,100 @@ public sealed class ShaderInstaller
     public ShaderInstaller(string pluginDir, string configRoot, string reshadeBasePath)
     {
         _bundledDir = Path.Combine(pluginDir, "BundledShaders");
+        _bundledPresetDir = Path.Combine(pluginDir, "BundledPresets");
         _hashRecordPath = Path.Combine(configRoot, "installed_shader_hashes.json");
         LoadHashRecord();
         DetectSearchPaths(reshadeBasePath);
         RefreshStatuses(DetectedTargetDir);
+        DetectPresetDirs(reshadeBasePath);
+        RefreshPresetStatuses(DetectedPresetDir);
+    }
+
+    public void DetectPresetDirs(string reshadeBasePath)
+    {
+        CandidatePresetDirs.Clear();
+        DetectedPresetDir = string.Empty;
+        PresetDetectionSource = "Manual folder selection";
+
+        void AddCandidate(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || IsManagedGShadePath(dir)) return;
+            if (!CandidatePresetDirs.Any(d => d.Equals(dir, StringComparison.OrdinalIgnoreCase)))
+                CandidatePresetDirs.Add(dir);
+        }
+
+        if (!string.IsNullOrWhiteSpace(reshadeBasePath) && Directory.Exists(reshadeBasePath))
+        {
+            // 1. Inspect PresetPath / CurrentPresetPath in ReShade.ini / GShade.ini
+            string[] iniNames = ["GShade.ini", "ReShade.ini"];
+            foreach (string iniName in iniNames)
+            {
+                string iniPath = Path.Combine(reshadeBasePath, iniName);
+                if (!File.Exists(iniPath)) continue;
+
+                string? presetDirFromIni = ParsePresetDirFromIni(iniPath, reshadeBasePath);
+                if (!string.IsNullOrWhiteSpace(presetDirFromIni))
+                {
+                    AddCandidate(presetDirFromIni);
+                    if (PresetDetectionSource == "Manual folder selection")
+                        PresetDetectionSource = $"Detected from {iniName} (Active Preset Folder)";
+                }
+            }
+
+            // 2. Common FFXIV ReShade / GShade preset locations
+            string[] standardDirs =
+            [
+                Path.Combine(reshadeBasePath, "gshade-presets", "Custom"),
+                Path.Combine(reshadeBasePath, "gshade-presets"),
+                Path.Combine(reshadeBasePath, "reshade-presets", "Helesthetic"),
+                Path.Combine(reshadeBasePath, "reshade-presets"),
+                reshadeBasePath,
+            ];
+            foreach (string d in standardDirs)
+            {
+                if (Directory.Exists(d))
+                {
+                    AddCandidate(d);
+                    if (PresetDetectionSource == "Manual folder selection")
+                        PresetDetectionSource = d.Contains("gshade-presets", StringComparison.OrdinalIgnoreCase)
+                            ? "Detected GShade Custom Presets folder"
+                            : "Detected ReShade game/preset folder";
+                }
+            }
+        }
+
+        // Priority: folder that already contains Helesthetic master presets -> Custom presets -> reshade-presets -> base path
+        string? existingDir = CandidatePresetDirs.FirstOrDefault(d =>
+            Directory.Exists(d) && CorePresetFiles.Any(f => File.Exists(Path.Combine(d, f))));
+
+        DetectedPresetDir = existingDir
+                         ?? CandidatePresetDirs.FirstOrDefault(d => Directory.Exists(d) && d.Contains("gshade-presets", StringComparison.OrdinalIgnoreCase))
+                         ?? CandidatePresetDirs.FirstOrDefault(d => Directory.Exists(d) && d.Contains("reshade-presets", StringComparison.OrdinalIgnoreCase))
+                         ?? CandidatePresetDirs.FirstOrDefault(Directory.Exists)
+                         ?? CandidatePresetDirs.FirstOrDefault()
+                         ?? reshadeBasePath;
+
+        if (!string.IsNullOrEmpty(existingDir))
+            PresetDetectionSource = "Detected existing Helesthetic Master Preset folder";
+    }
+
+    public void RefreshPresetStatuses(string targetDir)
+    {
+        PresetStatuses.Clear();
+        foreach (string fileName in CorePresetFiles)
+        {
+            string src = Path.Combine(_bundledPresetDir, fileName);
+            if (!File.Exists(src)) continue;
+
+            string dst = string.IsNullOrWhiteSpace(targetDir) ? string.Empty : Path.Combine(targetDir, fileName);
+            PresetStatuses.Add(new ShaderFileStatus
+            {
+                FileName = fileName,
+                SourcePath = src,
+                TargetPath = dst,
+                State = ComputeFileState(fileName, src, dst),
+            });
+        }
     }
 
     public void DetectSearchPaths(string reshadeBasePath)
@@ -234,6 +347,67 @@ public sealed class ShaderInstaller
         if (IsManagedGShadePath(targetDir))
             return (0, 0, 0, 0, "Blocked: Do not install custom shaders into gshade-shaders. Select 'GShade Custom Shaders\\Shaders' or 'reshade-shaders\\Shaders' instead.");
 
+        RefreshStatuses(targetDir);
+        InstallFilesInternal(
+            targetDir,
+            Statuses,
+            forceOverwriteModified,
+            trackShaderBits: true,
+            () => RefreshStatuses(targetDir),
+            "Shaders",
+            "Click Reload ReShade to apply.",
+            out int installed,
+            out int updated,
+            out int skippedMod,
+            out int upToDate,
+            out string msg);
+
+        return (installed, updated, skippedMod, upToDate, msg);
+    }
+
+    public (int Installed, int Updated, int SkippedModified, int UpToDate, string Message) InstallOrUpdatePresets(
+        string presetDir, bool forceOverwriteModified)
+    {
+        if (string.IsNullOrWhiteSpace(presetDir))
+            return (0, 0, 0, 0, "Please enter a valid ReShade / GShade Preset destination folder first.");
+
+        if (IsManagedGShadePath(presetDir))
+            return (0, 0, 0, 0, "Blocked: Do not place presets inside gshade-shaders.");
+
+        RefreshPresetStatuses(presetDir);
+        InstallFilesInternal(
+            presetDir,
+            PresetStatuses,
+            forceOverwriteModified,
+            trackShaderBits: false,
+            () => RefreshPresetStatuses(presetDir),
+            "Base Presets",
+            "Select Helesthetic_Studio_Master_GPose.ini in ReShade/GShade — all 6 core shaders are pre-sorted!",
+            out int installed,
+            out int updated,
+            out int skippedMod,
+            out int upToDate,
+            out string msg);
+
+        return (installed, updated, skippedMod, upToDate, msg);
+    }
+
+    private void InstallFilesInternal(
+        string targetDir,
+        List<ShaderFileStatus> statuses,
+        bool forceOverwriteModified,
+        bool trackShaderBits,
+        Action refreshAction,
+        string itemLabel,
+        string nextHint,
+        out int installed,
+        out int updated,
+        out int skippedMod,
+        out int upToDate,
+        out string message)
+    {
+        installed = 0; updated = 0; skippedMod = 0; upToDate = 0;
+
         bool needElevation = false;
         try
         {
@@ -245,15 +419,14 @@ public sealed class ShaderInstaller
         }
         catch (Exception ex)
         {
-            return (0, 0, 0, 0, $"Cannot access destination folder: {ex.Message}");
+            message = $"Cannot access destination folder: {ex.Message}";
+            return;
         }
 
-        RefreshStatuses(targetDir);
-        int installed = 0, updated = 0, skippedMod = 0, upToDate = 0;
         uint modifiedMask = 0u;
         var pendingItems = new List<ShaderFileStatus>();
 
-        foreach (var item in Statuses)
+        foreach (var item in statuses)
         {
             if (item.State == ShaderInstallState.UpToDate)
                 upToDate++;
@@ -282,7 +455,7 @@ public sealed class ShaderInstaller
 
                         if (item.State == ShaderInstallState.Missing) installed++;
                         else updated++;
-                        modifiedMask |= GetCoreShaderBit(item.FileName);
+                        if (trackShaderBits) modifiedMask |= GetCoreShaderBit(item.FileName);
                     }
                     catch (UnauthorizedAccessException)
                     {
@@ -294,7 +467,8 @@ public sealed class ShaderInstaller
                     catch (Exception ex)
                     {
                         try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                        return (installed, updated, skippedMod, upToDate, $"Failed copying {item.FileName}: {ex.Message}");
+                        message = $"Failed copying {item.FileName}: {ex.Message}";
+                        return;
                     }
                 }
             }
@@ -302,7 +476,10 @@ public sealed class ShaderInstaller
             if (needElevation && pendingItems.Count > 0)
             {
                 if (!TryInstallElevated(targetDir, pendingItems, out string elevErr))
-                    return (installed, updated, skippedMod, upToDate, elevErr);
+                {
+                    message = elevErr;
+                    return;
+                }
 
                 foreach (var item in pendingItems)
                 {
@@ -313,23 +490,23 @@ public sealed class ShaderInstaller
                         _installedHashes[item.FileName] = dstHash;
                         if (item.State == ShaderInstallState.Missing) installed++;
                         else updated++;
-                        modifiedMask |= GetCoreShaderBit(item.FileName);
+                        if (trackShaderBits) modifiedMask |= GetCoreShaderBit(item.FileName);
                     }
                     else
                     {
-                        return (installed, updated, skippedMod, upToDate,
-                            $"Elevated copy could not verify {item.FileName} in '{targetDir}'. Click 'Open Bundled' and 'Open Target' to copy manually.");
+                        message = $"Elevated copy could not verify {item.FileName} in '{targetDir}'. Click 'Open Bundled' and 'Open Target' to copy manually.";
+                        return;
                     }
                 }
             }
         }
         finally
         {
-            if (modifiedMask != 0u)
+            if (trackShaderBits && modifiedMask != 0u)
                 LastModifiedCoreMask |= modifiedMask;
             if (installed > 0 || updated > 0)
                 SaveHashRecord();
-            RefreshStatuses(targetDir);
+            refreshAction();
         }
 
         var parts = new List<string>();
@@ -338,10 +515,9 @@ public sealed class ShaderInstaller
         if (upToDate > 0) parts.Add($"{upToDate} already current");
         if (skippedMod > 0) parts.Add($"{skippedMod} user-modified skipped");
 
-        string summary = parts.Count > 0
-            ? $"Shaders: {string.Join(", ", parts)}. Click Reload ReShade to apply."
-            : "No bundled shaders found to install.";
-        return (installed, updated, skippedMod, upToDate, summary);
+        message = parts.Count > 0
+            ? $"{itemLabel}: {string.Join(", ", parts)}. {nextHint}"
+            : $"No bundled {itemLabel.ToLowerInvariant()} found to install.";
     }
 
     private sealed class ElevatedCopyManifest
@@ -691,6 +867,47 @@ public sealed class ShaderInstaller
         }
         catch { }
         return results;
+    }
+
+    private static string? ParsePresetDirFromIni(string iniPath, string baseDir)
+    {
+        try
+        {
+            bool inGeneral = false;
+            foreach (string rawLine in File.ReadLines(iniPath))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith(';') || line.StartsWith('#'))
+                    continue;
+                if (line.StartsWith('[') && line.EndsWith(']'))
+                {
+                    inGeneral = line.Equals("[GENERAL]", StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+                if (!inGeneral) continue;
+
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = line[..eq].Trim();
+                if (!key.Equals("PresetPath", StringComparison.OrdinalIgnoreCase) &&
+                    !key.Equals("CurrentPresetPath", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string rawVal = Environment.ExpandEnvironmentVariables(line[(eq + 1)..].Trim().Trim('"')).Trim();
+                if (string.IsNullOrWhiteSpace(rawVal))
+                    continue;
+
+                string full = Path.IsPathRooted(rawVal)
+                    ? Path.GetFullPath(rawVal)
+                    : Path.GetFullPath(Path.Combine(baseDir, rawVal));
+
+                if (File.Exists(full) || full.EndsWith(".ini", StringComparison.OrdinalIgnoreCase))
+                    return Path.GetDirectoryName(full);
+                return full;
+            }
+        }
+        catch { }
+        return null;
     }
 
     private static string ComputeSha256(string path)

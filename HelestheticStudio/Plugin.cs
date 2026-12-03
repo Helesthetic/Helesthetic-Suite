@@ -1234,7 +1234,8 @@ public sealed class Plugin : IDalamudPlugin
             ImGui.TextColored(verCol, "v1.3.1 — Upright Vertical Previewer, Cleaner Hub Icons & Smoother Shader Setup");
             DrawWrappedBullet("Live Upright Vertical Previewer: Roll your GPose camera 90 degrees for portrait shots without tilting your head! Just toggle the new portrait frame icon beside Reset (Right-Click it to pick 9:16, 4:5, 1:1, Rule of Thirds, or side dimming). It reads your camera roll automatically and always stays invisible in your final screenshots.");
             DrawWrappedBullet("Cleaner Hub Quick Toggles: Replaced the cramped text pills under the Studio Hub cards with the same crisp vector icon buttons used inside the workspaces.");
-            DrawWrappedBullet("Works Smoothly in Program Files Too: If your FFXIV or ReShade shaders live inside a Windows-protected folder like Program Files (x86), clicking Install / Update Core Shaders now politely asks for Windows permission once instead of failing — plus a handy Open Bundled button and properly wrapped status messages.");
+            DrawWrappedBullet("1-Click Master Base Presets Included: Helesthetic_Studio_Master_GPose.ini and Gameplay.ini are now bundled inside the plugin with all 6 core shaders pre-sorted in the right ReShade order — no manual dragging required.");
+            DrawWrappedBullet("Works Smoothly in Program Files Too: If your FFXIV or ReShade shaders live inside a Windows-protected folder like Program Files (x86), clicking Install / Update Core Shaders or Base Presets now politely asks for Windows permission once instead of failing — plus Open Bundled buttons and properly wrapped status messages.");
 
             ImGui.Spacing();
             ImGui.Separator();
