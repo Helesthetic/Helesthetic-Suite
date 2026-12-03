@@ -1109,8 +1109,8 @@ public sealed class Plugin : IDalamudPlugin
             DrawWrappedBullet("/hstudio — Open this Hub (or return to your last workspace).");
             DrawWrappedBullet("/hlight — Jump straight to Lighting & GI.");
             DrawWrappedBullet("/hcolor (or /hgrade) — Jump straight to Camera, Lens & Color.");
-            DrawWrappedBullet("All 4 modules (Light, SSGI, DoF, Color) run live together! Switch workspaces anytime using the top bar.");
-            DrawWrappedBullet("If any shader shows amber (OFF) in the top status bar, simply click it for 1-Click Enable in ReShade.");
+            DrawWrappedBullet("All 5 modules (Light, SSGI, GodRays, DoF, Color) run live together! Switch workspaces anytime using the top bar.");
+            DrawWrappedBullet("If any shader shows amber (OFF) in the top status bar, simply click it for 1-Click Enable in ReShade. Use the circular Reload pill (or Shift+Click for Full Reload) to refresh shaders without opening the ReShade overlay.");
 
             ImGui.Spacing();
             ImGui.TextColored(hdrCol, "2. Lighting & GI Tips (GPose Studio)");
@@ -1118,6 +1118,7 @@ public sealed class Plugin : IDalamudPlugin
             DrawWrappedBullet("Moved your camera to the other side? Click the crosshair 'Align to Camera' icon to swing your whole rig to face the new angle.");
             DrawWrappedBullet("Photo Mode (Eye Icon): Click to hide all 3D light gizmos & wireframes cleanly right before taking your screenshot.");
             DrawWrappedBullet("SSGI & Darkroom: SSGI syncs live to your camera FOV & motion (zero ghosting) and automatically dims outdoor sky bounce when Darkroom is active.");
+            DrawWrappedBullet("Volumetric GodRays: Pick Directional Angle (Compass Dial for parallel shafts), Screen 2D Pad + Viewport Drag, 3D World Gizmo, or Link Studio Light.");
 
             ImGui.Spacing();
             ImGui.TextColored(hdrCol, "3. Camera, Lens DoF & Color Grading Tips");
@@ -1142,7 +1143,18 @@ public sealed class Plugin : IDalamudPlugin
 
         if (ImGui.BeginChild("HubPatchNotesChild", Vector2.Zero, true))
         {
-            ImGui.TextColored(verCol, "v1.2.0 — Zero-Step Embedded Bridge, Guided Shader Setup & Reliability/Security Hardening");
+            ImGui.TextColored(verCol, "v1.3.0 — Glass UI, Volumetric GodRays, Smart Fast Reload & Shader Versioning");
+            DrawWrappedBullet("Glass / Soft Accent UI Overhaul: Frosted dark glass chrome, unified status bar pills, crisp vector icon toggles, and responsive full-width slider overlays across all workspaces.");
+            DrawWrappedBullet("New Volumetric GodRays Module (Bridge Channel 5): Dual-mode Helesthetic_GodRays.fx (v1.2.0) with NaN-safe passthrough and 4 intuitive source modes — Directional Angle (Compass Dial for parallel shafts), Screen 2D Pad + Viewport Drag, 3D World ImGuizmo, and Link Studio Light (including Tube/Spline centers).");
+            DrawWrappedBullet("1-Click Smart Fast Reload (Bridge v1.3.2): Reload ReShade / GShade directly from the status bar or Settings without opening the ReShade overlay. Scoped per-effect reload preserves the shader cache for 100+ other shaders (< 1-2s); hold Shift+Click for a Full Reload.");
+            DrawWrappedBullet("Guided Shader Setup & GShade Safety: Displays live @version tags for all 5 core shaders, blocks accidental installs into GShade's managed gshade-shaders folder, prioritizes GShade Custom Shaders\\Shaders, and detects duplicate .fx files with 1-click folder links.");
+            DrawWrappedBullet("ReShade 6.0+ Compatibility: Built against ReShade Add-on API v10 (supports ReShade 6.0 through 6.7+ and GShade-on-ReShade-6).");
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            ImGui.TextColored(subCol, "v1.2.0 — Zero-Step Embedded Bridge, Guided Shader Setup & Reliability/Security Hardening");
             DrawWrappedBullet("Zero-Step Embedded ReShade Bridge: Automatically shadow-loads the bundled HelestheticStudioBridge.addon64 directly from the plugin folder — no manual copy to game\\ and no game restarts required on future updates (requires ReShade 6.0+ with full add-on support).");
             DrawWrappedBullet("Opt-In Guided Shader Setup (Settings): Automatically detects EffectSearchPaths from ReShade.ini, tracks SHA-256 hashes, uses atomic file replacement, and never overwrites user-modified shaders unless explicitly forced.");
             DrawWrappedBullet("Upgraded IPC v1.2.0 (Per-PID + Lock-Free Seqlock): Full multi-client FFXIV isolation, tear-free shared memory snapshots across all 4 channels + IES LUT, and strict GPU loop/float clamping inside the native bridge.");
