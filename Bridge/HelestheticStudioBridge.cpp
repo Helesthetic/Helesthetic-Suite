@@ -32,11 +32,11 @@
 
 using namespace reshade::api;
 
-extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.3.2";
+extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.3.3";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "v1.3.2 - Unified 5-Channel ReShade Bridge for Helesthetic Studio (Auto-Loaded Embedded Bridge + 20 Studio Lights, Plane/Tube/Ring/Spline/IES, ColorStudio, OpticsDOF, Live-FOV SSGI, 3D GodRays, Smart Fast Reload).";
+    "v1.3.3 - Unified 6-Channel ReShade Bridge for Helesthetic Studio (Auto-Loaded Embedded Bridge + 20 Studio Lights, ColorStudio, OpticsDOF, Live-FOV SSGI, 3D GodRays, Live-Rotated Vertical Previewer, Smart Fast Reload).";
 
-static constexpr uint32_t HS_BRIDGE_VERSION = 10302u; // v1.3.2
+static constexpr uint32_t HS_BRIDGE_VERSION = 10303u; // v1.3.3
 
 // Safe lifecycle state (outside Windows Loader Lock + atomic render-thread callback drain)
 static HMODULE           g_hModule = nullptr;
@@ -176,6 +176,17 @@ static constexpr const wchar_t *HGR_IPC_PREFIX    = L"Local\\HelestheticGodRaysI
 static constexpr uint32_t HGR_STATUS_MAGIC    = 0x48525331u; // 'HRS1'
 static constexpr uint32_t HGR_STATUS_VERSION  = 1u;
 static constexpr const wchar_t *HGR_STATUS_PREFIX = L"Local\\HelestheticGodRaysStatus_v1";
+
+// ============================================================================
+//  CHANNEL 6 — HELESTHETIC VERTICAL PREVIEWER (IPC v1 PID-SCOPED + STATUS v1)
+// ============================================================================
+static constexpr uint32_t HVP_IPC_MAGIC       = 0x48565031u; // 'HVP1'
+static constexpr uint32_t HVP_IPC_VERSION     = 1u;
+static constexpr const wchar_t *HVP_IPC_PREFIX    = L"Local\\HelestheticVertPrevIPC_v1";
+
+static constexpr uint32_t HVP_STATUS_MAGIC    = 0x48565331u; // 'HVS1'
+static constexpr uint32_t HVP_STATUS_VERSION  = 1u;
+static constexpr const wchar_t *HVP_STATUS_PREFIX = L"Local\\HelestheticVertPrevStatus_v1";
 
 #pragma pack(push, 4)
 
@@ -449,6 +460,33 @@ struct HGRBridgeStatusV1
     uint32_t reloadCompletedCount; // Increments inside OnReloadedEffects (v1.3.1+)
 };
 
+// --- Channel 6 Structs (Helesthetic Vertical Previewer IPC v1) ---
+struct HVPBridgeDataV1
+{
+    uint32_t magic;             // 'HVP1'
+    uint32_t version;           // 1
+    uint32_t sequence;
+    uint32_t active;            // 0 = Off/Passthrough, 1 = Active
+    uint32_t requestEnableSeq;  // 1-Click Auto-Enable Helesthetic_VerticalPreview
+    uint32_t pad0;
+
+    float    params0[4];        // targetAspect, offsetX, sideDimOpacity, borderOpacity
+    float    params1[4];        // guideOpacity, previewScale, 0, 0
+    int32_t  modesInt[4];       // rotMode (0=Crop,1=+90CW,2=-90CCW), guideMode, guideScope, 0
+};
+
+struct HVPBridgeStatusV1
+{
+    uint32_t magic;             // 'HVS1'
+    uint32_t version;           // 1
+    uint32_t bridgeHeartbeat;
+    uint32_t shaderState;       // 0 = Not Loaded, 1 = Loaded Disabled, 2 = Loaded & Enabled
+    uint32_t effectsEnabled;
+    uint32_t bridgeVersion;
+    uint32_t hasUniforms;
+    uint32_t pad;
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(HOBridgeDataV1) == 136, "HOBridgeDataV1 size mismatch");
@@ -657,6 +695,34 @@ struct GodRaysUniforms
 };
 
 static GodRaysUniforms g_ru;
+
+// ============================================================================
+//  GLOBAL STATE — CHANNEL 6 (VERTICAL PREVIEWER)
+// ============================================================================
+static HANDLE g_vShmHandle = nullptr;
+static const HVPBridgeDataV1 *g_vShmView = nullptr;
+static uint32_t g_vLastSeq = 0;
+static uint32_t g_vStaleFrames = 999;
+
+static HANDLE g_vStatusHandle = nullptr;
+static HVPBridgeStatusV1 *g_vStatusView = nullptr;
+static uint32_t g_vStatusHeartbeat = 0;
+static uint32_t g_vLastEnableReqSeq = 0;
+static bool     g_vHasInitEnableReq = false;
+
+struct VerticalPreviewUniforms
+{
+    effect_technique technique = { 0 };
+    effect_uniform_variable active   = { 0 };
+    effect_uniform_variable params0  = { 0 };
+    effect_uniform_variable params1  = { 0 };
+    effect_uniform_variable modesInt = { 0 };
+    bool resolved = false;
+};
+
+static VerticalPreviewUniforms g_vu;
+static HVPBridgeDataV1 g_lastVertPrevSnap = {};
+static bool            g_hasLastVertPrevSnap = false;
 
 // ============================================================================
 //  SHARED MEMORY HELPERS — CHANNEL 1 (STUDIO LIGHT)
@@ -1049,6 +1115,78 @@ static void CloseGodRaysStatusMemory()
 }
 
 // ============================================================================
+//  SHARED MEMORY HELPERS — CHANNEL 6 (VERTICAL PREVIEWER)
+// ============================================================================
+static bool TryOpenVertPrevSharedMemory()
+{
+    if (g_vShmView != nullptr)
+        return true;
+
+    wchar_t mapName[96];
+    MakePidMapName(mapName, HVP_IPC_PREFIX);
+    g_vShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName);
+    if (g_vShmHandle == nullptr)
+        return false;
+
+    g_vShmView = static_cast<const HVPBridgeDataV1 *>(
+        MapViewOfFile(g_vShmHandle, FILE_MAP_READ, 0, 0, sizeof(HVPBridgeDataV1)));
+
+    if (g_vShmView == nullptr)
+    {
+        CloseHandle(g_vShmHandle);
+        g_vShmHandle = nullptr;
+        return false;
+    }
+
+    reshade::log_message(reshade::log_level::info,
+        "HelestheticUnifiedBridge v1.3.3: Connected to Channel 6 (HelestheticVertPrev IPC v1).");
+    return true;
+}
+
+static void CloseVertPrevSharedMemory()
+{
+    if (g_vShmView != nullptr) { UnmapViewOfFile(g_vShmView); g_vShmView = nullptr; }
+    if (g_vShmHandle != nullptr) { CloseHandle(g_vShmHandle); g_vShmHandle = nullptr; }
+}
+
+static bool TryOpenVertPrevStatusMemory()
+{
+    if (g_vStatusView != nullptr)
+        return true;
+
+    wchar_t mapName[96];
+    MakePidMapName(mapName, HVP_STATUS_PREFIX);
+    g_vStatusHandle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HVPBridgeStatusV1), mapName);
+    if (g_vStatusHandle == nullptr)
+        return false;
+
+    g_vStatusView = static_cast<HVPBridgeStatusV1 *>(
+        MapViewOfFile(g_vStatusHandle, FILE_MAP_WRITE, 0, 0, sizeof(HVPBridgeStatusV1)));
+
+    if (g_vStatusView == nullptr)
+    {
+        CloseHandle(g_vStatusHandle);
+        g_vStatusHandle = nullptr;
+        return false;
+    }
+
+    std::memset(g_vStatusView, 0, sizeof(HVPBridgeStatusV1));
+    return true;
+}
+
+static void CloseVertPrevStatusMemory()
+{
+    if (g_vStatusView != nullptr)
+    {
+        std::memset(g_vStatusView, 0, sizeof(HVPBridgeStatusV1));
+        UnmapViewOfFile(g_vStatusView);
+        g_vStatusView = nullptr;
+    }
+    if (g_vStatusHandle != nullptr) { CloseHandle(g_vStatusHandle); g_vStatusHandle = nullptr; }
+}
+
+// ============================================================================
 //  UNIFORM RESOLUTION
 // ============================================================================
 static void ResolveStudioUniforms(effect_runtime *runtime)
@@ -1246,6 +1384,23 @@ static void ResolveGodRaysUniforms(effect_runtime *runtime)
     g_ru.resolved = true;
 }
 
+static void ResolveVertPrevUniforms(effect_runtime *runtime)
+{
+    constexpr const char *FX_NAME = "Helesthetic_VerticalPreview.fx";
+    constexpr const char *FX      = nullptr;
+
+    g_vu.technique = runtime->find_technique(FX_NAME, "Helesthetic_VerticalPreview");
+    if (g_vu.technique.handle == 0)
+        g_vu.technique = runtime->find_technique(FX, "Helesthetic_VerticalPreview");
+
+    g_vu.active   = runtime->find_uniform_variable(FX, "HVP_Active");
+    g_vu.params0  = runtime->find_uniform_variable(FX, "HVP_Params0");
+    g_vu.params1  = runtime->find_uniform_variable(FX, "HVP_Params1");
+    g_vu.modesInt = runtime->find_uniform_variable(FX, "HVP_ModesInt");
+
+    g_vu.resolved = true;
+}
+
 static effect_runtime *g_lastRuntime = nullptr;
 
 static void ResetUniformCachesForRuntime(effect_runtime *runtime)
@@ -1255,6 +1410,7 @@ static void ResetUniformCachesForRuntime(effect_runtime *runtime)
     g_ou = {};
     g_gu = {};
     g_ru = {};
+    g_vu = {};
     g_cCurveDirty = true;
     g_iesLastSeq = 0;
     g_lastRuntime = runtime;
@@ -1271,6 +1427,7 @@ static void OnReloadedEffects(effect_runtime *runtime)
     ResolveOpticsUniforms(runtime);
     ResolveSsgiUniforms(runtime);
     ResolveGodRaysUniforms(runtime);
+    ResolveVertPrevUniforms(runtime);
     g_reloadCompletedCount.fetch_add(1u, std::memory_order_acq_rel);
 }
 
@@ -1964,6 +2121,77 @@ static void UpdateGodRaysChannel(effect_runtime *runtime, uint32_t frameTick)
         0);
 }
 
+static void UpdateVertPrevChannel(effect_runtime *runtime, uint32_t frameTick)
+{
+    if (!g_vu.resolved || (g_vu.active.handle == 0 && (frameTick % 60u) == 56u))
+        ResolveVertPrevUniforms(runtime);
+
+    if (g_vu.active.handle == 0)
+        return;
+
+    if (g_vShmView == nullptr)
+    {
+        if ((frameTick % 60u) != 29u || !TryOpenVertPrevSharedMemory())
+        {
+            SetInt1(runtime, g_vu.active, 0);
+            return;
+        }
+    }
+
+    HVPBridgeDataV1 snap;
+    if (TryReadSeqlock(g_vShmView, snap))
+    {
+        g_lastVertPrevSnap = snap;
+        g_hasLastVertPrevSnap = true;
+    }
+    else if (g_hasLastVertPrevSnap)
+    {
+        snap = g_lastVertPrevSnap;
+    }
+    else
+    {
+        SetInt1(runtime, g_vu.active, 0);
+        return;
+    }
+
+    if (snap.magic != HVP_IPC_MAGIC || snap.version != HVP_IPC_VERSION)
+    {
+        SetInt1(runtime, g_vu.active, 0);
+        return;
+    }
+
+    if (snap.sequence != g_vLastSeq)
+    {
+        g_vLastSeq = snap.sequence;
+        g_vStaleFrames = 0;
+    }
+    else if (g_vStaleFrames < 1000)
+    {
+        ++g_vStaleFrames;
+    }
+
+    const int32_t vpActive = (g_vStaleFrames < 90 && snap.active == 1u) ? 1 : 0;
+    SetInt1(runtime, g_vu.active, vpActive);
+
+    if (vpActive != 1)
+        return;
+
+    SetFloat4(runtime, g_vu.params0,
+        SafeFloat(snap.params0[0], 0.0f, 3.0f, 0.0f),
+        SafeFloat(snap.params0[1], -1.0f, 1.0f, 0.0f),
+        SafeFloat(snap.params0[2], 0.0f, 1.0f, 0.35f),
+        SafeFloat(snap.params0[3], 0.0f, 1.0f, 0.65f));
+    SetFloat4(runtime, g_vu.params1,
+        SafeFloat(snap.params1[0], 0.0f, 1.0f, 0.45f),
+        SafeFloat(snap.params1[1], 0.45f, 1.0f, 1.0f),
+        0.0f, 0.0f);
+    SetInt4(runtime, g_vu.modesInt,
+        SafeInt(snap.modesInt[0], 0, 2),
+        SafeInt(snap.modesInt[1], 0, 6),
+        SafeInt(snap.modesInt[2], 0, 1),
+        0);
+}
+
 static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_view, resource_view)
 {
     CallbackGuard guard;
@@ -1980,6 +2208,7 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
     UpdateOpticsChannel(runtime, frameTick);
     UpdateSsgiChannel(runtime, frameTick);
     UpdateGodRaysChannel(runtime, frameTick);
+    UpdateVertPrevChannel(runtime, frameTick);
 }
 
 // ============================================================================
@@ -2006,6 +2235,8 @@ static void OnPresent(effect_runtime *runtime)
         ResolveSsgiUniforms(runtime);
     if (!g_ru.resolved || (g_ru.technique.handle == 0 && (presentTick % 60u) == 52u))
         ResolveGodRaysUniforms(runtime);
+    if (!g_vu.resolved || (g_vu.technique.handle == 0 && (presentTick % 60u) == 56u))
+        ResolveVertPrevUniforms(runtime);
 
     if (g_shmView == nullptr && (presentTick % 30u) == 1u)
         TryOpenSharedMemory();
@@ -2017,6 +2248,8 @@ static void OnPresent(effect_runtime *runtime)
         TryOpenSsgiSharedMemory();
     if (g_rShmView == nullptr && (presentTick % 30u) == 28u)
         TryOpenGodRaysSharedMemory();
+    if (g_vShmView == nullptr && (presentTick % 30u) == 29u)
+        TryOpenVertPrevSharedMemory();
 
     bool effectsOn = runtime->get_effects_state();
 
@@ -2253,29 +2486,31 @@ static void OnPresent(effect_runtime *runtime)
                 if (seqLow != 0u)
                 {
                     const bool forceFull = (rsnap.requestReloadSeq & 0x01000000u) != 0u;
-                    uint32_t targetMask = (rsnap.requestReloadSeq >> 16) & 0x1Fu;
+                    uint32_t targetMask = (rsnap.requestReloadSeq >> 16) & 0x3Fu;
                     if (targetMask == 0u)
-                        targetMask = 0x1Fu; // Default: all 5 Helesthetic core shaders
+                        targetMask = 0x3Fu; // Default: all 6 Helesthetic core shaders
 
-                    static constexpr const char *kCoreEffectNames[5] = {
+                    static constexpr const char *kCoreEffectNames[6] = {
                         "Helesthetic_StudioLight.fx",
                         "Helesthetic_ColorStudio.fx",
                         "Helesthetic_OpticsDOF.fx",
                         "Helesthetic_SSGI_Studio.fx",
                         "Helesthetic_GodRays.fx",
+                        "Helesthetic_VerticalPreview.fx",
                     };
-                    const bool coreLoaded[5] = {
+                    const bool coreLoaded[6] = {
                         g_u.technique.handle  != 0,
                         g_cu.technique.handle != 0,
                         g_ou.technique.handle != 0,
                         g_gu.technique.handle != 0,
                         g_ru.technique.handle != 0,
+                        g_vu.technique.handle != 0,
                     };
 
                     bool needFullReload = forceFull;
                     if (!needFullReload)
                     {
-                        for (int i = 0; i < 5; ++i)
+                        for (int i = 0; i < 6; ++i)
                         {
                             if ((targetMask & (1u << i)) != 0u && !coreLoaded[i])
                             {
@@ -2296,7 +2531,7 @@ static void OnPresent(effect_runtime *runtime)
                     else
                     {
                         // Smart Fast Reload: scoped per-effect preprocessor toggle preserves shader cache for all 100+ other shaders
-                        for (int i = 0; i < 5; ++i)
+                        for (int i = 0; i < 6; ++i)
                         {
                             if ((targetMask & (1u << i)) == 0u || !coreLoaded[i])
                                 continue;
@@ -2329,6 +2564,54 @@ static void OnPresent(effect_runtime *runtime)
         rst.hasUniforms          = (g_ru.active.handle != 0) ? 1u : 0u;
         rst.reloadCompletedCount = g_reloadCompletedCount.load(std::memory_order_acquire);
         std::memcpy(g_rStatusView, &rst, sizeof(HGRBridgeStatusV1));
+    }
+
+    // --- Channel 6 (Vertical Previewer) Status & 1-Click Auto-Enable ---
+    uint32_t vpShaderState = 0;
+    if (g_vu.technique.handle != 0)
+        vpShaderState = runtime->get_technique_state(g_vu.technique) ? 2u : 1u;
+
+    if (g_vShmView != nullptr)
+    {
+        HVPBridgeDataV1 vsnap;
+        if (TryReadSeqlock(g_vShmView, vsnap) && vsnap.magic == HVP_IPC_MAGIC && vsnap.version == HVP_IPC_VERSION)
+        {
+            if (!g_vHasInitEnableReq)
+            {
+                g_vHasInitEnableReq = true;
+                g_vLastEnableReqSeq = vsnap.requestEnableSeq;
+            }
+            else if (vsnap.requestEnableSeq != g_vLastEnableReqSeq)
+            {
+                g_vLastEnableReqSeq = vsnap.requestEnableSeq;
+                if (vsnap.requestEnableSeq != 0)
+                {
+                    if (!effectsOn) { runtime->set_effects_state(true); effectsOn = true; }
+                    if (g_vu.technique.handle != 0 && vpShaderState == 1u)
+                    {
+                        runtime->set_technique_state(g_vu.technique, true);
+                        vpShaderState = 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_vStatusView == nullptr && (presentTick % 30u) == 29u)
+        TryOpenVertPrevStatusMemory();
+
+    if (g_vStatusView != nullptr)
+    {
+        HVPBridgeStatusV1 vst;
+        vst.magic           = HVP_STATUS_MAGIC;
+        vst.version         = HVP_STATUS_VERSION;
+        vst.bridgeHeartbeat = ++g_vStatusHeartbeat;
+        vst.shaderState     = vpShaderState;
+        vst.effectsEnabled  = effectsOn ? 1u : 0u;
+        vst.bridgeVersion   = HS_BRIDGE_VERSION;
+        vst.hasUniforms     = (g_vu.active.handle != 0) ? 1u : 0u;
+        vst.pad             = 0u;
+        std::memcpy(g_vStatusView, &vst, sizeof(HVPBridgeStatusV1));
     }
 }
 
@@ -2392,6 +2675,8 @@ static int32_t InitBridgeInternal(HMODULE addonMod, HMODULE reshadeMod)
     TryOpenSsgiSharedMemory();
     TryOpenGodRaysStatusMemory();
     TryOpenGodRaysSharedMemory();
+    TryOpenVertPrevStatusMemory();
+    TryOpenVertPrevSharedMemory();
 
     g_active.store(true, std::memory_order_release);
     reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(OnReloadedEffects);
@@ -2430,11 +2715,13 @@ static void ShutdownBridgeInternal()
     g_hasLastOpticsSnap = false;
     g_hasLastSsgiSnap = false;
     g_hasLastGodRaysSnap = false;
+    g_hasLastVertPrevSnap = false;
     g_hasInitEnableReq = false;
     g_cHasInitEnableReq = false;
     g_oHasInitEnableReq = false;
     g_gHasInitEnableReq = false;
     g_rHasInitEnableReq = false;
+    g_vHasInitEnableReq = false;
     g_hasInitReloadReq = false;
 
     CloseSharedMemory();
@@ -2448,6 +2735,8 @@ static void ShutdownBridgeInternal()
     CloseSsgiStatusMemory();
     CloseGodRaysSharedMemory();
     CloseGodRaysStatusMemory();
+    CloseVertPrevSharedMemory();
+    CloseVertPrevStatusMemory();
 }
 
 // Explicit exports used by Helesthetic Studio Dalamud plugin (safe outside Loader Lock)

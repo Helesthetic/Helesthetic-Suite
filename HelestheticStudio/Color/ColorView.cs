@@ -101,9 +101,9 @@ public sealed class ColorView
         return StudioIconButtons.ToggleVisualState.Active;
     }
 
-    public void DrawWorkspace(Action drawUnifiedStatusBar, float effectiveFocalMm)
+    public void DrawWorkspace(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool, float effectiveFocalMm)
     {
-        DrawStickyHeader(drawUnifiedStatusBar, effectiveFocalMm);
+        DrawStickyHeader(drawUnifiedStatusBar, drawVerticalPreviewTool, effectiveFocalMm);
 
         int prevTab = _activeTab;
         _activeTab = StudioIconButtons.DrawStudioTabBar(_activeTab);
@@ -127,7 +127,7 @@ public sealed class ColorView
         ImGui.EndChild();
     }
 
-    private void DrawStickyHeader(Action drawUnifiedStatusBar, float effectiveFocalMm)
+    private void DrawStickyHeader(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool, float effectiveFocalMm)
     {
         Vector2 iconSize = new(40f, 34f);
         float rowStartY = ImGui.GetCursorPosY();
@@ -254,7 +254,12 @@ public sealed class ColorView
         }
 
         ImGui.SameLine(0, 8);
-        float resetX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - toolSize.X);
+        float rightGroupW = toolSize.X * 2f + 4f;
+        float vpX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - rightGroupW);
+        ImGui.SetCursorPos(new Vector2(vpX, row2Y));
+        drawVerticalPreviewTool(toolSize);
+
+        float resetX = vpX + toolSize.X + 4f;
         ImGui.SetCursorPos(new Vector2(resetX, row2Y));
         if (StudioIconButtons.DrawToolResetButton("##tb_reset", toolSize,
             "Reset All Color Grading & Optics to Neutral\n(Undoable via Undo button)"))

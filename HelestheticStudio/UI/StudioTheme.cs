@@ -470,6 +470,50 @@ public static class StudioTheme
         return clicked;
     }
 
+    /// <summary>
+    /// Compact frosted-glass vector portrait-frame pill button for Vertical Previewer (Left-click toggles, Right-click opens popup).
+    /// </summary>
+    public static bool DrawVerticalPreviewPillButton(string id, bool active, string tooltip, out bool rightClicked)
+    {
+        float h = MathF.Max(19f, ImGui.GetTextLineHeight() + 5f);
+        Vector2 size = new(h + 6f, h);
+        Vector2 origin = ImGui.GetCursorScreenPos();
+        Vector2 maxPos = origin + size;
+
+        bool clicked = ImGui.InvisibleButton(id, size);
+        bool hov = ImGui.IsItemHovered();
+        bool held = ImGui.IsItemActive();
+        rightClicked = hov && ImGui.IsMouseClicked(ImGuiMouseButton.Right);
+
+        Vector4 accent = active ? StatusGreen : new Vector4(0.68f, 0.74f, 0.84f, 1f);
+        float bgAlpha = held ? 0.30f : (hov ? 0.24f : (active ? 0.18f : 0.10f));
+        float rimAlpha = hov ? 0.80f : (active ? 0.62f : 0.35f);
+
+        var dl = ImGui.GetWindowDrawList();
+        dl.AddRectFilled(origin, maxPos, U32(accent.X, accent.Y, accent.Z, bgAlpha), h * 0.5f);
+        dl.AddRect(origin, maxPos, U32(accent.X, accent.Y, accent.Z, rimAlpha), h * 0.5f);
+
+        // Crisp 9:16 portrait frame icon with subtle rule-of-thirds cross
+        Vector2 c = (origin + maxPos) * 0.5f;
+        float fw = h * 0.36f;
+        float fh = h * 0.58f;
+        Vector2 fMin = new(c.X - fw * 0.5f, c.Y - fh * 0.5f);
+        Vector2 fMax = new(c.X + fw * 0.5f, c.Y + fh * 0.5f);
+        uint col = U32(accent.X, accent.Y, accent.Z, active ? 1f : 0.80f);
+        dl.AddRect(fMin, fMax, col, 1.5f, ImDrawFlags.None, 1.35f);
+        if (active)
+            dl.AddRectFilled(fMin + new Vector2(1.5f, 1.5f), fMax - new Vector2(1.5f, 1.5f), U32(accent.X, accent.Y, accent.Z, 0.25f), 0.5f);
+
+        if (hov && !string.IsNullOrEmpty(tooltip))
+        {
+            ImGui.BeginTooltip();
+            ImGui.TextUnformatted(tooltip);
+            ImGui.EndTooltip();
+        }
+
+        return clicked;
+    }
+
     private static uint U32(float r, float g, float b, float a) =>
         ImGui.ColorConvertFloat4ToU32(new Vector4(r, g, b, a));
 }

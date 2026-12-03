@@ -45,6 +45,7 @@ public sealed class SettingsView
         SharedCameraTracker cam,
         EmbeddedBridgeLoader bridgeLoader,
         ShaderInstaller shaderInstaller,
+        VerticalPreviewerOverlay verticalPreviewer,
         uint bridgeVersion,
         ShaderConnectionStatus lightStatus,
         ColorConnectionStatus colorStatus,
@@ -52,6 +53,8 @@ public sealed class SettingsView
         ShaderConnectionStatus ssgiStatus,
         ShaderConnectionStatus godRaysStatus,
         bool godRaysHasUniforms,
+        ShaderConnectionStatus vertPrevStatus,
+        Action enableVertPrevShader,
         string[] sceneFiles,
         string configRoot,
         string scenePresetDir,
@@ -291,8 +294,31 @@ public sealed class SettingsView
                 ImGui.SameLine(0, 6);
                 if (ImGui.Button("Open Target"))
                     OpenFolder(_shaderTargetDir, createIfMissing: false);
+                ImGui.SameLine(0, 6);
+                if (ImGui.Button("Open Bundled"))
+                    OpenFolder(shaderInstaller.BundledDir, createIfMissing: false);
             }
 
+            ImGui.Unindent(6f);
+            ImGui.Spacing();
+        }
+
+        // ====================================================================
+        //  0.5. VERTICAL PREVIEWER & COMPOSITION GUIDE
+        // ====================================================================
+        if (StudioTheme.GlassCollapsingHeader("Vertical Previewer & Composition Guide", hdrMint, ImGuiTreeNodeFlags.None))
+        {
+            ImGui.Indent(6f);
+            verticalPreviewer.DrawControls(
+                cfg,
+                saveConfig,
+                bridgeLoader.ReShadeBasePath,
+                cam,
+                vertPrevStatus,
+                bridgeVersion,
+                enableVertPrevShader,
+                () => { },
+                compact: false);
             ImGui.Unindent(6f);
             ImGui.Spacing();
         }
@@ -599,7 +625,7 @@ public sealed class SettingsView
         {
             ImGui.Spacing();
             ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.45f, 0.88f, 1f, 1f));
-            ImGui.TextUnformatted(_toast);
+            ImGui.TextWrapped(_toast);
             ImGui.PopStyleColor();
         }
 

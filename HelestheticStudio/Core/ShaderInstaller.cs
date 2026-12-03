@@ -1,4 +1,7 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 
@@ -36,6 +39,7 @@ public sealed class ShaderInstaller
         "Helesthetic_OpticsDOF.fx",
         "Helesthetic_SSGI_Studio.fx",
         "Helesthetic_GodRays.fx",
+        "Helesthetic_VerticalPreview.fx",
     ];
 
     private static readonly Dictionary<string, string[]> KnownOfficialBaselineHashes = new(StringComparer.OrdinalIgnoreCase)
@@ -79,6 +83,7 @@ public sealed class ShaderInstaller
     public List<string> MisplacedGShadeDirs { get; } = [];
     public List<string> DuplicateShaderWarnings { get; } = [];
     public List<string> DuplicateExtraDirs { get; } = [];
+    public string BundledDir => _bundledDir;
     public bool HasBundledShaders => Directory.Exists(_bundledDir) && CoreShaderFiles.Any(f => File.Exists(Path.Combine(_bundledDir, f)));
     public bool AnyMissingOrOutdated => Statuses.Any(s => s.State is ShaderInstallState.Missing or ShaderInstallState.UpdateAvailable);
     public bool HasDuplicateOrMisplaced => MisplacedGShadeDirs.Count > 0 || DuplicateShaderWarnings.Count > 0;
@@ -229,9 +234,14 @@ public sealed class ShaderInstaller
         if (IsManagedGShadePath(targetDir))
             return (0, 0, 0, 0, "Blocked: Do not install custom shaders into gshade-shaders. Select 'GShade Custom Shaders\\Shaders' or 'reshade-shaders\\Shaders' instead.");
 
+        bool needElevation = false;
         try
         {
             Directory.CreateDirectory(targetDir);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            needElevation = true;
         }
         catch (Exception ex)
         {
@@ -241,40 +251,75 @@ public sealed class ShaderInstaller
         RefreshStatuses(targetDir);
         int installed = 0, updated = 0, skippedMod = 0, upToDate = 0;
         uint modifiedMask = 0u;
+        var pendingItems = new List<ShaderFileStatus>();
+
+        foreach (var item in Statuses)
+        {
+            if (item.State == ShaderInstallState.UpToDate)
+                upToDate++;
+            else if (item.State == ShaderInstallState.UserModified && !forceOverwriteModified)
+                skippedMod++;
+            else
+                pendingItems.Add(item);
+        }
 
         try
         {
-            foreach (var item in Statuses)
+            if (pendingItems.Count > 0 && !needElevation)
             {
-                if (item.State == ShaderInstallState.UpToDate)
+                for (int i = 0; i < pendingItems.Count; i++)
                 {
-                    upToDate++;
-                    continue;
-                }
-                if (item.State == ShaderInstallState.UserModified && !forceOverwriteModified)
-                {
-                    skippedMod++;
-                    continue;
-                }
+                    var item = pendingItems[i];
+                    string tmpPath = $"{item.TargetPath}.hstmp.{Guid.NewGuid():N}";
+                    try
+                    {
+                        File.Copy(item.SourcePath, tmpPath, overwrite: true);
+                        string newHash = ComputeSha256(tmpPath);
+                        File.Move(tmpPath, item.TargetPath, overwrite: true);
 
-                string tmpPath = $"{item.TargetPath}.hstmp.{Guid.NewGuid():N}";
-                try
-                {
-                    File.Copy(item.SourcePath, tmpPath, overwrite: true);
-                    string newHash = ComputeSha256(tmpPath);
-                    File.Move(tmpPath, item.TargetPath, overwrite: true);
+                        if (!string.IsNullOrEmpty(newHash))
+                            _installedHashes[item.FileName] = newHash;
 
-                    if (!string.IsNullOrEmpty(newHash))
-                        _installedHashes[item.FileName] = newHash;
-
-                    if (item.State == ShaderInstallState.Missing) installed++;
-                    else updated++;
-                    modifiedMask |= GetCoreShaderBit(item.FileName);
+                        if (item.State == ShaderInstallState.Missing) installed++;
+                        else updated++;
+                        modifiedMask |= GetCoreShaderBit(item.FileName);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                        needElevation = true;
+                        pendingItems = pendingItems.GetRange(i, pendingItems.Count - i);
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                        return (installed, updated, skippedMod, upToDate, $"Failed copying {item.FileName}: {ex.Message}");
+                    }
                 }
-                catch (Exception ex)
+            }
+
+            if (needElevation && pendingItems.Count > 0)
+            {
+                if (!TryInstallElevated(targetDir, pendingItems, out string elevErr))
+                    return (installed, updated, skippedMod, upToDate, elevErr);
+
+                foreach (var item in pendingItems)
                 {
-                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                    return (installed, updated, skippedMod, upToDate, $"Failed copying {item.FileName}: {ex.Message}");
+                    string srcHash = ComputeSha256(item.SourcePath);
+                    string dstHash = File.Exists(item.TargetPath) ? ComputeSha256(item.TargetPath) : string.Empty;
+                    if (!string.IsNullOrEmpty(srcHash) && string.Equals(srcHash, dstHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _installedHashes[item.FileName] = dstHash;
+                        if (item.State == ShaderInstallState.Missing) installed++;
+                        else updated++;
+                        modifiedMask |= GetCoreShaderBit(item.FileName);
+                    }
+                    else
+                    {
+                        return (installed, updated, skippedMod, upToDate,
+                            $"Elevated copy could not verify {item.FileName} in '{targetDir}'. Click 'Open Bundled' and 'Open Target' to copy manually.");
+                    }
                 }
             }
         }
@@ -297,6 +342,111 @@ public sealed class ShaderInstaller
             ? $"Shaders: {string.Join(", ", parts)}. Click Reload ReShade to apply."
             : "No bundled shaders found to install.";
         return (installed, updated, skippedMod, upToDate, summary);
+    }
+
+    private sealed class ElevatedCopyManifest
+    {
+        public string TargetDir { get; set; } = string.Empty;
+        public List<ElevatedCopyEntry> Files { get; set; } = [];
+    }
+
+    private sealed class ElevatedCopyEntry
+    {
+        public string Source { get; set; } = string.Empty;
+        public string Destination { get; set; } = string.Empty;
+    }
+
+    private static bool TryInstallElevated(string targetDir, List<ShaderFileStatus> items, out string errorMessage)
+    {
+        errorMessage = string.Empty;
+        string workDir = Path.Combine(Path.GetTempPath(), $"hs_uac_{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(workDir);
+            string manifestPath = Path.Combine(workDir, "manifest.json");
+            string scriptPath   = Path.Combine(workDir, "copy_shaders.ps1");
+
+            var manifest = new ElevatedCopyManifest { TargetDir = targetDir };
+            foreach (var item in items)
+            {
+                if (!File.Exists(item.SourcePath) || string.IsNullOrWhiteSpace(item.TargetPath))
+                    continue;
+                manifest.Files.Add(new ElevatedCopyEntry
+                {
+                    Source = item.SourcePath,
+                    Destination = item.TargetPath,
+                });
+            }
+
+            File.WriteAllText(manifestPath, JsonConvert.SerializeObject(manifest), new UTF8Encoding(false));
+
+            string script = """
+                param([Parameter(Mandatory=$true)][string]$ManifestPath)
+                $ErrorActionPreference = 'Stop'
+                $m = [System.IO.File]::ReadAllText($ManifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if (-not [string]::IsNullOrWhiteSpace($m.TargetDir)) {
+                    [System.IO.Directory]::CreateDirectory($m.TargetDir) | Out-Null
+                }
+                foreach ($f in $m.Files) {
+                    $tmp = "$($f.Destination).hstmp.$([System.Guid]::NewGuid().ToString('N'))"
+                    [System.IO.File]::Copy($f.Source, $tmp, $true)
+                    [System.IO.File]::Move($tmp, $f.Destination, $true)
+                }
+                """;
+            File.WriteAllText(scriptPath, script, new UTF8Encoding(false));
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden,
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-ExecutionPolicy");
+            psi.ArgumentList.Add("Bypass");
+            psi.ArgumentList.Add("-File");
+            psi.ArgumentList.Add(scriptPath);
+            psi.ArgumentList.Add("-ManifestPath");
+            psi.ArgumentList.Add(manifestPath);
+
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                errorMessage = "Could not start elevated helper to write into protected folder.";
+                return false;
+            }
+
+            if (!proc.WaitForExit(30000))
+            {
+                try { proc.Kill(); } catch { }
+                errorMessage = "Administrator copy timed out. Use 'Open Bundled' and 'Open Target' to copy manually.";
+                return false;
+            }
+
+            if (proc.ExitCode != 0)
+            {
+                errorMessage = $"Administrator copy failed (exit {proc.ExitCode}). Use 'Open Bundled' and 'Open Target' to copy manually.";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // ERROR_CANCELLED (User clicked No on UAC)
+        {
+            errorMessage = "Administrator permission was cancelled. This folder is protected by Windows — click 'Open Bundled' & 'Open Target' to copy the .fx files manually.";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            errorMessage = $"Failed elevated copy into protected folder: {ex.Message}";
+            return false;
+        }
+        finally
+        {
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, recursive: true); } catch { }
+        }
     }
 
     public static string TryReadShaderVersion(string? filePath)

@@ -48,6 +48,27 @@ public sealed class StudioConfig : IPluginConfiguration
     public bool SavedDofEnabled { get; set; } = false;
     public bool SavedDofGposeOnly { get; set; } = true;
 
+    // --- 5. Vertical Previewer & Composition Guide ---
+    public bool VerticalPreviewEnabled { get; set; } = false;
+    public bool VerticalPreviewGposeOnly { get; set; } = true;
+    public int VerticalPreviewRotationMode { get; set; } = 0; // 0=Auto (Camera Roll), 1=+90 CW, 2=-90 CCW, 3=0 Crop Only
+    public int VerticalPreviewAspectMode { get; set; } = 0;   // 0=Full Rotated / 9:16, 1=4:5, 2=2:3, 3=3:4, 4=1:1, 5=21:9, 6=Custom
+    public float VerticalPreviewCustomAspect { get; set; } = 0.5625f;
+    public float VerticalPreviewScale { get; set; } = 1.00f;  // 0.45 .. 1.00
+    public float VerticalPreviewMaskOpacity { get; set; } = 0.35f; // Side dimming opacity (0 = GShade clear sides, 1 = solid black)
+    public float VerticalPreviewBorderOpacity { get; set; } = 0.65f;
+    public float VerticalPreviewOffsetX { get; set; } = 0.0f; // -1.0 .. +1.0
+    public int VerticalPreviewGuideMode { get; set; } = 1;    // 0=None, 1=Rule of Thirds, 2=Golden Ratio, 3=Center Cross, 4=Diagonals, 5=Thirds+Center, 6=Safe Zone
+    public int VerticalPreviewGuideScope { get; set; } = 1;   // 0=Inside Frame Only, 1=Full Screen Width (GShade Style)
+    public float VerticalPreviewGuideOpacity { get; set; } = 0.45f;
+    public bool VerticalPreviewAutoHideOnScreenshot { get; set; } = true;
+    public int VerticalPreviewHideDurationMs { get; set; } = 800;
+    public bool VerticalPreviewUseCustomKey { get; set; } = false;
+    public int VerticalPreviewKeyVk { get; set; } = 0x6B; // VK_ADD (Numpad +)
+    public bool VerticalPreviewKeyShift { get; set; } = true;
+    public bool VerticalPreviewKeyCtrl { get; set; } = false;
+    public bool VerticalPreviewKeyAlt { get; set; } = false;
+
     public void ResetToDefaults()
     {
         AutoOpenInGpose = false;
@@ -71,5 +92,25 @@ public sealed class StudioConfig : IPluginConfiguration
         DefaultSpawnAnchorMode = 0;
         DefaultAutoSyncLens = false;
         AutoEnableShadersOnToggle = false;
+
+        VerticalPreviewEnabled = false;
+        VerticalPreviewGposeOnly = true;
+        VerticalPreviewRotationMode = 0;
+        VerticalPreviewAspectMode = 0;
+        VerticalPreviewCustomAspect = 0.5625f;
+        VerticalPreviewScale = 1.00f;
+        VerticalPreviewMaskOpacity = 0.35f;
+        VerticalPreviewBorderOpacity = 0.65f;
+        VerticalPreviewOffsetX = 0.0f;
+        VerticalPreviewGuideMode = 1;
+        VerticalPreviewGuideScope = 1;
+        VerticalPreviewGuideOpacity = 0.45f;
+        VerticalPreviewAutoHideOnScreenshot = true;
+        VerticalPreviewHideDurationMs = 800;
+        VerticalPreviewUseCustomKey = false;
+        VerticalPreviewKeyVk = 0x6B;
+        VerticalPreviewKeyShift = true;
+        VerticalPreviewKeyCtrl = false;
+        VerticalPreviewKeyAlt = false;
     }
 }

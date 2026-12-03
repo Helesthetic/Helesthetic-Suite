@@ -801,6 +801,34 @@ public static class StudioIconButtons
         return clicked;
     }
 
+    public static bool DrawToolVerticalPreviewButton(string id, bool active, Vector2 size, string tooltip, out bool rightClicked)
+    {
+        var accent = new Vector4(0.32f, 0.92f, 0.68f, 1f);
+        bool clicked = DrawToolButtonBase(id, size, active, true, false, accent, tooltip, out var c, out uint col, out bool hovered);
+        rightClicked = hovered && ImGui.IsMouseClicked(ImGuiMouseButton.Right);
+        var dl = ImGui.GetWindowDrawList();
+
+        // Crisp 9:16 portrait frame with subtle rule-of-thirds grid
+        float fw = 9.0f;
+        float fh = 14.0f;
+        Vector2 bMin = new(c.X - fw * 0.5f, c.Y - fh * 0.5f);
+        Vector2 bMax = new(c.X + fw * 0.5f, c.Y + fh * 0.5f);
+
+        if (active)
+            dl.AddRectFilled(bMin, bMax, U32(accent.X, accent.Y, accent.Z, 0.24f), 1.5f);
+
+        dl.AddRect(bMin, bMax, col, 1.5f, ImDrawFlags.None, 1.45f);
+
+        // Subtle inner thirds tick lines
+        uint gridCol = active ? U32(accent.X, accent.Y, accent.Z, 0.70f) : U32(0.85f, 0.88f, 0.94f, 0.42f);
+        dl.AddLine(new Vector2(bMin.X + fw / 3f, bMin.Y + 1.5f), new Vector2(bMin.X + fw / 3f, bMax.Y - 1.5f), gridCol, 0.9f);
+        dl.AddLine(new Vector2(bMin.X + fw * 2f / 3f, bMin.Y + 1.5f), new Vector2(bMin.X + fw * 2f / 3f, bMax.Y - 1.5f), gridCol, 0.9f);
+        dl.AddLine(new Vector2(bMin.X + 1.5f, bMin.Y + fh / 3f), new Vector2(bMax.X - 1.5f, bMin.Y + fh / 3f), gridCol, 0.9f);
+        dl.AddLine(new Vector2(bMin.X + 1.5f, bMin.Y + fh * 2f / 3f), new Vector2(bMax.X - 1.5f, bMin.Y + fh * 2f / 3f), gridCol, 0.9f);
+
+        return clicked;
+    }
+
     // ========================================================================
     //  STUDIO v2.0 — PERSISTENT WORKSPACE SWITCHER (HUB | LIGHTING | COLOR | SETTINGS)
     // ========================================================================

@@ -150,10 +150,11 @@ public sealed class LightingView
 
     public void DrawWorkspace(
         Action drawUnifiedStatusBar,
+        Action<Vector2> drawVerticalPreviewTool,
         ShaderConnectionStatus godRaysStatus = ShaderConnectionStatus.ShaderEnabled,
         bool godRaysHasUniforms = true)
     {
-        DrawStickyHeader(drawUnifiedStatusBar);
+        DrawStickyHeader(drawUnifiedStatusBar, drawVerticalPreviewTool);
 
         int prevTab = _activeTab;
         _activeTab = StudioIconButtons.DrawLightingTabBar(_activeTab);
@@ -177,7 +178,7 @@ public sealed class LightingView
         ImGui.EndChild();
     }
 
-    private void DrawStickyHeader(Action drawUnifiedStatusBar)
+    private void DrawStickyHeader(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool)
     {
         Vector2 iconSize = new(40f, 34f);
         float rowStartY = ImGui.GetCursorPosY();
@@ -272,9 +273,14 @@ public sealed class LightingView
             "Align Existing Rig to Active Camera PoV\nRotates & re-centers your lights to face the current camera (ideal after switching to Ktisis Camera #2!)."))
             AlignExistingRigToLiveCamera();
 
-        // Far-right isolated Reset Lighting, SSGI & GodRays button (undoable)
+        // Far-right: Vertical Previewer + Reset Lighting, SSGI & GodRays button (undoable)
         ImGui.SameLine(0, 8);
-        float resetX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - toolSize.X);
+        float rightGroupW = toolSize.X * 2f + 4f;
+        float vpX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - rightGroupW);
+        ImGui.SetCursorPos(new Vector2(vpX, row2Y));
+        drawVerticalPreviewTool(toolSize);
+
+        float resetX = vpX + toolSize.X + 4f;
         ImGui.SetCursorPos(new Vector2(resetX, row2Y));
         if (StudioIconButtons.DrawToolResetButton("##ltb_reset", toolSize,
             "Reset Lighting Material, Shadows, SSGI & GodRays to Defaults\n(Undoable via Undo button)"))
