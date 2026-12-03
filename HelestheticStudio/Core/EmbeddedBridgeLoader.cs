@@ -87,11 +87,11 @@ public sealed class EmbeddedBridgeLoader : IDisposable
             catch { }
 
             State = BridgeHostState.UsingLegacyManualBridge;
-            if (legacyVer < 10200u)
+            if (legacyVer < 10300u)
             {
                 DetailMessage = string.IsNullOrEmpty(LegacyManualBridgePath)
-                    ? "Incompatible legacy manual HelestheticStudioBridge.addon64 (< v1.2.0) detected. Close FFXIV and delete it from game\\ so the embedded v1.2.0 bridge can auto-load."
-                    : $"Incompatible legacy manual bridge (< v1.2.0) at {LegacyManualBridgePath}. Close FFXIV and delete it to switch to the auto-updating embedded v1.2.0 bridge.";
+                    ? "Incompatible legacy manual HelestheticStudioBridge.addon64 (< v1.3.0, lacks Channel 5 GodRays). Close FFXIV and delete it from game\\ so the embedded v1.3.0 bridge can auto-load."
+                    : $"Incompatible legacy manual bridge (< v1.3.0, lacks Channel 5 GodRays) at {LegacyManualBridgePath}. Close FFXIV and delete it to switch to the auto-updating embedded v1.3.0 bridge.";
             }
             else
             {

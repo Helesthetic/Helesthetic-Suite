@@ -283,23 +283,19 @@ public static class StudioIconButtons
             bool isAct = (activeTab == i);
             bool hov   = ImGui.IsItemHovered();
 
-            // Tab background pill
-            Vector4 bg = isAct
-                ? new Vector4(0.19f, 0.20f, 0.24f, 1.0f)
-                : (hov ? new Vector4(0.16f, 0.17f, 0.20f, 1.0f) : new Vector4(0.11f, 0.11f, 0.13f, 0.95f));
-            Vector4 border = isAct
-                ? new Vector4(accents[i].X, accents[i].Y, accents[i].Z, 0.55f)
-                : new Vector4(0.28f, 0.29f, 0.34f, hov ? 0.85f : 0.45f);
-
-            dl.AddRectFilled(origin, maxPos, ImGui.ColorConvertFloat4ToU32(bg), 5f);
-            dl.AddRect(origin, maxPos, ImGui.ColorConvertFloat4ToU32(border), 5f, ImDrawFlags.None, 1f);
+            // Frosted-glass tab background pill
+            StudioTheme.DrawGlassCardBackground(dl, origin, maxPos, accents[i], 6f, isAct, hov);
 
             // Active glowing bottom accent bar
             if (isAct)
             {
                 dl.AddRectFilled(
-                    new Vector2(origin.X + 4f, maxPos.Y - 2.6f),
+                    new Vector2(origin.X + 4f, maxPos.Y - 3.6f),
                     new Vector2(maxPos.X - 4f, maxPos.Y),
+                    ImGui.ColorConvertFloat4ToU32(new Vector4(accents[i].X, accents[i].Y, accents[i].Z, 0.28f)), 2f);
+                dl.AddRectFilled(
+                    new Vector2(origin.X + 5f, maxPos.Y - 2.6f),
+                    new Vector2(maxPos.X - 5f, maxPos.Y),
                     ImGui.ColorConvertFloat4ToU32(accents[i]), 1.5f);
             }
 
@@ -854,19 +850,16 @@ public static class StudioIconButtons
 
         bool clicked = ImGui.InvisibleButton(id, size);
         bool hov = ImGui.IsItemHovered();
+        bool held = ImGui.IsItemActive();
 
-        Vector4 bg = active
-            ? new Vector4(0.20f, 0.21f, 0.26f, 1.0f)
-            : (hov ? new Vector4(0.16f, 0.17f, 0.21f, 1.0f) : new Vector4(0.11f, 0.11f, 0.14f, 0.96f));
-        Vector4 border = active
-            ? new Vector4(accent.X, accent.Y, accent.Z, 0.75f)
-            : new Vector4(0.30f, 0.31f, 0.36f, hov ? 0.85f : 0.48f);
-
-        dl.AddRectFilled(origin, maxPos, ImGui.ColorConvertFloat4ToU32(bg), 5f);
-        dl.AddRect(origin, maxPos, ImGui.ColorConvertFloat4ToU32(border), 5f, ImDrawFlags.None, active ? 1.3f : 1.0f);
+        StudioTheme.DrawGlassCardBackground(dl, origin, maxPos, accent, 6f, active, hov, held);
 
         if (active)
         {
+            dl.AddRectFilled(
+                new Vector2(origin.X + 3f, maxPos.Y - 3.4f),
+                new Vector2(maxPos.X - 3f, maxPos.Y),
+                ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, 0.28f)), 2f);
             dl.AddRectFilled(
                 new Vector2(origin.X + 4f, maxPos.Y - 2.4f),
                 new Vector2(maxPos.X - 4f, maxPos.Y),
@@ -902,19 +895,16 @@ public static class StudioIconButtons
 
         bool clicked = ImGui.InvisibleButton(id, size);
         bool hov = ImGui.IsItemHovered();
+        bool held = ImGui.IsItemActive();
 
-        Vector4 bg = active
-            ? new Vector4(0.20f, 0.21f, 0.26f, 1.0f)
-            : (hov ? new Vector4(0.16f, 0.17f, 0.21f, 1.0f) : new Vector4(0.11f, 0.11f, 0.14f, 0.96f));
-        Vector4 border = active
-            ? new Vector4(accent.X, accent.Y, accent.Z, 0.75f)
-            : new Vector4(0.30f, 0.31f, 0.36f, hov ? 0.85f : 0.48f);
-
-        dl.AddRectFilled(origin, maxPos, ImGui.ColorConvertFloat4ToU32(bg), 5f);
-        dl.AddRect(origin, maxPos, ImGui.ColorConvertFloat4ToU32(border), 5f, ImDrawFlags.None, active ? 1.3f : 1.0f);
+        StudioTheme.DrawGlassCardBackground(dl, origin, maxPos, accent, 6f, active, hov, held);
 
         if (active)
         {
+            dl.AddRectFilled(
+                new Vector2(origin.X + 4f, maxPos.Y - 3.4f),
+                new Vector2(maxPos.X - 4f, maxPos.Y),
+                ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, 0.28f)), 2f);
             dl.AddRectFilled(
                 new Vector2(origin.X + 5f, maxPos.Y - 2.4f),
                 new Vector2(maxPos.X - 5f, maxPos.Y),
@@ -990,23 +980,13 @@ public static class StudioIconButtons
 
         var dl = ImGui.GetWindowDrawList();
 
-        Vector4 bg = hov
-            ? new Vector4(0.16f, 0.17f, 0.22f, 1.0f)
-            : new Vector4(0.11f, 0.12f, 0.15f, 0.98f);
-        if (held) bg = new Vector4(bg.X * 0.88f, bg.Y * 0.88f, bg.Z * 0.88f, 1.0f);
+        StudioTheme.DrawGlassCardBackground(dl, origin, maxPos, accent, 9f, anyLive || hov, hov, held);
 
-        Vector4 border = hov
-            ? new Vector4(accent.X, accent.Y, accent.Z, 0.95f)
-            : (anyLive ? new Vector4(accent.X, accent.Y, accent.Z, 0.45f) : new Vector4(0.28f, 0.30f, 0.36f, 0.65f));
-
-        dl.AddRectFilled(origin, maxPos, ImGui.ColorConvertFloat4ToU32(bg), 8f);
-        dl.AddRect(origin, maxPos, ImGui.ColorConvertFloat4ToU32(border), 8f, ImDrawFlags.None, hov ? 1.8f : 1.2f);
-
-        // Top glowing accent strip
+        // Top glowing accent strip + soft outer aura
         dl.AddRectFilled(
-            new Vector2(origin.X + 10f, origin.Y),
-            new Vector2(maxPos.X - 10f, origin.Y + 3.0f),
-            ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, hov ? 1.0f : 0.65f)), 2f);
+            new Vector2(origin.X + 12f, origin.Y + 0.5f),
+            new Vector2(maxPos.X - 12f, origin.Y + 3.2f),
+            ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, hov ? 1.0f : (anyLive ? 0.82f : 0.52f))), 2f);
 
         // Top-right LIVE badge dot
         if (anyLive)
@@ -1016,9 +996,10 @@ public static class StudioIconButtons
             dl.AddCircleFilled(dPos, 3.0f, U32(0.25f, 0.95f, 0.55f, 1.00f), 16);
         }
 
-        // Hero Vector Emblem centered in upper portion
+        // Hero Vector Emblem centered in upper portion with soft radial glass halo
         Vector2 ec = new(origin.X + size.X * 0.5f, origin.Y + 48f);
-        dl.AddCircleFilled(ec, 28f, ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, hov ? 0.14f : 0.08f)), 32);
+        dl.AddCircleFilled(ec, 34f, ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, hov ? 0.09f : 0.045f)), 32);
+        dl.AddCircleFilled(ec, 25f, ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, hov ? 0.16f : 0.09f)), 32);
 
         if (emblemKind == 0) // Studio Softbox + GI Bounce Rays
         {
@@ -1163,6 +1144,56 @@ public static class StudioIconButtons
         return clicked;
     }
 
+    public static bool DrawGodRaysToggleButton(string id, ToggleVisualState state, Vector2 size, string tooltip)
+    {
+        size = new Vector2(MathF.Max(20f, size.X), MathF.Max(20f, size.Y));
+        Vector2 origin = ImGui.GetCursorScreenPos();
+        Vector2 maxPos = origin + size;
+        bool clicked = ImGui.InvisibleButton(id, size);
+        bool hovered = ImGui.IsItemHovered();
+        bool held    = ImGui.IsItemActive();
+
+        var dl = ImGui.GetWindowDrawList();
+        DrawButtonFrame(dl, origin, maxPos, state, hovered, held,
+            activeBorder: new Vector4(1.00f, 0.84f, 0.42f, 0.95f),
+            activeFill:   new Vector4(0.26f, 0.20f, 0.11f, 1.00f));
+
+        Vector2 c = (origin + maxPos) * 0.5f;
+        float r = MathF.Min(size.X, size.Y) * 0.28f;
+
+        uint fg = state == ToggleVisualState.Active
+            ? U32(1.00f, 0.88f, 0.45f, 1.00f)
+            : (state == ToggleVisualState.Standby
+                ? U32(0.95f, 0.78f, 0.30f, 0.72f)
+                : U32(0.74f, 0.76f, 0.82f, hovered ? 0.86f : 0.62f));
+
+        DrawTabIconGodRays(dl, c, r * 1.08f, new Vector4(
+            ((fg >> 0) & 0xFF) / 255f,
+            ((fg >> 8) & 0xFF) / 255f,
+            ((fg >> 16) & 0xFF) / 255f,
+            ((fg >> 24) & 0xFF) / 255f), state == ToggleVisualState.Active);
+
+        if (hovered && !string.IsNullOrEmpty(tooltip))
+            ImGui.SetTooltip(tooltip);
+        return clicked;
+    }
+
+    private static void DrawTabIconGodRays(ImDrawListPtr dl, Vector2 c, float r, Vector4 col, bool active)
+    {
+        uint uCol = ImGui.ColorConvertFloat4ToU32(col);
+        Vector2 sun = c + new Vector2(-r * 0.42f, -r * 0.48f);
+
+        if (active)
+            dl.AddCircleFilled(sun, r * 0.55f, ImGui.ColorConvertFloat4ToU32(new Vector4(col.X, col.Y, col.Z, 0.24f)), 16);
+
+        dl.AddCircleFilled(sun, r * 0.27f, uCol, 14);
+
+        // 3 diagonal volumetric shafts fanning downward-right from the light source
+        dl.AddLine(sun + new Vector2(r * 0.12f, r * 0.32f), c + new Vector2(-r * 0.15f, r * 0.95f), uCol, 1.55f);
+        dl.AddLine(sun + new Vector2(r * 0.30f, r * 0.22f), c + new Vector2( r * 0.48f, r * 0.92f), uCol, 1.65f);
+        dl.AddLine(sun + new Vector2(r * 0.38f, r * 0.04f), c + new Vector2( r * 0.98f, r * 0.42f), uCol, 1.45f);
+    }
+
     public static bool DrawPhotoModeToggleButton(string id, bool active, Vector2 size, string tooltip)
     {
         var state = active ? ToggleVisualState.Active : ToggleVisualState.Off;
@@ -1193,23 +1224,24 @@ public static class StudioIconButtons
     }
 
     // ========================================================================
-    //  STUDIO v2.0 — LIGHTING & GI 5-ICON TAB BAR (ZERO NUMBERING)
+    //  STUDIO v2.0 — LIGHTING & GI 6-ICON TAB BAR (ZERO NUMBERING)
     // ========================================================================
     public static int DrawLightingTabBar(int activeTab)
     {
         float availW = ImGui.GetContentRegionAvail().X;
         const float gap = 4f;
-        const int tabCount = 5;
+        const int tabCount = 6;
         float tabW = MathF.Max(28f, MathF.Floor((availW - gap * (tabCount - 1)) / tabCount));
         const float tabH = 34f;
 
         string[] tooltips =
         [
-            "Studio Lights (8 World-Space Lights & 3D Gizmo)",
+            "Studio Lights (20 World-Space Lights & 3D Gizmo)",
             "Darkroom, Material & Skin SSS",
             "Contact-Hardening Shadows",
             "SSGI & AO Engine (Live FOV & Motion-Aware)",
-            "Lighting & SSGI Presets",
+            "GodRays Volumetric Shafts (3D Tracked)",
+            "Lighting, SSGI & GodRays Presets",
         ];
 
         Vector4[] accents =
@@ -1218,7 +1250,8 @@ public static class StudioIconButtons
             new(0.98f, 0.58f, 0.45f, 1f), // 1 Darkroom & Material (Warm Skin)
             new(0.68f, 0.72f, 1.00f, 1f), // 2 Contact Shadows (Periwinkle)
             new(0.30f, 0.94f, 0.62f, 1f), // 3 SSGI & AO (Mint Green)
-            new(0.32f, 0.86f, 0.98f, 1f), // 4 Presets (Cyan)
+            new(1.00f, 0.84f, 0.42f, 1f), // 4 GodRays (Warm Sunbeam)
+            new(0.32f, 0.86f, 0.98f, 1f), // 5 Presets (Cyan)
         ];
 
         var dl = ImGui.GetWindowDrawList();
@@ -1237,21 +1270,17 @@ public static class StudioIconButtons
             bool isAct = (activeTab == i);
             bool hov   = ImGui.IsItemHovered();
 
-            Vector4 bg = isAct
-                ? new Vector4(0.19f, 0.20f, 0.24f, 1.0f)
-                : (hov ? new Vector4(0.16f, 0.17f, 0.20f, 1.0f) : new Vector4(0.11f, 0.11f, 0.13f, 0.95f));
-            Vector4 border = isAct
-                ? new Vector4(accents[i].X, accents[i].Y, accents[i].Z, 0.55f)
-                : new Vector4(0.28f, 0.29f, 0.34f, hov ? 0.85f : 0.45f);
-
-            dl.AddRectFilled(origin, maxPos, ImGui.ColorConvertFloat4ToU32(bg), 5f);
-            dl.AddRect(origin, maxPos, ImGui.ColorConvertFloat4ToU32(border), 5f, ImDrawFlags.None, 1f);
+            StudioTheme.DrawGlassCardBackground(dl, origin, maxPos, accents[i], 6f, isAct, hov);
 
             if (isAct)
             {
                 dl.AddRectFilled(
-                    new Vector2(origin.X + 4f, maxPos.Y - 2.6f),
+                    new Vector2(origin.X + 4f, maxPos.Y - 3.6f),
                     new Vector2(maxPos.X - 4f, maxPos.Y),
+                    ImGui.ColorConvertFloat4ToU32(new Vector4(accents[i].X, accents[i].Y, accents[i].Z, 0.28f)), 2f);
+                dl.AddRectFilled(
+                    new Vector2(origin.X + 5f, maxPos.Y - 2.6f),
+                    new Vector2(maxPos.X - 5f, maxPos.Y),
                     ImGui.ColorConvertFloat4ToU32(accents[i]), 1.5f);
             }
 
@@ -1283,7 +1312,10 @@ public static class StudioIconButtons
                 case 3: // SSGI bounce rays
                     DrawTabIconToneSun(dl, c, r * 0.92f, iconCol, isAct);
                     break;
-                case 4: // Preset bookmark
+                case 4: // GodRays volumetric shafts
+                    DrawTabIconGodRays(dl, c, r * 0.96f, iconCol, isAct);
+                    break;
+                case 5: // Preset bookmark
                     DrawTabIconPreset(dl, c, r, iconCol, isAct);
                     break;
             }

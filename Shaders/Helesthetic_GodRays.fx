@@ -1,6 +1,12 @@
 /*
-    Helesthetic_GodRays.fx - Screen-space God Ray / Light Shaft shader for GShade / ReShade
-    Upgraded Pipeline:
+    Helesthetic_GodRays.fx (v1.2.0) - Screen-space God Ray / Light Shaft shader for ReShade / Helesthetic Studio
+    @version 1.2.0
+    Dual-Mode Architecture:
+      - HGR_Active == 0: 100% Standalone ReShade UI mode (all ReShade sliders work independently)
+      - HGR_Active == 1: Driven live by Helesthetic Studio Plugin via Bridge Channel 5 (3D Light / World tracking)
+      - HGR_Active == 2: Bridge Standby / OFF (~0% GPU immediate passthrough)
+
+    Pipeline:
       1. Half-res Bright-pass (4-tap box downsample + per-tap synchronized depth mask + linear energy)
       2. 2-Pass Geometric Radial Blur (ping-pong multiplicative stepping -> N1*N2 effective samples,
          sample-independent decay, IGN jitter, OOB masking, smooth exponential falloff)
@@ -9,6 +15,15 @@
 */
 
 #include "ReShade.fxh"
+
+// ---------------------------------------------------------------- Bridge Channel 5 Uniforms (Hidden)
+uniform int    HGR_Active   < hidden = true; > = 0; // 0 = Standalone ReShade UI, 1 = Bridge Active, 2 = Bridge Standby/OFF
+uniform float4 HGR_Source0  < hidden = true; > = float4(0.5, 0.15, 0.85, 0.6);    // (lightPosX, lightPosY, sourceRadius, falloff)
+uniform float4 HGR_Ray0     < hidden = true; > = float4(0.9, 0.965, 0.25, 1.2);   // (density, decay, weight, intensity)
+uniform float4 HGR_Color0   < hidden = true; > = float4(1.0, 0.92, 0.75, 0.25);   // (rayTintR, rayTintG, rayTintB, coreGradient)
+uniform float4 HGR_Thresh0  < hidden = true; > = float4(0.7, 0.2, 0.98, 0.015);   // (threshold, softness, skyDepth, depthSoftness)
+uniform float4 HGR_Depth0   < hidden = true; > = float4(0.35, 0.25, 40.0, 0.0);   // (fgOcclusion, occlusionRange, bilateralSharpness, reserved)
+uniform int4   HGR_FlagsInt < hidden = true; > = int4(48, 0, 14, 0);              // (samples, debugView, flagsBitmask [1=ShowLightPos, 2=UseJitter, 4=ScreenBlend, 8=LinearWorkflow, 16=UseDepth], 0)
 
 // ---------------------------------------------------------------- UI: Light Source
 uniform float2 LightPos <
@@ -187,6 +202,45 @@ uniform int DebugView <
     ui_tooltip = "Visualizes intermediate passes and the light source crosshair to help tune settings.";
 > = 0;
 
+// ---------------------------------------------------------------- Dual-Mode Uniform Getters
+float2 EffLightPos()            { return (HGR_Active == 1) ? HGR_Source0.xy : LightPos; }
+float  EffSourceRadius()        { return (HGR_Active == 1) ? HGR_Source0.z  : SourceRadius; }
+float  EffFalloff()             { return (HGR_Active == 1) ? HGR_Source0.w  : Falloff; }
+int    EffSamples()             { return clamp((HGR_Active == 1) ? HGR_FlagsInt.x : Samples, 16, 128); }
+float  EffDensity()             { return (HGR_Active == 1) ? HGR_Ray0.x     : Density; }
+float  EffDecay()               { return (HGR_Active == 1) ? HGR_Ray0.y     : Decay; }
+float  EffWeight()              { return (HGR_Active == 1) ? HGR_Ray0.z     : Weight; }
+float  EffIntensity()           { return (HGR_Active == 1) ? HGR_Ray0.w     : Intensity; }
+float3 EffRayTint()             { return (HGR_Active == 1) ? HGR_Color0.xyz : RayTint; }
+float  EffCoreGradient()        { return (HGR_Active == 1) ? HGR_Color0.w   : CoreGradient; }
+float  EffThreshold()           { return (HGR_Active == 1) ? HGR_Thresh0.x  : Threshold; }
+float  EffSoftness()            { return (HGR_Active == 1) ? HGR_Thresh0.y  : Softness; }
+float  EffSkyDepth()            { return (HGR_Active == 1) ? HGR_Thresh0.z  : SkyDepth; }
+float  EffDepthSoftness()       { return (HGR_Active == 1) ? HGR_Thresh0.w  : DepthSoftness; }
+float  EffForegroundOcclusion() { return (HGR_Active == 1) ? HGR_Depth0.x   : ForegroundOcclusion; }
+float  EffOcclusionRange()      { return (HGR_Active == 1) ? HGR_Depth0.y   : OcclusionRange; }
+float  EffBilateralSharpness()  { return (HGR_Active == 1) ? HGR_Depth0.z   : BilateralSharpness; }
+int    EffDebugView()           { return (HGR_Active == 1) ? HGR_FlagsInt.y : DebugView; }
+bool   EffShowLightPos()        { return (HGR_Active == 1) ? (((uint)max(HGR_FlagsInt.z, 0) & 1u)  != 0u) : ShowLightPos; }
+bool   EffUseJitter()           { return (HGR_Active == 1) ? (((uint)max(HGR_FlagsInt.z, 0) & 2u)  != 0u) : UseJitter; }
+bool   EffScreenBlend()         { return (HGR_Active == 1) ? (((uint)max(HGR_FlagsInt.z, 0) & 4u)  != 0u) : ScreenBlend; }
+bool   EffLinearWorkflow()      { return (HGR_Active == 1) ? (((uint)max(HGR_FlagsInt.z, 0) & 8u)  != 0u) : LinearWorkflow; }
+bool   EffUseDepth()            { return (HGR_Active == 1) ? (((uint)max(HGR_FlagsInt.z, 0) & 16u) != 0u) : UseDepth; }
+bool   EffDirectionalMode()     { return (HGR_Active == 1) ? (((uint)max(HGR_FlagsInt.z, 0) & 32u) != 0u) : false; }
+
+float2 EffRayDirScreen()
+{
+    float2 d = HGR_Source0.xy;
+    float len = length(d);
+    return (len > 1e-4) ? (d / len) : float2(0.0, -1.0);
+}
+
+float2 EffRayDirUV()
+{
+    float2 d = EffRayDirScreen();
+    return float2(d.x / BUFFER_ASPECT_RATIO, d.y);
+}
+
 // ---------------------------------------------------------------- Textures & Samplers
 // Using R11G11B10F (32-bit HDR) instead of RGBA16F (64-bit) to cut VRAM and bandwidth usage by 50%
 texture GR_BrightTex { Width = BUFFER_WIDTH / 2; Height = BUFFER_HEIGHT / 2; Format = R11G11B10F; };
@@ -216,12 +270,23 @@ sampler GR_Rays
 // ---------------------------------------------------------------- Helper Functions
 float3 ToLinear(float3 c)
 {
-    return pow(max(c, 0.0), 2.2);
+    c = max(c, 0.0);
+    return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
 }
 
 float3 ToSRGB(float3 c)
 {
-    return pow(max(c, 0.0), 1.0 / 2.2);
+    c = max(c, 0.0);
+    return lerp(c * 12.92, 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055, step(0.0031308, c));
+}
+
+float3 SanitizeColor(float3 c)
+{
+    return float3(
+        (c.r > 0.0 && c.r < 64.0) ? c.r : 0.0,
+        (c.g > 0.0 && c.g < 64.0) ? c.g : 0.0,
+        (c.b > 0.0 && c.b < 64.0) ? c.b : 0.0
+    );
 }
 
 // Corrects UV delta for screen aspect ratio so radial calculations remain perfectly circular
@@ -239,79 +304,146 @@ float GetInterleavedGradientNoise(float2 screenPos)
     return frac(magic.z * frac(dot(screenPos, magic.xy)));
 }
 
-// Draws a subtle high-contrast reticle at LightPos
+// Draws a subtle high-contrast reticle + SourceRadius ring (Radial) or incoming shaft arrow (Directional)
 float3 DrawCrosshair(float3 baseColor, float2 uv)
 {
-    float dist = length(GetAspectCorrectedDelta(uv, LightPos));
+    if (EffDirectionalMode())
+    {
+        float2 p = GetAspectCorrectedDelta(uv, float2(0.5, 0.5));
+        float2 dir = EffRayDirScreen(); // points toward incoming light source
+        float2 shaftDir = -dir;         // points along falling light shaft
+        float along = dot(p, shaftDir);
+        float perp = abs(dot(p, float2(-shaftDir.y, shaftDir.x)));
+        float stem = (along > -0.055 && along < 0.055) ? (1.0 - smoothstep(0.002, 0.004, perp)) : 0.0;
+        float sunDist = length(p - dir * 0.065);
+        float sunDot = 1.0 - smoothstep(0.007, 0.010, sunDist);
+        float3 res = lerp(baseColor, float3(1.0, 0.90, 0.45), stem * 0.85);
+        res = lerp(res, float3(1.0, 0.95, 0.65), sunDot);
+        return res;
+    }
+
+    float dist = length(GetAspectCorrectedDelta(uv, EffLightPos()));
     float innerDot = 1.0 - smoothstep(0.004, 0.006, dist);
     float outerRing = smoothstep(0.009, 0.0105, dist) * (1.0 - smoothstep(0.0125, 0.014, dist));
-    float3 result = lerp(baseColor, float3(1.0, 1.0, 1.0), outerRing * 0.9);
+    float radiusRing = 1.0 - smoothstep(0.002, 0.0045, abs(dist - EffSourceRadius()));
+    float3 result = lerp(baseColor, float3(1.0, 0.84, 0.42), radiusRing * 0.35);
+    result = lerp(result, float3(1.0, 1.0, 1.0), outerRing * 0.9);
     result = lerp(result, float3(1.0, 0.15, 0.15), innerDot);
     return result;
 }
 
 // Evaluates a single sub-pixel tap for BrightPass with synchronized color + depth masking
-float3 SampleBrightTap(float2 tapUV)
+float3 SampleBrightTap(float2 tapUV, float threshold, float softness, bool useDepth, float skyDepth, float depthSoftness, bool linearWorkflow)
 {
-    float3 srgb = tex2D(ReShade::BackBuffer, tapUV).rgb;
+    float3 srgb = tex2Dlod(ReShade::BackBuffer, float4(tapUV, 0.0, 0.0)).rgb;
     float luma = dot(srgb, float3(0.2126, 0.7152, 0.0722));
-    float mask = smoothstep(Threshold, Threshold + Softness, luma);
+    float mask = smoothstep(threshold, threshold + softness, luma);
 
-    if (UseDepth)
+    if (useDepth)
     {
         float depth = ReShade::GetLinearizedDepth(tapUV);
-        mask *= smoothstep(SkyDepth - DepthSoftness, SkyDepth, depth);
+        mask *= smoothstep(skyDepth - depthSoftness, skyDepth, depth);
     }
 
-    float3 emit = LinearWorkflow ? ToLinear(srgb) : srgb;
+    float3 emit = linearWorkflow ? ToLinear(srgb) : srgb;
     return emit * mask;
 }
 
 // ---------------------------------------------------------------- Passes
 float4 PS_BrightPass(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
+    if (HGR_Active == 2)
+        return float4(0.0, 0.0, 0.0, 1.0);
+
+    float threshold = EffThreshold();
+    float softness = EffSoftness();
+    bool useDepth = EffUseDepth();
+    float skyDepth = EffSkyDepth();
+    float depthSoftness = EffDepthSoftness();
+    bool linearWorkflow = EffLinearWorkflow();
+    float2 lightPos = EffLightPos();
+    float sourceRadius = EffSourceRadius();
+
     // 4-tap box filter with per-tap depth masking to prevent foreground light bleeding & shimmering
     float2 texel = ReShade::PixelSize * 0.5;
     float3 color = (
-        SampleBrightTap(uv + float2(-texel.x, -texel.y)) +
-        SampleBrightTap(uv + float2( texel.x, -texel.y)) +
-        SampleBrightTap(uv + float2(-texel.x,  texel.y)) +
-        SampleBrightTap(uv + float2( texel.x,  texel.y))
+        SampleBrightTap(uv + float2(-texel.x, -texel.y), threshold, softness, useDepth, skyDepth, depthSoftness, linearWorkflow) +
+        SampleBrightTap(uv + float2( texel.x, -texel.y), threshold, softness, useDepth, skyDepth, depthSoftness, linearWorkflow) +
+        SampleBrightTap(uv + float2(-texel.x,  texel.y), threshold, softness, useDepth, skyDepth, depthSoftness, linearWorkflow) +
+        SampleBrightTap(uv + float2( texel.x,  texel.y), threshold, softness, useDepth, skyDepth, depthSoftness, linearWorkflow)
     ) * 0.25;
 
-    // Aspect-corrected radial mask around the light source position
-    float distToLight = length(GetAspectCorrectedDelta(uv, LightPos));
-    float radialMask = smoothstep(SourceRadius, SourceRadius * 0.5, distToLight);
+    float radialMask = 1.0;
+    if (EffDirectionalMode())
+    {
+        if (sourceRadius < 1.85)
+        {
+            float2 dir = EffRayDirScreen();
+            float edgeProj = dot(uv - 0.5, dir) + 0.5; // 1.0 at incoming edge, 0.0 at opposite edge
+            float cutoff = 1.0 - saturate(sourceRadius * 0.55);
+            radialMask = smoothstep(cutoff - 0.15, cutoff + 0.25, edgeProj);
+        }
+    }
+    else
+    {
+        // Aspect-corrected radial mask around the light source position
+        float distToLight = length(GetAspectCorrectedDelta(uv, lightPos));
+        radialMask = smoothstep(sourceRadius, sourceRadius * 0.5, distToLight);
+    }
 
-    return float4(color * radialMask, 1.0);
+    return float4(SanitizeColor(color * radialMask), 1.0);
 }
 
-// Pass 1 of 2-Pass Geometric Radial Blur (fine micro-steps)
+// Pass 1 of 2-Pass Geometric Radial / Hierarchical Directional Blur (fine micro-steps)
 float4 PS_RadialBlur1(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
-    int N1 = max(8, Samples / 2);
-    int N2 = max(8, Samples - N1);
+    if (HGR_Active == 2)
+        return float4(0.0, 0.0, 0.0, 1.0);
+
+    int samples = EffSamples();
+    int N1 = max(8, samples / 2);
+    int N2 = max(8, samples - N1);
     float totalEff = (float)(N1 * N2);
+    float stepDecay1 = pow(max(0.0001, EffDecay()), 64.0 / totalEff);
+    float illum = 1.0;
+    float3 sum = 0.0;
 
-    float totalScale = exp(-Density * 2.5);
+    if (EffDirectionalMode())
+    {
+        float totalReach = EffDensity() * 0.55;
+        float stepLen1 = totalReach / totalEff;
+        float2 dirUV = EffRayDirUV();
+        float curDist = EffUseJitter() ? (GetInterleavedGradientNoise(pos.xy) * stepLen1) : 0.0;
+
+        [loop]
+        for (int i = 0; i < N1; i++)
+        {
+            float2 coord = uv + dirUV * curDist;
+            if (all(coord >= 0.0) && all(coord <= 1.0))
+                sum += tex2Dlod(GR_Bright, float4(coord, 0.0, 0.0)).rgb * illum;
+
+            curDist += stepLen1;
+            illum *= stepDecay1;
+        }
+        return float4(SanitizeColor(sum / (float)N1), 1.0);
+    }
+
+    float totalScale = exp(-EffDensity() * 2.5);
     float stepScale1 = pow(totalScale, 1.0 / totalEff);
-    float stepDecay1 = pow(max(0.0001, Decay), 64.0 / totalEff);
 
-    float2 vec = uv - LightPos;
+    float2 lightPos = EffLightPos();
+    float2 vec = uv - lightPos;
     float curScale = 1.0;
-    if (UseJitter)
+    if (EffUseJitter())
     {
         float jitter = GetInterleavedGradientNoise(pos.xy);
         curScale = pow(stepScale1, jitter);
     }
 
-    float illum = 1.0;
-    float3 sum = 0.0;
-
     [loop]
     for (int i = 0; i < N1; i++)
     {
-        float2 coord = LightPos + vec * curScale;
+        float2 coord = lightPos + vec * curScale;
 
         // Prevent edge-clamping streaks when LightPos is placed outside [0.0, 1.0] screen bounds
         bool inBounds = all(coord >= 0.0) && all(coord <= 1.0);
@@ -324,30 +456,58 @@ float4 PS_RadialBlur1(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targe
         illum *= stepDecay1;
     }
 
-    return float4(sum / (float)N1, 1.0);
+    return float4(SanitizeColor(sum / (float)N1), 1.0);
 }
 
-// Pass 2 of 2-Pass Geometric Radial Blur (coarse macro-steps, exact self-similar factorization)
+// Pass 2 of 2-Pass Geometric Radial / Hierarchical Directional Blur (coarse macro-steps)
 float4 PS_RadialBlur2(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
-    int N1 = max(8, Samples / 2);
-    int N2 = max(8, Samples - N1);
+    if (HGR_Active == 2)
+        return float4(0.0, 0.0, 0.0, 1.0);
+
+    int samples = EffSamples();
+    int N1 = max(8, samples / 2);
+    int N2 = max(8, samples - N1);
     float totalEff = (float)(N1 * N2);
-
-    float totalScale = exp(-Density * 2.5);
-    float stepScale2 = pow(totalScale, (float)N1 / totalEff);
-    float stepDecay1 = pow(max(0.0001, Decay), 64.0 / totalEff);
+    float stepDecay1 = pow(max(0.0001, EffDecay()), 64.0 / totalEff);
     float stepDecay2 = pow(stepDecay1, (float)N1);
-
-    float2 vec = uv - LightPos;
-    float curScale = 1.0;
     float illum = 1.0;
     float3 sum = 0.0;
+
+    if (EffDirectionalMode())
+    {
+        float totalReach = EffDensity() * 0.55;
+        float stepLen2 = (totalReach / totalEff) * (float)N1;
+        float2 dirUV = EffRayDirUV();
+        float curDist = 0.0;
+
+        [loop]
+        for (int i = 0; i < N2; i++)
+        {
+            float2 coord = uv + dirUV * curDist;
+            if (all(coord >= 0.0) && all(coord <= 1.0))
+                sum += tex2Dlod(GR_RaysTemp, float4(coord, 0.0, 0.0)).rgb * illum;
+
+            curDist += stepLen2;
+            illum *= stepDecay2;
+        }
+
+        sum *= EffWeight() * (10.0 / (float)N2);
+        float atten = exp(-EffFalloff() * 0.35);
+        return float4(SanitizeColor(sum * atten), 1.0);
+    }
+
+    float totalScale = exp(-EffDensity() * 2.5);
+    float stepScale2 = pow(totalScale, (float)N1 / totalEff);
+
+    float2 lightPos = EffLightPos();
+    float2 vec = uv - lightPos;
+    float curScale = 1.0;
 
     [loop]
     for (int i = 0; i < N2; i++)
     {
-        float2 coord = LightPos + vec * curScale;
+        float2 coord = lightPos + vec * curScale;
 
         bool inBounds = all(coord >= 0.0) && all(coord <= 1.0);
         if (inBounds)
@@ -360,26 +520,26 @@ float4 PS_RadialBlur2(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targe
     }
 
     // Apply weight and normalized sample scaling
-    sum *= Weight * (10.0 / (float)N2);
+    sum *= EffWeight() * (10.0 / (float)N2);
 
     // Smooth exponential aspect-corrected distance falloff (no hard circular cutoff)
-    float dist = length(GetAspectCorrectedDelta(uv, LightPos));
-    float atten = exp(-dist * Falloff * 1.5);
+    float dist = length(GetAspectCorrectedDelta(uv, lightPos));
+    float atten = exp(-dist * EffFalloff() * 1.5);
 
-    return float4(sum * atten, 1.0);
+    return float4(SanitizeColor(sum * atten), 1.0);
 }
 
 // Depth-aware bilateral upsample (when UseDepth is active) or gentle 5-tap denoise filter
-float3 SampleRaysUpsampled(float2 uv, float centerDepth)
+float3 SampleRaysUpsampled(float2 uv, float centerDepth, bool useDepth, float bilateralSharpness)
 {
     float2 offset = ReShade::PixelSize * 1.5;
-    float3 c0 = tex2D(GR_Rays, uv).rgb;
-    float3 c1 = tex2D(GR_Rays, uv + float2( offset.x,  0.0)).rgb;
-    float3 c2 = tex2D(GR_Rays, uv + float2(-offset.x,  0.0)).rgb;
-    float3 c3 = tex2D(GR_Rays, uv + float2( 0.0,  offset.y)).rgb;
-    float3 c4 = tex2D(GR_Rays, uv + float2( 0.0, -offset.y)).rgb;
+    float3 c0 = tex2Dlod(GR_Rays, float4(uv, 0.0, 0.0)).rgb;
+    float3 c1 = tex2Dlod(GR_Rays, float4(uv + float2( offset.x,  0.0), 0.0, 0.0)).rgb;
+    float3 c2 = tex2Dlod(GR_Rays, float4(uv + float2(-offset.x,  0.0), 0.0, 0.0)).rgb;
+    float3 c3 = tex2Dlod(GR_Rays, float4(uv + float2( 0.0,  offset.y), 0.0, 0.0)).rgb;
+    float3 c4 = tex2Dlod(GR_Rays, float4(uv + float2( 0.0, -offset.y), 0.0, 0.0)).rgb;
 
-    if (UseDepth && BilateralSharpness > 0.0)
+    if (useDepth && bilateralSharpness > 0.0)
     {
         float d1 = ReShade::GetLinearizedDepth(uv + float2( offset.x,  0.0));
         float d2 = ReShade::GetLinearizedDepth(uv + float2(-offset.x,  0.0));
@@ -387,59 +547,78 @@ float3 SampleRaysUpsampled(float2 uv, float centerDepth)
         float d4 = ReShade::GetLinearizedDepth(uv + float2( 0.0, -offset.y));
 
         float w0 = 0.4;
-        float w1 = 0.15 * exp(-abs(centerDepth - d1) * BilateralSharpness);
-        float w2 = 0.15 * exp(-abs(centerDepth - d2) * BilateralSharpness);
-        float w3 = 0.15 * exp(-abs(centerDepth - d3) * BilateralSharpness);
-        float w4 = 0.15 * exp(-abs(centerDepth - d4) * BilateralSharpness);
+        float w1 = 0.15 * exp(-abs(centerDepth - d1) * bilateralSharpness);
+        float w2 = 0.15 * exp(-abs(centerDepth - d2) * bilateralSharpness);
+        float w3 = 0.15 * exp(-abs(centerDepth - d3) * bilateralSharpness);
+        float w4 = 0.15 * exp(-abs(centerDepth - d4) * bilateralSharpness);
 
         float wSum = max(0.0001, w0 + w1 + w2 + w3 + w4);
         return (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / wSum;
     }
-
-    return c0 * 0.4 + (c1 + c2 + c3 + c4) * 0.15;
+    else
+    {
+        return c0 * 0.4 + (c1 + c2 + c3 + c4) * 0.15;
+    }
 }
 
 float4 PS_Combine(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
+    float3 baseColor = tex2Dlod(ReShade::BackBuffer, float4(uv, 0.0, 0.0)).rgb;
+
+    if (HGR_Active == 2)
+        return float4(baseColor, 1.0);
+
+    int debugView = EffDebugView();
+    bool linearWorkflow = EffLinearWorkflow();
+    bool showLightPos = EffShowLightPos();
+    float effIntensity = EffIntensity();
+
+    if (debugView == 0 && !showLightPos && effIntensity <= 1e-4)
+        return float4(baseColor, 1.0);
+
     // Debug View 1: Bright Pass Mask + Light Position Crosshair
-    if (DebugView == 1)
+    if (debugView == 1)
     {
-        float3 brightMask = tex2D(GR_Bright, uv).rgb;
-        if (LinearWorkflow)
+        float3 brightMask = SanitizeColor(tex2Dlod(GR_Bright, float4(uv, 0.0, 0.0)).rgb);
+        if (linearWorkflow)
             brightMask = ToSRGB(brightMask);
-        return float4(DrawCrosshair(brightMask, uv), 1.0);
+        return float4(DrawCrosshair(saturate(brightMask), uv), 1.0);
     }
 
-    float centerDepth = UseDepth ? ReShade::GetLinearizedDepth(uv) : 1.0;
+    bool useDepth = EffUseDepth();
+    float centerDepth = useDepth ? ReShade::GetLinearizedDepth(uv) : 1.0;
 
-    // Color gradient: neutral near light core, RayTint further along shafts
-    float dist = length(GetAspectCorrectedDelta(uv, LightPos));
-    float3 tint = LinearWorkflow ? ToLinear(RayTint) : RayTint;
-    float3 gradTint = lerp(float3(1.0, 1.0, 1.0), tint, lerp(1.0, saturate(dist * 1.5), CoreGradient));
+    // Color gradient: neutral near light core/incoming edge, RayTint further along shafts
+    float dist = EffDirectionalMode()
+        ? saturate(1.0 - (dot(uv - 0.5, EffRayDirScreen()) + 0.5))
+        : length(GetAspectCorrectedDelta(uv, EffLightPos()));
+    float3 rawTint = EffRayTint();
+    float3 tint = linearWorkflow ? ToLinear(rawTint) : rawTint;
+    float3 gradTint = lerp(float3(1.0, 1.0, 1.0), tint, lerp(1.0, saturate(dist * 1.5), EffCoreGradient()));
 
-    float3 rays = SampleRaysUpsampled(uv, centerDepth) * gradTint * Intensity;
+    float3 rays = SanitizeColor(SampleRaysUpsampled(uv, centerDepth, useDepth, EffBilateralSharpness()) * gradTint * effIntensity);
 
     // Configurable foreground depth occlusion
-    if (UseDepth && ForegroundOcclusion > 0.0)
+    float fgOcclusion = EffForegroundOcclusion();
+    if (useDepth && fgOcclusion > 0.0)
     {
-        float fgMask = smoothstep(0.0, max(0.001, OcclusionRange), centerDepth);
-        rays *= lerp(1.0, fgMask, ForegroundOcclusion);
+        float fgMask = smoothstep(0.0, max(0.001, EffOcclusionRange()), centerDepth);
+        rays *= lerp(1.0, fgMask, fgOcclusion);
     }
 
     // Debug View 2: Rays Only
-    if (DebugView == 2)
+    if (debugView == 2)
     {
-        float3 dbgRays = LinearWorkflow ? ToSRGB(rays) : rays;
-        if (ShowLightPos)
+        float3 dbgRays = linearWorkflow ? ToSRGB(rays) : rays;
+        if (showLightPos)
             dbgRays = DrawCrosshair(dbgRays, uv);
-        return float4(dbgRays, 1.0);
+        return float4(saturate(dbgRays), 1.0);
     }
 
-    float3 baseColor = tex2D(ReShade::BackBuffer, uv).rgb;
-    float3 workColor = LinearWorkflow ? ToLinear(baseColor) : baseColor;
+    float3 workColor = linearWorkflow ? ToLinear(baseColor) : baseColor;
 
     float3 result;
-    if (ScreenBlend)
+    if (EffScreenBlend())
     {
         // Exponential highlight roll-off preserves RayTint saturation instead of hard-clipping at 1.0
         float3 softRays = 1.0 - exp(-max(rays, 0.0));
@@ -450,20 +629,20 @@ float4 PS_Combine(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
         result = workColor + rays;
     }
 
-    if (LinearWorkflow)
+    if (linearWorkflow)
         result = ToSRGB(result);
 
-    if (ShowLightPos)
+    if (showLightPos)
         result = DrawCrosshair(result, uv);
 
-    return float4(result, 1.0);
+    return float4(saturate(result), 1.0);
 }
 
 // ---------------------------------------------------------------- Technique
 technique GodRays
 <
     ui_label = "Helesthetic God Rays";
-    ui_tooltip = "Upgraded 2-pass geometric screen-space God Ray / Light Shaft effect.";
+    ui_tooltip = "Upgraded 2-pass geometric screen-space God Ray / Light Shaft effect (Standalone + Helesthetic Studio Bridge).";
 >
 {
     pass BrightPass

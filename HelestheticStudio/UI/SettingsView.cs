@@ -29,6 +29,7 @@ public sealed class SettingsView
     private string _shaderTargetDir = string.Empty;
     private bool   _shaderTargetInit = false;
     private bool   _forceOverwriteModified = false;
+    private string _lastReloadNoteShown = string.Empty;
 
     public void DrawWorkspace(
         StudioConfig cfg,
@@ -37,6 +38,10 @@ public sealed class SettingsView
         Action applyModuleDefaultsNow,
         Action drawUnifiedStatusBar,
         Action enableAllShaders,
+        Func<bool, string> reloadReshade,
+        bool canReloadReshade,
+        bool isReloadingReshade,
+        string reloadStatusNote,
         SharedCameraTracker cam,
         EmbeddedBridgeLoader bridgeLoader,
         ShaderInstaller shaderInstaller,
@@ -45,6 +50,8 @@ public sealed class SettingsView
         ColorConnectionStatus colorStatus,
         ColorConnectionStatus opticsStatus,
         ShaderConnectionStatus ssgiStatus,
+        ShaderConnectionStatus godRaysStatus,
+        bool godRaysHasUniforms,
         string[] sceneFiles,
         string configRoot,
         string scenePresetDir,
@@ -55,6 +62,18 @@ public sealed class SettingsView
         {
             _shaderTargetDir = shaderInstaller.DetectedTargetDir;
             _shaderTargetInit = true;
+        }
+
+        if (!string.IsNullOrEmpty(reloadStatusNote) && reloadStatusNote != _lastReloadNoteShown)
+        {
+            _lastReloadNoteShown = reloadStatusNote;
+            _toast = reloadStatusNote;
+            if (!string.IsNullOrWhiteSpace(_shaderTargetDir))
+                shaderInstaller.RefreshStatuses(_shaderTargetDir);
+        }
+        else if (string.IsNullOrEmpty(reloadStatusNote))
+        {
+            _lastReloadNoteShown = string.Empty;
         }
 
         drawUnifiedStatusBar();
@@ -75,9 +94,11 @@ public sealed class SettingsView
         // ====================================================================
         //  0. EMBEDDED BRIDGE & GUIDED SHADER SETUP (OPT-IN)
         // ====================================================================
-        bool needsSetupAttention = bridgeLoader.State != BridgeHostState.Ready || shaderInstaller.AnyMissingOrOutdated;
+        bool needsSetupAttention = bridgeLoader.State != BridgeHostState.Ready
+                                || shaderInstaller.AnyMissingOrOutdated
+                                || shaderInstaller.HasDuplicateOrMisplaced;
         var setupFlags = needsSetupAttention ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None;
-        if (ImGui.CollapsingHeader("ReShade Bridge & Guided Shader Setup", setupFlags))
+        if (StudioTheme.GlassCollapsingHeader("ReShade Bridge & Guided Shader Setup", hdrCyan, setupFlags))
         {
             ImGui.Indent(6f);
 
@@ -141,6 +162,8 @@ public sealed class SettingsView
                     shaderInstaller.RefreshStatuses(_shaderTargetDir);
 
                 ImGui.Spacing();
+                Vector4 colVer = new(0.62f, 0.78f, 0.90f, 1f);
+                Vector4 colDim = new(0.62f, 0.66f, 0.74f, 1f);
                 foreach (var st in shaderInstaller.Statuses)
                 {
                     (string tag, Vector4 tc) = st.State switch
@@ -150,30 +173,120 @@ public sealed class SettingsView
                         ShaderInstallState.UserModified    => ("Locally modified (protected)", colA),
                         _                                  => ("Missing", colR),
                     };
+
+                    string verLabel = st.State switch
+                    {
+                        ShaderInstallState.UpToDate =>
+                            !string.IsNullOrEmpty(st.BundledVersion) ? st.BundledVersion : st.InstalledVersion,
+                        ShaderInstallState.UpdateAvailable =>
+                            !string.IsNullOrEmpty(st.BundledVersion)
+                                ? $"{(string.IsNullOrEmpty(st.InstalledVersion) ? "legacy" : st.InstalledVersion)} -> {st.BundledVersion}"
+                                : st.InstalledVersion,
+                        ShaderInstallState.Missing =>
+                            !string.IsNullOrEmpty(st.BundledVersion) ? $"(bundled {st.BundledVersion})" : string.Empty,
+                        ShaderInstallState.UserModified =>
+                            (!string.IsNullOrEmpty(st.InstalledVersion), !string.IsNullOrEmpty(st.BundledVersion)) switch
+                            {
+                                (true, true)   => $"{st.InstalledVersion} (bundled {st.BundledVersion})",
+                                (false, true)  => $"custom (bundled {st.BundledVersion})",
+                                (true, false)  => st.InstalledVersion,
+                                _              => string.Empty,
+                            },
+                        _ => string.Empty,
+                    };
+
                     ImGui.Bullet();
                     ImGui.TextUnformatted(st.FileName);
+                    if (!string.IsNullOrEmpty(verLabel))
+                    {
+                        ImGui.SameLine(0, 6);
+                        DrawColoredStatus(verLabel, st.State == ShaderInstallState.UpToDate ? colVer : colDim);
+                    }
                     ImGui.SameLine(0, 8);
                     DrawColoredStatus(tag, tc);
                 }
 
                 ImGui.Spacing();
+                bool isForbiddenGShade = ShaderInstaller.IsManagedGShadePath(_shaderTargetDir);
+                if (isForbiddenGShade)
+                {
+                    ImGui.PushStyleColor(ImGuiCol.Text, colR);
+                    ImGui.TextWrapped("Blocked: Custom shaders must NOT be installed into gshade-shaders. Choose 'GShade Custom Shaders\\Shaders' or 'reshade-shaders\\Shaders'.");
+                    ImGui.PopStyleColor();
+                    ImGui.Spacing();
+                }
+
+                if (shaderInstaller.MisplacedGShadeDirs.Count > 0)
+                {
+                    ImGui.PushStyleColor(ImGuiCol.Text, colR);
+                    ImGui.TextWrapped("Warning: Helesthetic .fx files were found inside GShade's managed 'gshade-shaders' folder (causes duplicate shaders / black screen). Please remove them from:");
+                    ImGui.PopStyleColor();
+                    for (int i = 0; i < shaderInstaller.MisplacedGShadeDirs.Count; i++)
+                    {
+                        string badDir = shaderInstaller.MisplacedGShadeDirs[i];
+                        ImGui.Bullet();
+                        ImGui.TextColored(colA, badDir);
+                        ImGui.SameLine(0, 6);
+                        if (ImGui.SmallButton($"Open##bad_gs_{i}"))
+                            OpenFolder(badDir, createIfMissing: false);
+                    }
+                    ImGui.Spacing();
+                }
+                else if (shaderInstaller.DuplicateShaderWarnings.Count > 0)
+                {
+                    ImGui.PushStyleColor(ImGuiCol.Text, colA);
+                    ImGui.TextWrapped($"Warning: Duplicate Helesthetic shaders detected in EffectSearchPaths ({string.Join(", ", shaderInstaller.DuplicateShaderWarnings)}). Keep only 1 copy per .fx file to prevent conflicts:");
+                    ImGui.PopStyleColor();
+                    for (int i = 0; i < shaderInstaller.DuplicateExtraDirs.Count; i++)
+                    {
+                        string dupDir = shaderInstaller.DuplicateExtraDirs[i];
+                        ImGui.Bullet();
+                        ImGui.TextUnformatted(dupDir);
+                        ImGui.SameLine(0, 6);
+                        if (ImGui.SmallButton($"Open##dup_dir_{i}"))
+                            OpenFolder(dupDir, createIfMissing: false);
+                    }
+                    ImGui.Spacing();
+                }
+
                 ImGui.Checkbox("Force overwrite locally modified .fx files", ref _forceOverwriteModified);
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("Unchecked (Default): files you edited manually are NEVER overwritten.\nChecked: replaces all 4 core shaders with the version shipped in this plugin.");
+                    ImGui.SetTooltip("Unchecked (Default): files you edited manually are NEVER overwritten.\nChecked: replaces all 5 core shaders with the version shipped in this plugin.");
 
+                ImGui.BeginDisabled(isForbiddenGShade);
                 if (ImGui.Button("Install / Update Core Shaders"))
                 {
                     var res = shaderInstaller.InstallOrUpdate(_shaderTargetDir, _forceOverwriteModified);
                     _toast = res.Message;
                 }
+                ImGui.EndDisabled();
+                ImGui.SameLine(0, 6);
+                bool bridgeSupportsReload = bridgeVersion >= 10301u;
+                bool bridgeFastReload = bridgeVersion >= 10302u;
+                ImGui.BeginDisabled(!canReloadReshade || isReloadingReshade);
+                if (ImGui.Button(isReloadingReshade ? "Reloading..." : "Reload ReShade"))
+                    _toast = reloadReshade(ImGui.GetIO().KeyShift);
+                ImGui.EndDisabled();
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                {
+                    ImGui.SetTooltip(isReloadingReshade
+                        ? "Reloading ReShade / GShade effects..."
+                        : !bridgeSupportsReload
+                            ? $"Requires Bridge v1.3.1+ (currently {EmbeddedBridgeLoader.FormatVersion(bridgeVersion)}).\nRestart FFXIV once to activate 1-click ReShade reload."
+                            : !canReloadReshade
+                                ? "Cooldown active — please wait a moment before reloading again."
+                                : bridgeFastReload
+                                    ? "Click: Smart Fast Reload (recompiles only Helesthetic shaders, keeping 100+ other shaders cached)\nShift+Click: Full Reload all ReShade / GShade shaders"
+                                    : "Full Reload ReShade / GShade shaders.\nRestart FFXIV once to activate Bridge v1.3.2 Smart Fast Reload.");
+                }
                 ImGui.SameLine(0, 6);
                 if (ImGui.Button("Re-Scan"))
                 {
                     shaderInstaller.DetectSearchPaths(bridgeLoader.ReShadeBasePath);
-                    if (string.IsNullOrWhiteSpace(_shaderTargetDir))
+                    if (string.IsNullOrWhiteSpace(_shaderTargetDir) || ShaderInstaller.IsManagedGShadePath(_shaderTargetDir))
                         _shaderTargetDir = shaderInstaller.DetectedTargetDir;
                     shaderInstaller.RefreshStatuses(_shaderTargetDir);
-                    _toast = "Re-scanned ReShade shader folder.";
+                    _toast = "Re-scanned ReShade shader folders.";
                 }
                 ImGui.SameLine(0, 6);
                 if (ImGui.Button("Open Target"))
@@ -187,7 +300,7 @@ public sealed class SettingsView
         // ====================================================================
         //  1. STARTUP & GPOSE AUTOMATION
         // ====================================================================
-        if (ImGui.CollapsingHeader("Startup & GPose Automation", ImGuiTreeNodeFlags.DefaultOpen))
+        if (StudioTheme.GlassCollapsingHeader("Startup & GPose Automation", hdrCyan, ImGuiTreeNodeFlags.DefaultOpen))
         {
             ImGui.Indent(6f);
 
@@ -253,13 +366,13 @@ public sealed class SettingsView
         // ====================================================================
         //  2. INTERFACE & 3D GIZMO
         // ====================================================================
-        if (ImGui.CollapsingHeader("Interface & 3D Gizmo", ImGuiTreeNodeFlags.DefaultOpen))
+        if (StudioTheme.GlassCollapsingHeader("Interface & 3D Gizmo", hdrMint, ImGuiTreeNodeFlags.DefaultOpen))
         {
             ImGui.Indent(6f);
 
             float bgPct = Math.Clamp(cfg.WindowBgAlpha, 0.35f, 1.00f) * 100f;
             ImGui.SetNextItemWidth(220f);
-            if (ImGui.SliderFloat("Window Opacity", ref bgPct, 35f, 100f, "%.0f%%", ImGuiSliderFlags.None))
+            if (StudioTheme.SliderFloatGlass("Window Opacity", ref bgPct, 35f, 100f, "%.0f%%", hdrMint))
             {
                 cfg.WindowBgAlpha = Math.Clamp(bgPct / 100f, 0.35f, 1.00f);
                 dirty = true;
@@ -288,7 +401,7 @@ public sealed class SettingsView
             ImGui.Spacing();
             float gzScale = Math.Clamp(cfg.GizmoScale, 0.50f, 1.75f);
             ImGui.SetNextItemWidth(220f);
-            if (ImGui.SliderFloat("3D ImGuizmo Scale", ref gzScale, 0.50f, 1.75f, "%.2fx"))
+            if (StudioTheme.SliderFloatGlass("3D ImGuizmo Scale", ref gzScale, 0.50f, 1.75f, "%.2fx", hdrMint))
             {
                 cfg.GizmoScale = gzScale;
                 dirty = true;
@@ -312,17 +425,20 @@ public sealed class SettingsView
         // ====================================================================
         //  3. DEFAULT MODULE GUARDS & WORKFLOW
         // ====================================================================
-        if (ImGui.CollapsingHeader("Default Module Guards & Workflow", ImGuiTreeNodeFlags.DefaultOpen))
+        if (StudioTheme.GlassCollapsingHeader("Default Module Guards & Workflow", hdrMint, ImGuiTreeNodeFlags.DefaultOpen))
         {
             ImGui.Indent(6f);
 
             ImGui.TextColored(hdrMint, "Default GPose-Only Guards (0% Gameplay GPU Cost):");
             bool defSsgi = cfg.DefaultSsgiGposeOnly;
             if (ImGui.Checkbox("SSGI GPose-Only##def", ref defSsgi)) { cfg.DefaultSsgiGposeOnly = defSsgi; dirty = true; }
-            ImGui.SameLine(0, 14);
+            ImGui.SameLine(0, 12);
+            bool defGodRays = cfg.DefaultGodRaysGposeOnly;
+            if (ImGui.Checkbox("GodRays GPose-Only##def", ref defGodRays)) { cfg.DefaultGodRaysGposeOnly = defGodRays; dirty = true; }
+            ImGui.SameLine(0, 12);
             bool defDof = cfg.DefaultDofGposeOnly;
             if (ImGui.Checkbox("DoF GPose-Only##def", ref defDof)) { cfg.DefaultDofGposeOnly = defDof; dirty = true; }
-            ImGui.SameLine(0, 14);
+            ImGui.SameLine(0, 12);
             bool defCol = cfg.DefaultColorGposeOnly;
             if (ImGui.Checkbox("Color GPose-Only##def", ref defCol)) { cfg.DefaultColorGposeOnly = defCol; dirty = true; }
 
@@ -365,11 +481,11 @@ public sealed class SettingsView
         // ====================================================================
         //  4. BRIDGE DIAGNOSTICS & QUICK FOLDERS
         // ====================================================================
-        if (ImGui.CollapsingHeader("Bridge Diagnostics & Quick Folders", ImGuiTreeNodeFlags.DefaultOpen))
+        if (StudioTheme.GlassCollapsingHeader("Bridge Diagnostics & Quick Folders", hdrAmber, ImGuiTreeNodeFlags.DefaultOpen))
         {
             ImGui.Indent(6f);
 
-            ImGui.TextColored(hdrCyan, "Live Quad-Channel Telemetry:");
+            ImGui.TextColored(hdrCyan, "Live 5-Channel Telemetry:");
             Vector4 colGreen = new(0.25f, 0.95f, 0.55f, 1f);
             Vector4 colAmber = new(1.00f, 0.78f, 0.22f, 1f);
             Vector4 colRed   = new(1.00f, 0.42f, 0.35f, 1f);
@@ -400,6 +516,14 @@ public sealed class SettingsView
             ImGui.SameLine(0, 5);
             DrawColoredStatus(FormatColorStatus(opticsStatus), GetColorStatusColor(opticsStatus, colGreen, colAmber, colRed));
 
+            ImGui.Bullet();
+            ImGui.TextUnformatted("Ch 5 GodRays:");
+            ImGui.SameLine(0, 5);
+            if (godRaysStatus is ShaderConnectionStatus.ShaderEnabled or ShaderConnectionStatus.ShaderDisabled && !godRaysHasUniforms)
+                DrawColoredStatus("Outdated FX (Update & Reload ReShade)", colAmber);
+            else
+                DrawColoredStatus(FormatLightStatus(godRaysStatus), GetLightStatusColor(godRaysStatus, colGreen, colAmber, colRed));
+
             if (cam.HasCamera)
             {
                 float cleanRoll = MathF.Abs(cam.RollDeg) < 0.05f ? 0f : cam.RollDeg;
@@ -424,7 +548,7 @@ public sealed class SettingsView
             if (ImGui.Button("1-Click Enable All Helesthetic Shaders"))
             {
                 enableAllShaders();
-                _toast = "Sent 1-Click Enable signal to all 4 Bridge channels.";
+                _toast = "Sent 1-Click Enable signal to all 5 Bridge channels.";
             }
 
             ImGui.Spacing();

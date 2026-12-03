@@ -39,11 +39,12 @@ public sealed class LightingUndoSnapshot
 
     public List<StudioLight> Lights { get; set; } = [];
     public SsgiSettings Ssgi { get; set; } = new();
+    public GodRaysSettings? GodRays { get; set; }
 }
 
 /// <summary>
 /// Full Undo / Redo stack for the Lighting & GI workspace (8 Lights, ImGuizmo transforms,
-/// Darkroom, Material/SSS, Contact Shadows, and SSGI/AO parameters).
+/// Darkroom, Material/SSS, Contact Shadows, SSGI/AO, and GodRays parameters).
 /// </summary>
 public sealed class LightingHistory
 {
@@ -59,33 +60,33 @@ public sealed class LightingHistory
     public bool CanUndo => _undoStack.Count > 0;
     public bool CanRedo => _redoStack.Count > 0;
 
-    public void PushUndo(StudioState studio, SsgiState ssgi)
+    public void PushUndo(StudioState studio, SsgiState ssgi, GodRaysState godRays)
     {
-        _undoStack.Add(Serialize(studio, ssgi));
+        _undoStack.Add(Serialize(studio, ssgi, godRays));
         if (_undoStack.Count > MaxHistory)
             _undoStack.RemoveAt(0);
         _redoStack.Clear();
     }
 
-    public void Undo(StudioState studio, SsgiState ssgi)
+    public void Undo(StudioState studio, SsgiState ssgi, GodRaysState godRays)
     {
         if (_undoStack.Count == 0) return;
-        _redoStack.Add(Serialize(studio, ssgi));
+        _redoStack.Add(Serialize(studio, ssgi, godRays));
         string json = _undoStack[^1];
         _undoStack.RemoveAt(_undoStack.Count - 1);
-        Apply(json, studio, ssgi);
+        Apply(json, studio, ssgi, godRays);
     }
 
-    public void Redo(StudioState studio, SsgiState ssgi)
+    public void Redo(StudioState studio, SsgiState ssgi, GodRaysState godRays)
     {
         if (_redoStack.Count == 0) return;
-        _undoStack.Add(Serialize(studio, ssgi));
+        _undoStack.Add(Serialize(studio, ssgi, godRays));
         string json = _redoStack[^1];
         _redoStack.RemoveAt(_redoStack.Count - 1);
-        Apply(json, studio, ssgi);
+        Apply(json, studio, ssgi, godRays);
     }
 
-    private static string Serialize(StudioState s, SsgiState g)
+    private static string Serialize(StudioState s, SsgiState g, GodRaysState gr)
     {
         var snap = new LightingUndoSnapshot
         {
@@ -119,6 +120,7 @@ public sealed class LightingHistory
             SkyCutoff = s.SkyCutoff,
             Lights = s.Lights.Select(l => l.Clone(l.Name, Vector3.Zero)).ToList(),
             Ssgi = g.Settings.Clone(),
+            GodRays = gr.Settings.Clone(),
         };
         // Preserve exact Solo flags (Clone clears Solo)
         for (int i = 0; i < snap.Lights.Count && i < s.Lights.Count; i++)
@@ -127,7 +129,7 @@ public sealed class LightingHistory
         return JsonConvert.SerializeObject(snap, JsonOpts);
     }
 
-    private static void Apply(string json, StudioState s, SsgiState g)
+    private static void Apply(string json, StudioState s, SsgiState g, GodRaysState gr)
     {
         var snap = JsonConvert.DeserializeObject<LightingUndoSnapshot>(json, JsonOpts);
         if (snap == null) return;
@@ -168,5 +170,8 @@ public sealed class LightingHistory
 
         if (snap.Ssgi != null)
             g.Settings = snap.Ssgi.Clone();
+
+        if (snap.GodRays != null)
+            gr.Settings = snap.GodRays.Clone();
     }
 }

@@ -1,12 +1,16 @@
 // ============================================================================
-//  HelestheticStudioBridge.cpp  (v1.5.0 — Unified Quad-Channel Bridge)
+//  HelestheticStudioBridge.cpp  (v1.6.0 — Unified 5-Channel Bridge)
 //  ReShade 6.0+ (API v10+) Add-on Bridge for:
-//    - Channel 1: HelestheticStudio  (GPose 8-Light Studio Lighting IPC v4)
-//    - Channel 2: HelestheticColor   (Camera ISP & Color Grading Studio IPC v1)
-//    - Channel 3: HelestheticOptics  (Camera Optics & 3D Target-AF DoF IPC v1)
-//    - Channel 4: HelestheticSSGI    (Live-FOV & Motion-Aware SSGI/AO IPC v1)
+//    - Channel 1: HelestheticStudio  (GPose 20-Light Studio Lighting IPC v6)
+//    - Channel 2: HelestheticColor   (Camera ISP & Color Grading Studio IPC v2)
+//    - Channel 3: HelestheticOptics  (Camera Optics & 3D Target-AF DoF IPC v2)
+//    - Channel 4: HelestheticSSGI    (Live-FOV & Motion-Aware SSGI/AO IPC v2)
+//    - Channel 5: HelestheticGodRays (3D-Tracked Screen-Space GodRays IPC v1)
 //
 //  Changelog:
+//    - v1.6.0: Added independent Channel 5 (Local\HelestheticGodRaysIPC_v1 +
+//              Local\HelestheticGodRaysStatus_v1 -> Helesthetic_GodRays.fx)
+//              with 3D light/anchor screen tracking, seqlock & GPU clamping.
 //    - v1.5.0: Added independent Channel 4 (Local\HelestheticSsgiIPC_v1 +
 //              Local\HelestheticSsgiStatus_v1 -> Helesthetic_SSGI_Studio.fx)
 //              with Live Camera FOV, 3D Camera-Motion Anti-Ghosting, status
@@ -28,11 +32,11 @@
 
 using namespace reshade::api;
 
-extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.2.0";
+extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.3.2";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "v1.2.0 - Unified Quad-Channel ReShade Bridge for Helesthetic Studio (Auto-Loaded Embedded Bridge + 20 Studio Lights, Plane/Tube/Ring/Spline/IES, ColorStudio, OpticsDOF, Live-FOV SSGI).";
+    "v1.3.2 - Unified 5-Channel ReShade Bridge for Helesthetic Studio (Auto-Loaded Embedded Bridge + 20 Studio Lights, Plane/Tube/Ring/Spline/IES, ColorStudio, OpticsDOF, Live-FOV SSGI, 3D GodRays, Smart Fast Reload).";
 
-static constexpr uint32_t HS_BRIDGE_VERSION = 10200u; // v1.2.0
+static constexpr uint32_t HS_BRIDGE_VERSION = 10302u; // v1.3.2
 
 // Safe lifecycle state (outside Windows Loader Lock + atomic render-thread callback drain)
 static HMODULE           g_hModule = nullptr;
@@ -161,6 +165,17 @@ static constexpr const wchar_t *HG_IPC_PREFIX  = L"Local\\HelestheticSsgiIPC_v2"
 static constexpr uint32_t HG_STATUS_MAGIC    = 0x48475332u; // 'HGS2'
 static constexpr uint32_t HG_STATUS_VERSION  = 2u;
 static constexpr const wchar_t *HG_STATUS_PREFIX = L"Local\\HelestheticSsgiStatus_v2";
+
+// ============================================================================
+//  CHANNEL 5 — HELESTHETIC GODRAYS (IPC v1 PID-SCOPED + STATUS v1)
+// ============================================================================
+static constexpr uint32_t HGR_IPC_MAGIC       = 0x48475231u; // 'HGR1'
+static constexpr uint32_t HGR_IPC_VERSION     = 1u;
+static constexpr const wchar_t *HGR_IPC_PREFIX    = L"Local\\HelestheticGodRaysIPC_v1";
+
+static constexpr uint32_t HGR_STATUS_MAGIC    = 0x48525331u; // 'HRS1'
+static constexpr uint32_t HGR_STATUS_VERSION  = 1u;
+static constexpr const wchar_t *HGR_STATUS_PREFIX = L"Local\\HelestheticGodRaysStatus_v1";
 
 #pragma pack(push, 4)
 
@@ -404,12 +419,44 @@ struct HGBridgeStatusV1
     uint32_t pad;
 };
 
+// --- Channel 5 Structs (Helesthetic GodRays IPC v1) ---
+struct HGRBridgeDataV1
+{
+    uint32_t magic;             // 'HGR1'
+    uint32_t version;           // 1
+    uint32_t sequence;
+    uint32_t active;            // 0 = Standalone, 1 = Bridge Active, 2 = Bridge Standby/OFF
+    uint32_t requestEnableSeq;  // 1-Click Enable Helesthetic_GodRays
+    uint32_t requestReloadSeq;  // 1-Click Reload ReShade/GShade Effects (v1.3.1+)
+
+    float    source0[4];        // lightPosX, lightPosY, sourceRadius, falloff
+    float    ray0[4];           // density, decay, weight, intensity
+    float    color0[4];         // rayTintR, rayTintG, rayTintB, coreGradient
+    float    thresh0[4];        // threshold, softness, skyDepth, depthSoftness
+    float    depth0[4];         // fgOcclusion, occlusionRange, bilateralSharpness, reserved
+    int32_t  flagsInt[4];       // samples, debugView, flagsBitmask, reserved
+};
+
+struct HGRBridgeStatusV1
+{
+    uint32_t magic;             // 'HRS1'
+    uint32_t version;           // 1
+    uint32_t bridgeHeartbeat;
+    uint32_t shaderState;       // 0 = Not Loaded, 1 = Loaded Disabled, 2 = Loaded & Enabled
+    uint32_t effectsEnabled;
+    uint32_t bridgeVersion;
+    uint32_t hasUniforms;
+    uint32_t reloadCompletedCount; // Increments inside OnReloadedEffects (v1.3.1+)
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(HOBridgeDataV1) == 136, "HOBridgeDataV1 size mismatch");
 static_assert(sizeof(HOBridgeStatusV1) == 32, "HOBridgeStatusV1 size mismatch");
 static_assert(sizeof(HGBridgeDataV1) == 136, "HGBridgeDataV1 size mismatch");
 static_assert(sizeof(HGBridgeStatusV1) == 32, "HGBridgeStatusV1 size mismatch");
+static_assert(sizeof(HGRBridgeDataV1) == 120, "HGRBridgeDataV1 size mismatch");
+static_assert(sizeof(HGRBridgeStatusV1) == 32, "HGRBridgeStatusV1 size mismatch");
 
 // ============================================================================
 //  GLOBAL STATE — CHANNEL 1 (STUDIO LIGHT)
@@ -578,6 +625,38 @@ struct SsgiUniforms
 };
 
 static SsgiUniforms g_gu;
+
+// ============================================================================
+//  GLOBAL STATE — CHANNEL 5 (GODRAYS)
+// ============================================================================
+static HANDLE g_rShmHandle = nullptr;
+static const HGRBridgeDataV1 *g_rShmView = nullptr;
+static uint32_t g_rLastSeq = 0;
+static uint32_t g_rStaleFrames = 999;
+
+static HANDLE g_rStatusHandle = nullptr;
+static HGRBridgeStatusV1 *g_rStatusView = nullptr;
+static uint32_t g_rStatusHeartbeat = 0;
+static uint32_t g_rLastEnableReqSeq = 0;
+static bool     g_rHasInitEnableReq = false;
+static uint32_t g_lastReloadReqSeq  = 0;
+static bool     g_hasInitReloadReq  = false;
+static std::atomic<uint32_t> g_reloadCompletedCount{ 0 };
+
+struct GodRaysUniforms
+{
+    effect_technique technique = { 0 };
+    effect_uniform_variable active   = { 0 };
+    effect_uniform_variable source0  = { 0 };
+    effect_uniform_variable ray0     = { 0 };
+    effect_uniform_variable color0   = { 0 };
+    effect_uniform_variable thresh0  = { 0 };
+    effect_uniform_variable depth0   = { 0 };
+    effect_uniform_variable flagsInt = { 0 };
+    bool resolved = false;
+};
+
+static GodRaysUniforms g_ru;
 
 // ============================================================================
 //  SHARED MEMORY HELPERS — CHANNEL 1 (STUDIO LIGHT)
@@ -898,6 +977,78 @@ static void CloseSsgiStatusMemory()
 }
 
 // ============================================================================
+//  SHARED MEMORY HELPERS — CHANNEL 5 (GODRAYS)
+// ============================================================================
+static bool TryOpenGodRaysSharedMemory()
+{
+    if (g_rShmView != nullptr)
+        return true;
+
+    wchar_t mapName[96];
+    MakePidMapName(mapName, HGR_IPC_PREFIX);
+    g_rShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName);
+    if (g_rShmHandle == nullptr)
+        return false;
+
+    g_rShmView = static_cast<const HGRBridgeDataV1 *>(
+        MapViewOfFile(g_rShmHandle, FILE_MAP_READ, 0, 0, sizeof(HGRBridgeDataV1)));
+
+    if (g_rShmView == nullptr)
+    {
+        CloseHandle(g_rShmHandle);
+        g_rShmHandle = nullptr;
+        return false;
+    }
+
+    reshade::log_message(reshade::log_level::info,
+        "HelestheticUnifiedBridge v1.3.0: Connected to Channel 5 (HelestheticGodRays IPC v1).");
+    return true;
+}
+
+static void CloseGodRaysSharedMemory()
+{
+    if (g_rShmView != nullptr) { UnmapViewOfFile(g_rShmView); g_rShmView = nullptr; }
+    if (g_rShmHandle != nullptr) { CloseHandle(g_rShmHandle); g_rShmHandle = nullptr; }
+}
+
+static bool TryOpenGodRaysStatusMemory()
+{
+    if (g_rStatusView != nullptr)
+        return true;
+
+    wchar_t mapName[96];
+    MakePidMapName(mapName, HGR_STATUS_PREFIX);
+    g_rStatusHandle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HGRBridgeStatusV1), mapName);
+    if (g_rStatusHandle == nullptr)
+        return false;
+
+    g_rStatusView = static_cast<HGRBridgeStatusV1 *>(
+        MapViewOfFile(g_rStatusHandle, FILE_MAP_WRITE, 0, 0, sizeof(HGRBridgeStatusV1)));
+
+    if (g_rStatusView == nullptr)
+    {
+        CloseHandle(g_rStatusHandle);
+        g_rStatusHandle = nullptr;
+        return false;
+    }
+
+    std::memset(g_rStatusView, 0, sizeof(HGRBridgeStatusV1));
+    return true;
+}
+
+static void CloseGodRaysStatusMemory()
+{
+    if (g_rStatusView != nullptr)
+    {
+        std::memset(g_rStatusView, 0, sizeof(HGRBridgeStatusV1));
+        UnmapViewOfFile(g_rStatusView);
+        g_rStatusView = nullptr;
+    }
+    if (g_rStatusHandle != nullptr) { CloseHandle(g_rStatusHandle); g_rStatusHandle = nullptr; }
+}
+
+// ============================================================================
 //  UNIFORM RESOLUTION
 // ============================================================================
 static void ResolveStudioUniforms(effect_runtime *runtime)
@@ -1063,6 +1214,38 @@ static void ResolveSsgiUniforms(effect_runtime *runtime)
     g_gu.resolved = true;
 }
 
+static void ResolveGodRaysUniforms(effect_runtime *runtime)
+{
+    constexpr const char *FX_NAME = "Helesthetic_GodRays.fx";
+    constexpr const char *FX      = nullptr;
+
+    g_ru.technique = runtime->find_technique(FX_NAME, "GodRays");
+    if (g_ru.technique.handle == 0)
+        g_ru.technique = runtime->find_technique(FX, "GodRays");
+
+    if (g_ru.technique.handle == 0)
+    {
+        runtime->enumerate_techniques(FX, [](effect_runtime *rt, effect_technique tech) {
+            if (g_ru.technique.handle != 0)
+                return;
+            char name[256] = {};
+            rt->get_technique_name(tech, name);
+            if (std::strcmp(name, "GodRays") == 0 || std::strstr(name, "GodRays") != nullptr)
+                g_ru.technique = tech;
+        });
+    }
+
+    g_ru.active   = runtime->find_uniform_variable(FX, "HGR_Active");
+    g_ru.source0  = runtime->find_uniform_variable(FX, "HGR_Source0");
+    g_ru.ray0     = runtime->find_uniform_variable(FX, "HGR_Ray0");
+    g_ru.color0   = runtime->find_uniform_variable(FX, "HGR_Color0");
+    g_ru.thresh0  = runtime->find_uniform_variable(FX, "HGR_Thresh0");
+    g_ru.depth0   = runtime->find_uniform_variable(FX, "HGR_Depth0");
+    g_ru.flagsInt = runtime->find_uniform_variable(FX, "HGR_FlagsInt");
+
+    g_ru.resolved = true;
+}
+
 static effect_runtime *g_lastRuntime = nullptr;
 
 static void ResetUniformCachesForRuntime(effect_runtime *runtime)
@@ -1071,6 +1254,7 @@ static void ResetUniformCachesForRuntime(effect_runtime *runtime)
     g_cu = {};
     g_ou = {};
     g_gu = {};
+    g_ru = {};
     g_cCurveDirty = true;
     g_iesLastSeq = 0;
     g_lastRuntime = runtime;
@@ -1086,6 +1270,8 @@ static void OnReloadedEffects(effect_runtime *runtime)
     ResolveColorUniforms(runtime);
     ResolveOpticsUniforms(runtime);
     ResolveSsgiUniforms(runtime);
+    ResolveGodRaysUniforms(runtime);
+    g_reloadCompletedCount.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 // ============================================================================
@@ -1127,6 +1313,8 @@ static HOBridgeDataV1 g_lastOpticsSnap = {};
 static bool           g_hasLastOpticsSnap = false;
 static HGBridgeDataV1 g_lastSsgiSnap = {};
 static bool           g_hasLastSsgiSnap = false;
+static HGRBridgeDataV1 g_lastGodRaysSnap = {};
+static bool            g_hasLastGodRaysSnap = false;
 
 static void SetFloat4Sanitized(effect_runtime *rt, effect_uniform_variable v, const float vals[4], float lo, float hi, float fb = 0.0f)
 {
@@ -1682,6 +1870,100 @@ static void UpdateSsgiChannel(effect_runtime *runtime, uint32_t frameTick)
         SafeInt(snap.modesInt[3], 0, 8));
 }
 
+// ============================================================================
+//  PER-FRAME UPDATE: CHANNEL 5 (GODRAYS)
+// ============================================================================
+static void UpdateGodRaysChannel(effect_runtime *runtime, uint32_t frameTick)
+{
+    if (!g_ru.resolved || (g_ru.active.handle == 0 && (frameTick % 60u) == 52u))
+        ResolveGodRaysUniforms(runtime);
+
+    if (g_ru.active.handle == 0)
+        return;
+
+    if (g_rShmView == nullptr)
+    {
+        if ((frameTick % 30u) == 28u)
+            TryOpenGodRaysSharedMemory();
+
+        if (g_rShmView == nullptr)
+        {
+            SetInt1(runtime, g_ru.active, 0);
+            return;
+        }
+    }
+
+    HGRBridgeDataV1 snap;
+    if (TryReadSeqlock(g_rShmView, snap))
+    {
+        g_lastGodRaysSnap = snap;
+        g_hasLastGodRaysSnap = true;
+    }
+    else if (g_hasLastGodRaysSnap)
+    {
+        snap = g_lastGodRaysSnap;
+    }
+    else
+    {
+        SetInt1(runtime, g_ru.active, 0);
+        return;
+    }
+
+    if (snap.magic != HGR_IPC_MAGIC || snap.version != HGR_IPC_VERSION)
+    {
+        SetInt1(runtime, g_ru.active, 0);
+        return;
+    }
+
+    if (snap.sequence != g_rLastSeq)
+    {
+        g_rLastSeq = snap.sequence;
+        g_rStaleFrames = 0;
+    }
+    else if (g_rStaleFrames < 1000)
+    {
+        ++g_rStaleFrames;
+    }
+
+    // When stale, drop back to 0 (Standalone UI mode); when live, respect 0/1/2 (0=Standalone, 1=Active, 2=Standby/OFF)
+    const int32_t godRaysState = (g_rStaleFrames < 90) ? SafeInt(static_cast<int32_t>(snap.active), 0, 2) : 0;
+    SetInt1(runtime, g_ru.active, godRaysState);
+
+    if (godRaysState != 1)
+        return;
+
+    SetFloat4(runtime, g_ru.source0,
+        SafeFloat(snap.source0[0], -1.5f, 1.5f, 0.5f),
+        SafeFloat(snap.source0[1], -1.5f, 1.5f, 0.15f),
+        SafeFloat(snap.source0[2], 0.05f, 2.0f, 0.85f),
+        SafeFloat(snap.source0[3], 0.0f, 3.0f, 0.6f));
+    SetFloat4(runtime, g_ru.ray0,
+        SafeFloat(snap.ray0[0], 0.1f, 1.5f, 0.9f),
+        SafeFloat(snap.ray0[1], 0.85f, 1.0f, 0.965f),
+        SafeFloat(snap.ray0[2], 0.0f, 1.0f, 0.25f),
+        SafeFloat(snap.ray0[3], 0.0f, 5.0f, 1.2f));
+    SetFloat4(runtime, g_ru.color0,
+        SafeFloat(snap.color0[0], 0.0f, 1.0f, 1.0f),
+        SafeFloat(snap.color0[1], 0.0f, 1.0f, 0.92f),
+        SafeFloat(snap.color0[2], 0.0f, 1.0f, 0.75f),
+        SafeFloat(snap.color0[3], 0.0f, 1.0f, 0.25f));
+    SetFloat4(runtime, g_ru.thresh0,
+        SafeFloat(snap.thresh0[0], 0.0f, 1.0f, 0.7f),
+        SafeFloat(snap.thresh0[1], 0.01f, 0.5f, 0.2f),
+        SafeFloat(snap.thresh0[2], 0.5f, 1.0f, 0.98f),
+        SafeFloat(snap.thresh0[3], 0.001f, 0.1f, 0.015f));
+    SetFloat4(runtime, g_ru.depth0,
+        SafeFloat(snap.depth0[0], 0.0f, 1.0f, 0.35f),
+        SafeFloat(snap.depth0[1], 0.01f, 1.0f, 0.25f),
+        SafeFloat(snap.depth0[2], 0.0f, 100.0f, 40.0f),
+        0.0f);
+    SetInt4(runtime, g_ru.flagsInt,
+        SafeInt(snap.flagsInt[0], 16, 128),
+        SafeInt(snap.flagsInt[1], 0, 2),
+        SafeInt(snap.flagsInt[2], 0, 63),
+        0);
+}
+
 static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_view, resource_view)
 {
     CallbackGuard guard;
@@ -1697,10 +1979,11 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
     UpdateColorChannel(runtime, frameTick);
     UpdateOpticsChannel(runtime, frameTick);
     UpdateSsgiChannel(runtime, frameTick);
+    UpdateGodRaysChannel(runtime, frameTick);
 }
 
 // ============================================================================
-//  PRESENT CALLBACK — STATUS REPORTING & 1-CLICK ENABLE FOR ALL 4 CHANNELS
+//  PRESENT CALLBACK — STATUS REPORTING & 1-CLICK ENABLE FOR ALL 5 CHANNELS
 // ============================================================================
 static void OnPresent(effect_runtime *runtime)
 {
@@ -1721,6 +2004,8 @@ static void OnPresent(effect_runtime *runtime)
         ResolveOpticsUniforms(runtime);
     if (!g_gu.resolved || (g_gu.technique.handle == 0 && (presentTick % 60u) == 45u))
         ResolveSsgiUniforms(runtime);
+    if (!g_ru.resolved || (g_ru.technique.handle == 0 && (presentTick % 60u) == 52u))
+        ResolveGodRaysUniforms(runtime);
 
     if (g_shmView == nullptr && (presentTick % 30u) == 1u)
         TryOpenSharedMemory();
@@ -1730,6 +2015,8 @@ static void OnPresent(effect_runtime *runtime)
         TryOpenOpticsSharedMemory();
     if (g_gShmView == nullptr && (presentTick % 30u) == 26u)
         TryOpenSsgiSharedMemory();
+    if (g_rShmView == nullptr && (presentTick % 30u) == 28u)
+        TryOpenGodRaysSharedMemory();
 
     bool effectsOn = runtime->get_effects_state();
 
@@ -1924,6 +2211,125 @@ static void OnPresent(effect_runtime *runtime)
         gst.pad             = 0u;
         std::memcpy(g_gStatusView, &gst, sizeof(HGBridgeStatusV1));
     }
+
+    // --- Channel 5 (GodRays) Status & 1-Click Enable ---
+    uint32_t godRaysShaderState = 0;
+    if (g_ru.technique.handle != 0)
+        godRaysShaderState = runtime->get_technique_state(g_ru.technique) ? 2u : 1u;
+
+    if (g_rShmView != nullptr)
+    {
+        HGRBridgeDataV1 rsnap;
+        if (TryReadSeqlock(g_rShmView, rsnap) && rsnap.magic == HGR_IPC_MAGIC && rsnap.version == HGR_IPC_VERSION)
+        {
+            if (!g_rHasInitEnableReq)
+            {
+                g_rHasInitEnableReq = true;
+                g_rLastEnableReqSeq = rsnap.requestEnableSeq;
+            }
+            else if (rsnap.requestEnableSeq != g_rLastEnableReqSeq)
+            {
+                g_rLastEnableReqSeq = rsnap.requestEnableSeq;
+                if (rsnap.requestEnableSeq != 0)
+                {
+                    if (!effectsOn) { runtime->set_effects_state(true); effectsOn = true; }
+                    if (g_ru.technique.handle != 0 && godRaysShaderState == 1u)
+                    {
+                        runtime->set_technique_state(g_ru.technique, true);
+                        godRaysShaderState = 2u;
+                    }
+                }
+            }
+
+            if (!g_hasInitReloadReq)
+            {
+                g_hasInitReloadReq = true;
+                g_lastReloadReqSeq = rsnap.requestReloadSeq;
+            }
+            else if (rsnap.requestReloadSeq != g_lastReloadReqSeq)
+            {
+                g_lastReloadReqSeq = rsnap.requestReloadSeq;
+                const uint32_t seqLow = rsnap.requestReloadSeq & 0xFFFFu;
+                if (seqLow != 0u)
+                {
+                    const bool forceFull = (rsnap.requestReloadSeq & 0x01000000u) != 0u;
+                    uint32_t targetMask = (rsnap.requestReloadSeq >> 16) & 0x1Fu;
+                    if (targetMask == 0u)
+                        targetMask = 0x1Fu; // Default: all 5 Helesthetic core shaders
+
+                    static constexpr const char *kCoreEffectNames[5] = {
+                        "Helesthetic_StudioLight.fx",
+                        "Helesthetic_ColorStudio.fx",
+                        "Helesthetic_OpticsDOF.fx",
+                        "Helesthetic_SSGI_Studio.fx",
+                        "Helesthetic_GodRays.fx",
+                    };
+                    const bool coreLoaded[5] = {
+                        g_u.technique.handle  != 0,
+                        g_cu.technique.handle != 0,
+                        g_ou.technique.handle != 0,
+                        g_gu.technique.handle != 0,
+                        g_ru.technique.handle != 0,
+                    };
+
+                    bool needFullReload = forceFull;
+                    if (!needFullReload)
+                    {
+                        for (int i = 0; i < 5; ++i)
+                        {
+                            if ((targetMask & (1u << i)) != 0u && !coreLoaded[i])
+                            {
+                                needFullReload = true; // New/unloaded .fx requires full search-path scan
+                                break;
+                            }
+                        }
+                    }
+
+                    if (needFullReload)
+                    {
+                        char curVal[16] = {};
+                        size_t curSize = sizeof(curVal);
+                        const bool hasVal = runtime->get_preprocessor_definition("HELESTHETIC_RELOAD", curVal, &curSize);
+                        const char *nextVal = (hasVal && curVal[0] == '1') ? "2" : "1";
+                        runtime->set_preprocessor_definition("HELESTHETIC_RELOAD", nextVal);
+                    }
+                    else
+                    {
+                        // Smart Fast Reload: scoped per-effect preprocessor toggle preserves shader cache for all 100+ other shaders
+                        for (int i = 0; i < 5; ++i)
+                        {
+                            if ((targetMask & (1u << i)) == 0u || !coreLoaded[i])
+                                continue;
+                            char curVal[16] = {};
+                            size_t curSize = sizeof(curVal);
+                            const bool hasVal = runtime->get_preprocessor_definition_for_effect(
+                                kCoreEffectNames[i], "HELESTHETIC_RELOAD", curVal, &curSize);
+                            const char *nextVal = (hasVal && curVal[0] == '1') ? "2" : "1";
+                            runtime->set_preprocessor_definition_for_effect(
+                                kCoreEffectNames[i], "HELESTHETIC_RELOAD", nextVal);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_rStatusView == nullptr && (presentTick % 30u) == 28u)
+        TryOpenGodRaysStatusMemory();
+
+    if (g_rStatusView != nullptr)
+    {
+        HGRBridgeStatusV1 rst;
+        rst.magic                = HGR_STATUS_MAGIC;
+        rst.version              = HGR_STATUS_VERSION;
+        rst.bridgeHeartbeat      = ++g_rStatusHeartbeat;
+        rst.shaderState          = godRaysShaderState;
+        rst.effectsEnabled       = effectsOn ? 1u : 0u;
+        rst.bridgeVersion        = HS_BRIDGE_VERSION;
+        rst.hasUniforms          = (g_ru.active.handle != 0) ? 1u : 0u;
+        rst.reloadCompletedCount = g_reloadCompletedCount.load(std::memory_order_acquire);
+        std::memcpy(g_rStatusView, &rst, sizeof(HGRBridgeStatusV1));
+    }
 }
 
 // ============================================================================
@@ -1984,6 +2390,8 @@ static int32_t InitBridgeInternal(HMODULE addonMod, HMODULE reshadeMod)
     TryOpenOpticsSharedMemory();
     TryOpenSsgiStatusMemory();
     TryOpenSsgiSharedMemory();
+    TryOpenGodRaysStatusMemory();
+    TryOpenGodRaysSharedMemory();
 
     g_active.store(true, std::memory_order_release);
     reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(OnReloadedEffects);
@@ -2021,6 +2429,13 @@ static void ShutdownBridgeInternal()
     g_hasLastColorSnap = false;
     g_hasLastOpticsSnap = false;
     g_hasLastSsgiSnap = false;
+    g_hasLastGodRaysSnap = false;
+    g_hasInitEnableReq = false;
+    g_cHasInitEnableReq = false;
+    g_oHasInitEnableReq = false;
+    g_gHasInitEnableReq = false;
+    g_rHasInitEnableReq = false;
+    g_hasInitReloadReq = false;
 
     CloseSharedMemory();
     CloseIesSharedMemory();
@@ -2031,6 +2446,8 @@ static void ShutdownBridgeInternal()
     CloseOpticsStatusMemory();
     CloseSsgiSharedMemory();
     CloseSsgiStatusMemory();
+    CloseGodRaysSharedMemory();
+    CloseGodRaysStatusMemory();
 }
 
 // Explicit exports used by Helesthetic Studio Dalamud plugin (safe outside Loader Lock)

@@ -97,6 +97,81 @@ public sealed unsafe class SharedCameraTracker
             Vector3.Dot(d, CamForward));
     }
 
+    public bool TryProjectWorldToScreenUV(Vector3 worldPos, out Vector2 uv, out float fadeFactor)
+    {
+        uv = new Vector2(0.5f, 0.15f);
+        fadeFactor = 0f;
+        if (!HasCamera || !IsFiniteVec3(worldPos))
+            return false;
+
+        Vector3 viewVec = WorldToShaderView(worldPos);
+        return ProjectViewVectorToScreenUV(viewVec, out uv, out fadeFactor);
+    }
+
+    public bool TryProjectDirectionToScreenUV(Vector3 worldDir, out Vector2 uv, out float fadeFactor)
+    {
+        uv = new Vector2(0.5f, 0.15f);
+        fadeFactor = 0f;
+        if (!HasCamera || !IsFiniteVec3(worldDir))
+            return false;
+
+        float lenSq = worldDir.LengthSquared();
+        if (lenSq < 1e-6f)
+            return false;
+
+        Vector3 dir = worldDir / MathF.Sqrt(lenSq);
+        Vector3 viewVec = new(
+            Vector3.Dot(dir, CamRight),
+            Vector3.Dot(dir, CamUp),
+            Vector3.Dot(dir, CamForward));
+        return ProjectViewVectorToScreenUV(viewVec, out uv, out fadeFactor);
+    }
+
+    private bool ProjectViewVectorToScreenUV(Vector3 viewVec, out Vector2 uv, out float fadeFactor)
+    {
+        uv = new Vector2(0.5f, 0.15f);
+        fadeFactor = 0f;
+
+        if (!HasCamera || !IsFiniteVec3(viewVec))
+            return false;
+
+        float lenSq = viewVec.LengthSquared();
+        if (lenSq < 1e-6f)
+            return false;
+
+        float len = MathF.Sqrt(lenSq);
+        float cosAngle = viewVec.Z / len;
+        if (cosAngle <= 0.02f || viewVec.Z <= 0.05f)
+            return false;
+
+        float tanHalfV = MathF.Tan(Math.Clamp(FovRad, 0.10f, 2.50f) * 0.5f);
+        float safeAspect = Math.Clamp(Aspect, 0.25f, 8.0f);
+        if (tanHalfV < 1e-4f)
+            return false;
+
+        float ndcX = viewVec.X / (viewVec.Z * tanHalfV * safeAspect);
+        float ndcY = viewVec.Y / (viewVec.Z * tanHalfV);
+        if (!float.IsFinite(ndcX) || !float.IsFinite(ndcY))
+            return false;
+
+        float rawU = ndcX * 0.5f + 0.5f;
+        float rawV = 0.5f - ndcY * 0.5f;
+
+        float edgeDist = MathF.Max(MathF.Max(-rawU, rawU - 1f), MathF.Max(-rawV, rawV - 1f));
+        float edgeFade = 1f - SmoothStep(0.05f, 0.45f, edgeDist);
+        float angleFade = SmoothStep(0.02f, 0.30f, cosAngle);
+        fadeFactor = Math.Clamp(edgeFade * angleFade, 0f, 1f);
+
+        uv = new Vector2(Math.Clamp(rawU, -0.5f, 1.5f), Math.Clamp(rawV, -0.5f, 1.5f));
+        return true;
+    }
+
+    private static float SmoothStep(float edge0, float edge1, float x)
+    {
+        float t = Math.Clamp((x - edge0) / MathF.Max(1e-5f, edge1 - edge0), 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
+
     public bool TryGetCameraFocusTransform(ITargetManager targetManager, IObjectTable objectTable, out Vector3 chestPos, out Vector3 forward)
     {
         if (HasCamera)

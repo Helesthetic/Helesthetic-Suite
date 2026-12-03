@@ -27,14 +27,15 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IChatGui _chatGui;
     private readonly IPluginLog _log;
 
-    // Shared 3D Camera & Target Tracker (1x/frame for all 4 channels!)
+    // Shared 3D Camera & Target Tracker (1x/frame for all 5 channels!)
     private readonly SharedCameraTracker _cam = new();
 
-    // 4-Channel Bridge IPCs + Companion IES Photometric Manager + Auto-Loaded Embedded Bridge & Opt-In Shader Installer
+    // 5-Channel Bridge IPCs + Companion IES Photometric Manager + Auto-Loaded Embedded Bridge & Opt-In Shader Installer
     private readonly BridgeIpc? _lightIpc;
     private readonly ColorBridgeIpc? _colorIpc;
     private readonly OpticsBridgeIpc? _opticsIpc;
     private readonly SsgiBridgeIpc? _ssgiIpc;
+    private readonly GodRaysBridgeIpc? _godRaysIpc;
     private readonly IesProfileManager? _iesManager;
     private readonly EmbeddedBridgeLoader? _bridgeLoader;
     private readonly ShaderInstaller? _shaderInstaller;
@@ -47,6 +48,7 @@ public sealed class Plugin : IDalamudPlugin
     // Unified States
     private readonly StudioState _studioState = new();
     private readonly SsgiState _ssgiState = new();
+    private readonly GodRaysState _godRaysState = new();
     private readonly ColorState _colorState = new();
     private readonly CameraCatalog _cameraCatalog = new();
 
@@ -72,7 +74,7 @@ public sealed class Plugin : IDalamudPlugin
     private int _workspaceMode = 0; // 0 = Studio Hub, 1 = Lighting & GI, 2 = Camera & Color, 3 = Settings
     private int _hubSubTab = 0;     // 0 = Full Scene Presets, 1 = User Guide, 2 = Patch Notes
     private bool _wasInGpose = false;
-    private bool _prevLightOn, _prevSsgiOn, _prevColorOn, _prevDofOn;
+    private bool _prevLightOn, _prevSsgiOn, _prevGodRaysOn, _prevColorOn, _prevDofOn;
     private float _lastEffectiveFocalMm = 50f;
     private Vector2 _lastEffectiveFocusUV = new(0.5f, 0.45f);
 
@@ -80,11 +82,23 @@ public sealed class Plugin : IDalamudPlugin
     private ColorConnectionStatus _colorStatus = ColorConnectionStatus.BridgeNotInstalled;
     private ColorConnectionStatus _opticsStatus = ColorConnectionStatus.BridgeNotInstalled;
     private ShaderConnectionStatus _ssgiStatus = ShaderConnectionStatus.BridgeNotInstalled;
+    private ShaderConnectionStatus _godRaysStatus = ShaderConnectionStatus.BridgeNotInstalled;
 
     private uint _lightEnableReqSeq = 0;
     private uint _colorEnableReqSeq = 0;
     private uint _opticsEnableReqSeq = 0;
     private uint _ssgiEnableReqSeq = 0;
+    private uint _godRaysEnableReqSeq = 0;
+
+    // 1-Click ReShade/GShade Reload state (Bridge v1.3.1+ full, v1.3.2+ Smart Fast Reload)
+    private uint _reshadeReloadSeqCounter = 0;
+    private uint _reshadeReloadReqSeq = 0;
+    private bool _reshadeReloadPending = false;
+    private uint _reshadeReloadBaseline = 0;
+    private long _reshadeReloadCooldownUntilMs = 0;
+    private long _reshadeReloadDeadlineMs = 0;
+    private long _reshadeReloadNoticeUntilMs = 0;
+    private string _reshadeReloadNotice = string.Empty;
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -119,10 +133,11 @@ public sealed class Plugin : IDalamudPlugin
             Directory.CreateDirectory(_scenePresetDir);
             RefreshScenePresetList();
 
-            _lightIpc  = new BridgeIpc();
-            _colorIpc  = new ColorBridgeIpc();
-            _opticsIpc = new OpticsBridgeIpc();
-            _ssgiIpc   = new SsgiBridgeIpc();
+            _lightIpc   = new BridgeIpc();
+            _colorIpc   = new ColorBridgeIpc();
+            _opticsIpc  = new OpticsBridgeIpc();
+            _ssgiIpc    = new SsgiBridgeIpc();
+            _godRaysIpc = new GodRaysBridgeIpc();
             _iesManager = new IesProfileManager(Path.Combine(_configRoot, "IESProfiles"));
 
             // Auto-load bundled ReShade bridge from plugin folder (shadow-copied to pluginConfigs\...\bridge_cache\)
@@ -134,7 +149,7 @@ public sealed class Plugin : IDalamudPlugin
             _log.Info($"Bridge loader state: {_bridgeLoader.State} ({_bridgeLoader.DetailMessage})");
             _shaderInstaller = new ShaderInstaller(pluginDir, _configRoot, _bridgeLoader.ReShadeBasePath);
 
-            _lightingView = new LightingView(_studioState, _ssgiState, _cam, _clientState, _targetManager, _objectTable, _lightPresetDir, _iesManager, keyState);
+            _lightingView = new LightingView(_studioState, _ssgiState, _godRaysState, _cam, _clientState, _targetManager, _objectTable, _lightPresetDir, _iesManager, keyState);
             _colorView    = new ColorView(_colorState, _cameraCatalog, _cam, _clientState, _colorPresetDir);
 
             ApplyConfigOnStartup();
@@ -171,6 +186,7 @@ public sealed class Plugin : IDalamudPlugin
     private void ApplyModuleDefaultsNow()
     {
         _ssgiState.GposeOnly = _config.DefaultSsgiGposeOnly;
+        _godRaysState.GposeOnly = _config.DefaultGodRaysGposeOnly;
         _colorState.DoFGposeOnly = _config.DefaultDofGposeOnly;
         _colorState.RestrictToGposeOnly = _config.DefaultColorGposeOnly;
         _studioState.SpawnAnchorMode = Math.Clamp(_config.DefaultSpawnAnchorMode, 0, 2);
@@ -196,6 +212,8 @@ public sealed class Plugin : IDalamudPlugin
             _studioState.BridgeActive       = _config.SavedLightActive;
             _ssgiState.Enabled              = _config.SavedSsgiEnabled;
             _ssgiState.GposeOnly            = _config.SavedSsgiGposeOnly;
+            _godRaysState.Enabled           = _config.SavedGodRaysEnabled;
+            _godRaysState.GposeOnly         = _config.SavedGodRaysGposeOnly;
             _colorState.GradingEnabled      = _config.SavedColorEnabled;
             _colorState.RestrictToGposeOnly = _config.SavedColorGposeOnly;
             _colorState.DoFEnabled          = _config.SavedDofEnabled;
@@ -204,6 +222,7 @@ public sealed class Plugin : IDalamudPlugin
         else
         {
             _ssgiState.GposeOnly            = _config.DefaultSsgiGposeOnly;
+            _godRaysState.GposeOnly         = _config.DefaultGodRaysGposeOnly;
             _colorState.DoFGposeOnly        = _config.DefaultDofGposeOnly;
             _colorState.RestrictToGposeOnly = _config.DefaultColorGposeOnly;
         }
@@ -215,10 +234,11 @@ public sealed class Plugin : IDalamudPlugin
             LoadFullScenePreset(autoPath);
         }
 
-        _prevLightOn = _studioState.BridgeActive;
-        _prevSsgiOn  = _ssgiState.Enabled;
-        _prevColorOn = _colorState.GradingEnabled;
-        _prevDofOn   = _colorState.DoFEnabled;
+        _prevLightOn   = _studioState.BridgeActive;
+        _prevSsgiOn    = _ssgiState.Enabled;
+        _prevGodRaysOn = _godRaysState.Enabled;
+        _prevColorOn   = _colorState.GradingEnabled;
+        _prevDofOn     = _colorState.DoFEnabled;
     }
 
     private void PersistModuleStatesIfChanged()
@@ -226,23 +246,27 @@ public sealed class Plugin : IDalamudPlugin
         if (!_config.RememberModuleStates) return;
 
         bool changed =
-            _config.SavedLightActive    != _studioState.BridgeActive ||
-            _config.SavedSsgiEnabled    != _ssgiState.Enabled ||
-            _config.SavedSsgiGposeOnly  != _ssgiState.GposeOnly ||
-            _config.SavedColorEnabled   != _colorState.GradingEnabled ||
-            _config.SavedColorGposeOnly != _colorState.RestrictToGposeOnly ||
-            _config.SavedDofEnabled     != _colorState.DoFEnabled ||
-            _config.SavedDofGposeOnly   != _colorState.DoFGposeOnly;
+            _config.SavedLightActive        != _studioState.BridgeActive ||
+            _config.SavedSsgiEnabled        != _ssgiState.Enabled ||
+            _config.SavedSsgiGposeOnly      != _ssgiState.GposeOnly ||
+            _config.SavedGodRaysEnabled     != _godRaysState.Enabled ||
+            _config.SavedGodRaysGposeOnly   != _godRaysState.GposeOnly ||
+            _config.SavedColorEnabled       != _colorState.GradingEnabled ||
+            _config.SavedColorGposeOnly     != _colorState.RestrictToGposeOnly ||
+            _config.SavedDofEnabled         != _colorState.DoFEnabled ||
+            _config.SavedDofGposeOnly       != _colorState.DoFGposeOnly;
 
         if (!changed) return;
 
-        _config.SavedLightActive    = _studioState.BridgeActive;
-        _config.SavedSsgiEnabled    = _ssgiState.Enabled;
-        _config.SavedSsgiGposeOnly  = _ssgiState.GposeOnly;
-        _config.SavedColorEnabled   = _colorState.GradingEnabled;
-        _config.SavedColorGposeOnly = _colorState.RestrictToGposeOnly;
-        _config.SavedDofEnabled     = _colorState.DoFEnabled;
-        _config.SavedDofGposeOnly   = _colorState.DoFGposeOnly;
+        _config.SavedLightActive        = _studioState.BridgeActive;
+        _config.SavedSsgiEnabled        = _ssgiState.Enabled;
+        _config.SavedSsgiGposeOnly      = _ssgiState.GposeOnly;
+        _config.SavedGodRaysEnabled     = _godRaysState.Enabled;
+        _config.SavedGodRaysGposeOnly   = _godRaysState.GposeOnly;
+        _config.SavedColorEnabled       = _colorState.GradingEnabled;
+        _config.SavedColorGposeOnly     = _colorState.RestrictToGposeOnly;
+        _config.SavedDofEnabled         = _colorState.DoFEnabled;
+        _config.SavedDofGposeOnly       = _colorState.DoFGposeOnly;
         SaveConfig();
     }
 
@@ -344,6 +368,7 @@ public sealed class Plugin : IDalamudPlugin
 
         SafeDispose(_bridgeLoader);
         SafeDispose(_iesManager);
+        SafeDispose(_godRaysIpc);
         SafeDispose(_ssgiIpc);
         SafeDispose(_opticsIpc);
         SafeDispose(_colorIpc);
@@ -351,11 +376,11 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     // ========================================================================
-    //  PER-FRAME UNIFIED 4-CHANNEL ENGINE UPDATE
+    //  PER-FRAME UNIFIED 5-CHANNEL ENGINE UPDATE
     // ========================================================================
     private void OnFrameworkUpdate(IFramework framework)
     {
-        if (_disposed || _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null)
+        if (_disposed || _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null || _godRaysIpc == null)
             return;
 
         try
@@ -375,7 +400,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnFrameworkUpdateCore()
     {
-        if (_lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null)
+        if (_lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null || _godRaysIpc == null)
             return;
 
         bool inGpose = _clientState.IsGPosing;
@@ -400,11 +425,30 @@ public sealed class Plugin : IDalamudPlugin
         }
         _wasInGpose = inGpose;
 
-        // Poll status for all 4 bridge channels
-        _lightStatus  = _lightIpc.PollStatus();
-        _colorStatus  = _colorIpc.PollStatus();
-        _opticsStatus = _opticsIpc.PollStatus();
-        _ssgiStatus   = _ssgiIpc.PollStatus();
+        // Poll status for all 5 bridge channels
+        _lightStatus   = _lightIpc.PollStatus();
+        _colorStatus   = _colorIpc.PollStatus();
+        _opticsStatus  = _opticsIpc.PollStatus();
+        _ssgiStatus    = _ssgiIpc.PollStatus();
+        _godRaysStatus = _godRaysIpc.PollStatus();
+
+        // Detect completion of a 1-Click ReShade/GShade reload triggered from the plugin
+        if (_reshadeReloadPending)
+        {
+            long nowMs = Environment.TickCount64;
+            if (_godRaysIpc.ReloadCompletedCount != _reshadeReloadBaseline)
+            {
+                _reshadeReloadPending = false;
+                _reshadeReloadNotice = "ReShade effects reloaded!";
+                _reshadeReloadNoticeUntilMs = nowMs + 4000;
+                if (_shaderInstaller != null && !string.IsNullOrWhiteSpace(_shaderInstaller.DetectedTargetDir))
+                    _shaderInstaller.RefreshStatuses(_shaderInstaller.DetectedTargetDir);
+            }
+            else if (nowMs > _reshadeReloadDeadlineMs)
+            {
+                _reshadeReloadPending = false;
+            }
+        }
 
         // Optional Auto-Enable ReShade Shader when toggling a module ON
         if (_config.AutoEnableShadersOnToggle)
@@ -413,26 +457,30 @@ public sealed class Plugin : IDalamudPlugin
                 _lightEnableReqSeq++;
             if (_ssgiState.Enabled && !_prevSsgiOn && _ssgiStatus == ShaderConnectionStatus.ShaderDisabled)
                 _ssgiEnableReqSeq++;
+            if (_godRaysState.Enabled && !_prevGodRaysOn && _godRaysStatus == ShaderConnectionStatus.ShaderDisabled)
+                _godRaysEnableReqSeq++;
             if (_colorState.GradingEnabled && !_prevColorOn && _colorStatus == ColorConnectionStatus.ShaderDisabled)
                 _colorEnableReqSeq++;
             if (_colorState.DoFEnabled && !_prevDofOn && _opticsStatus == ColorConnectionStatus.ShaderDisabled)
                 _opticsEnableReqSeq++;
         }
-        _prevLightOn = _studioState.BridgeActive;
-        _prevSsgiOn  = _ssgiState.Enabled;
-        _prevColorOn = _colorState.GradingEnabled;
-        _prevDofOn   = _colorState.DoFEnabled;
+        _prevLightOn   = _studioState.BridgeActive;
+        _prevSsgiOn    = _ssgiState.Enabled;
+        _prevGodRaysOn = _godRaysState.Enabled;
+        _prevColorOn   = _colorState.GradingEnabled;
+        _prevDofOn     = _colorState.DoFEnabled;
 
         PersistModuleStatesIfChanged();
 
-        bool lightActive  = inGpose && _studioState.BridgeActive;
-        bool colorActive  = _colorState.GradingEnabled && (!_colorState.RestrictToGposeOnly || inGpose);
-        bool dofActive    = _colorState.DoFEnabled && (!_colorState.DoFGposeOnly || inGpose);
-        bool ssgiActive   = _ssgiState.Enabled && (!_ssgiState.GposeOnly || inGpose);
+        bool lightActive   = inGpose && _studioState.BridgeActive;
+        bool colorActive   = _colorState.GradingEnabled && (!_colorState.RestrictToGposeOnly || inGpose);
+        bool dofActive     = _colorState.DoFEnabled && (!_colorState.DoFGposeOnly || inGpose);
+        bool ssgiActive    = _ssgiState.Enabled && (!_ssgiState.GposeOnly || inGpose);
+        bool godRaysActive = _godRaysState.Enabled && (!_godRaysState.GposeOnly || inGpose);
 
         // Single 1x/frame FFXIVClientStructs 3D camera + target tracker update
         var opt = _colorState.ActiveLook.Optics;
-        if (lightActive || dofActive || ssgiActive || _windowOpen)
+        if (lightActive || dofActive || ssgiActive || godRaysActive || _windowOpen)
             _cam.Update(_targetManager, _objectTable, opt.TargetHeadOffsetY);
 
         // --- Channel 1: StudioLight (GPose 20-Light World-Space Lighting) ---
@@ -464,6 +512,108 @@ public sealed class Plugin : IDalamudPlugin
             _studioState.SceneDimming,
             lightActive,
             _ssgiEnableReqSeq);
+
+        // --- Channel 5: GodRays (3D Light/Anchor-Tracked Volumetric Shafts) ---
+        PublishGodRaysChannel(godRaysActive);
+    }
+
+    private void PublishGodRaysChannel(bool godRaysActive)
+    {
+        if (_godRaysIpc == null) return;
+
+        var s = _godRaysState.Settings;
+        bool directionalMode = false;
+        Vector2 effUv = new(s.LightPosX, s.LightPosY);
+        float effFade = 1.0f;
+        bool visible = true;
+        string trackLabel = "Screen 2D Source";
+
+        if (s.SourceMode == 0)
+        {
+            // Mode 0: Directional Parallel Shafts (0° = Top, 45° = Top-Right, 315° = Top-Left)
+            directionalMode = true;
+            float rad = s.RayAngleDeg * (MathF.PI / 180f);
+            effUv = new Vector2(MathF.Sin(rad), -MathF.Cos(rad));
+            effFade = 1.0f;
+            visible = true;
+            trackLabel = $"Directional Parallel ({s.RayAngleDeg:F0}°)";
+        }
+        else if (s.SourceMode == 1)
+        {
+            // Mode 1: Screen Source (2D Pad & Viewport Drag)
+            effUv = new Vector2(s.LightPosX, s.LightPosY);
+            effFade = 1.0f;
+            visible = true;
+            trackLabel = "Screen 2D Source";
+        }
+        else if (s.SourceMode == 2)
+        {
+            // Mode 2: 3D World Gizmo
+            if (!s.HasWorldPos && _cam.HasCamera)
+            {
+                s.WorldPos = _cam.CamLookAt + new Vector3(0f, 2.5f, 0f);
+                s.HasWorldPos = true;
+            }
+            if (_cam.HasCamera && s.HasWorldPos)
+            {
+                visible = _cam.TryProjectWorldToScreenUV(s.WorldPos, out effUv, out effFade);
+                trackLabel = visible ? "3D World Gizmo" : "3D World Gizmo (Behind Cam)";
+                if (!visible) effFade = 0f;
+            }
+            else
+            {
+                trackLabel = "3D World Gizmo (Waiting Cam)";
+            }
+        }
+        else if (s.SourceMode == 3 && _studioState.Lights.Count > 0)
+        {
+            // Mode 3: Link Studio Light
+            int idx = Math.Clamp(s.LinkedLightIndex, 0, _studioState.Lights.Count - 1);
+            var l = _studioState.Lights[idx];
+            if (_cam.HasCamera)
+            {
+                if (l.Type == 3)
+                {
+                    visible = _cam.TryProjectDirectionToScreenUV(l.WorldPos - l.WorldTarget, out effUv, out effFade);
+                    trackLabel = $"Light #{idx + 1} (Dir)";
+                }
+                else if (l.Type == 4)
+                {
+                    Vector3 tubeCenter = 0.5f * (l.WorldPos + l.WorldTarget);
+                    visible = _cam.TryProjectWorldToScreenUV(tubeCenter, out effUv, out effFade);
+                    trackLabel = $"Light #{idx + 1} ({l.Name})";
+                }
+                else if (l.Type == 6)
+                {
+                    visible = _cam.TryProjectWorldToScreenUV(l.WorldMid, out effUv, out effFade);
+                    trackLabel = $"Light #{idx + 1} ({l.Name})";
+                }
+                else
+                {
+                    visible = _cam.TryProjectWorldToScreenUV(l.WorldPos, out effUv, out effFade);
+                    trackLabel = $"Light #{idx + 1} ({l.Name})";
+                }
+                if (!visible)
+                {
+                    effFade = 0f;
+                    trackLabel = $"Light #{idx + 1} (Behind Cam)";
+                }
+            }
+            else
+            {
+                trackLabel = $"Light #{idx + 1} (Waiting Cam)";
+            }
+        }
+
+        bool uses3D = s.SourceMode == 2 || (s.SourceMode == 3 && _studioState.Lights.Count > 0);
+        float appliedFade = (uses3D && s.AutoFadeOffScreen) ? effFade : (visible ? 1.0f : 0.0f);
+        float effIntensity = s.Intensity * appliedFade;
+
+        _godRaysState.EffectiveUV = effUv;
+        _godRaysState.EffectiveFade = appliedFade;
+        _godRaysState.TrackingLabel = trackLabel;
+
+        _godRaysIpc.Publish(_godRaysState, godRaysActive, directionalMode, effUv, effIntensity, _godRaysEnableReqSeq, _reshadeReloadReqSeq);
     }
 
     private void PublishStudioLightChannel(bool lightActive)
@@ -655,14 +805,15 @@ public sealed class Plugin : IDalamudPlugin
     private void OnDrawUi()
     {
         if (_disposed || _bridgeLoader == null || _shaderInstaller == null ||
-            _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null)
+            _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null || _godRaysIpc == null)
             return;
 
         // Draw 3D ImGuizmo when active in GPose (optionally auto-hidden outside Lighting & GI workspace)
         try
         {
             bool hideGizmoForTab = _config.AutoHideGizmosOutsideLighting && _workspaceMode != 1;
-            _lightingView.DrawViewportImGuizmo(_config.GizmoScale, hideGizmoForTab);
+            bool onLightingWorkspace = _windowOpen && _workspaceMode == 1;
+            _lightingView.DrawViewportImGuizmo(_config.GizmoScale, hideGizmoForTab, onLightingWorkspace);
         }
         catch (Exception ex)
         {
@@ -672,19 +823,23 @@ public sealed class Plugin : IDalamudPlugin
         if (!_windowOpen)
             return;
 
+        using var theme = StudioTheme.Push(_workspaceMode, _config.WindowBgAlpha);
+
         ImGui.SetNextWindowSizeConstraints(new Vector2(460, 420), new Vector2(1400, 1400));
         ImGui.SetNextWindowSize(new Vector2(580, 790), ImGuiCond.FirstUseEver);
-        ImGui.SetNextWindowBgAlpha(Math.Clamp(_config.WindowBgAlpha, 0.35f, 1.00f));
         var winFlags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
-        bool open = ImGui.Begin("Helesthetic Studio v1.2.0###HelestheticStudio", ref _windowOpen, winFlags);
+        bool open = ImGui.Begin("Helesthetic Studio v1.3.0###HelestheticStudio", ref _windowOpen, winFlags);
         try
         {
             if (!open)
                 return;
 
+            StudioTheme.DrawWindowGlassChrome(_workspaceMode);
+
             // Persistent Top Mode Switcher (always locked at very top!)
-            bool lightLive = _lightingView.GetLightVisualState() == StudioIconButtons.ToggleVisualState.Active
-                          || _lightingView.GetSsgiVisualState()  == StudioIconButtons.ToggleVisualState.Active;
+            bool lightLive = _lightingView.GetLightVisualState()   == StudioIconButtons.ToggleVisualState.Active
+                          || _lightingView.GetSsgiVisualState()    == StudioIconButtons.ToggleVisualState.Active
+                          || _lightingView.GetGodRaysVisualState() == StudioIconButtons.ToggleVisualState.Active;
             bool colorLive = _colorView.GetColorVisualState() == StudioIconButtons.ToggleVisualState.Active
                           || _colorView.GetDofVisualState()   == StudioIconButtons.ToggleVisualState.Active;
 
@@ -703,14 +858,16 @@ public sealed class Plugin : IDalamudPlugin
                     DrawStudioHub();
                     break;
                 case 1:
-                    _lightingView.DrawWorkspace(DrawUnifiedBridgeStatusBar);
+                    _lightingView.DrawWorkspace(DrawUnifiedBridgeStatusBar, _godRaysStatus, _godRaysIpc.HasUniforms);
                     break;
                 case 2:
                     _colorView.DrawWorkspace(DrawUnifiedBridgeStatusBar, _lastEffectiveFocalMm);
                     break;
                 case 3:
-                    uint bridgeVer = Math.Max(Math.Max(_lightIpc.BridgeVersion, _colorIpc.BridgeVersion),
-                                              Math.Max(_opticsIpc.BridgeVersion, _ssgiIpc.BridgeVersion));
+                    uint bridgeVer = GetActiveBridgeVersion();
+                    long nowSettingsMs = Environment.TickCount64;
+                    bool canReloadNow = bridgeVer >= 10301u && nowSettingsMs >= _reshadeReloadCooldownUntilMs;
+                    string reloadNote = nowSettingsMs < _reshadeReloadNoticeUntilMs ? _reshadeReloadNotice : string.Empty;
                     _settingsView.DrawWorkspace(
                         _config,
                         SaveConfig,
@@ -723,7 +880,12 @@ public sealed class Plugin : IDalamudPlugin
                             _colorEnableReqSeq++;
                             _opticsEnableReqSeq++;
                             _ssgiEnableReqSeq++;
+                            _godRaysEnableReqSeq++;
                         },
+                        TriggerReshadeReload,
+                        canReloadNow,
+                        _reshadeReloadPending,
+                        reloadNote,
                         _cam,
                         _bridgeLoader,
                         _shaderInstaller,
@@ -732,6 +894,8 @@ public sealed class Plugin : IDalamudPlugin
                         _colorStatus,
                         _opticsStatus,
                         _ssgiStatus,
+                        _godRaysStatus,
+                        _godRaysIpc.HasUniforms,
                         _sceneFiles,
                         _configRoot,
                         _scenePresetDir,
@@ -776,8 +940,9 @@ public sealed class Plugin : IDalamudPlugin
             float cardW = MathF.Max(180f, MathF.Floor((availW - gap) * 0.5f));
             const float cardH = 205f;
 
-            bool lightAnyLive = _lightingView.GetLightVisualState() == StudioIconButtons.ToggleVisualState.Active
-                             || _lightingView.GetSsgiVisualState()  == StudioIconButtons.ToggleVisualState.Active;
+            bool lightAnyLive = _lightingView.GetLightVisualState()   == StudioIconButtons.ToggleVisualState.Active
+                             || _lightingView.GetSsgiVisualState()    == StudioIconButtons.ToggleVisualState.Active
+                             || _lightingView.GetGodRaysVisualState() == StudioIconButtons.ToggleVisualState.Active;
             bool colorAnyLive = _colorView.GetColorVisualState() == StudioIconButtons.ToggleVisualState.Active
                              || _colorView.GetDofVisualState()   == StudioIconButtons.ToggleVisualState.Active;
 
@@ -790,7 +955,7 @@ public sealed class Plugin : IDalamudPlugin
                 "LIGHTING & GI",
                 "World-Space Studio Lighting",
                 "20 Lights • 3D Trackball • IES",
-                "Plane/Tube/Spline • Live SSGI",
+                "Plane/Tube • SSGI • GodRays",
                 lightAnyLive,
                 new Vector4(1.00f, 0.78f, 0.28f, 1f)))
             {
@@ -798,16 +963,20 @@ public sealed class Plugin : IDalamudPlugin
             }
 
             ImGui.Spacing();
+            float lightPillW = MathF.Floor((cardW - 10f) / 3f);
             DrawHubQuickToggle("Light", _studioState.BridgeActive, _lightingView.GetLightVisualState(),
-                MathF.Floor((cardW - 6f) * 0.5f), () =>
+                lightPillW, () =>
                 {
                     _studioState.BridgeActive = !_studioState.BridgeActive;
                     if (_studioState.BridgeActive && !_studioState.HasInitializedRig && _cam.HasCamera)
                         _lightingView.SnapBuiltInPreset(0);
                 });
-            ImGui.SameLine(0, 6);
+            ImGui.SameLine(0, 5);
             DrawHubQuickToggle("SSGI", _ssgiState.Enabled, _lightingView.GetSsgiVisualState(),
-                MathF.Floor((cardW - 6f) * 0.5f), () => _ssgiState.Enabled = !_ssgiState.Enabled);
+                lightPillW, () => _ssgiState.Enabled = !_ssgiState.Enabled);
+            ImGui.SameLine(0, 5);
+            DrawHubQuickToggle("Rays", _godRaysState.Enabled, _lightingView.GetGodRaysVisualState(),
+                lightPillW, () => _godRaysState.Enabled = !_godRaysState.Enabled);
             ImGui.EndGroup();
 
             ImGui.SameLine(0, gap);
@@ -1019,34 +1188,58 @@ public sealed class Plugin : IDalamudPlugin
         string suffix = state switch
         {
             StudioIconButtons.ToggleVisualState.Active  => "ON",
-            StudioIconButtons.ToggleVisualState.Standby => "GPOSE",
+            StudioIconButtons.ToggleVisualState.Standby => width < 92f ? "GP" : "GPOSE",
             _                                           => "OFF",
         };
-        Vector4 btnCol = state switch
+        Vector4 accent = state switch
         {
-            StudioIconButtons.ToggleVisualState.Active  => new(0.14f, 0.42f, 0.28f, 1f),
-            StudioIconButtons.ToggleVisualState.Standby => new(0.42f, 0.32f, 0.12f, 1f),
-            _                                           => new(0.16f, 0.17f, 0.21f, 1f),
+            StudioIconButtons.ToggleVisualState.Active  => StudioTheme.StatusGreen,
+            StudioIconButtons.ToggleVisualState.Standby => StudioTheme.StatusAmber,
+            _                                           => new(0.55f, 0.60f, 0.72f, 1f),
         };
-        ImGui.PushStyleColor(ImGuiCol.Button, btnCol);
-        if (ImGui.Button($"{name}: {suffix}##hub_{name}", new Vector2(width, 26f)))
+        bool active = state != StudioIconButtons.ToggleVisualState.Off;
+        Vector2 size = new(MathF.Max(64f, width), 26f);
+        Vector2 origin = ImGui.GetCursorScreenPos();
+        Vector2 maxPos = origin + size;
+
+        bool clicked = ImGui.InvisibleButton($"##hub_{name}", size);
+        bool hov = ImGui.IsItemHovered();
+        bool held = ImGui.IsItemActive();
+
+        var dl = ImGui.GetWindowDrawList();
+        StudioTheme.DrawGlassCardBackground(dl, origin, maxPos, accent, 6f, active, hov, held);
+
+        Vector2 dot = new(origin.X + 11f, origin.Y + size.Y * 0.5f);
+        if (active)
+            dl.AddCircleFilled(dot, 4.6f, ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, 0.25f)), 12);
+        dl.AddCircleFilled(dot, 2.6f, ImGui.ColorConvertFloat4ToU32(active ? accent : new Vector4(0.46f, 0.50f, 0.60f, 0.85f)), 12);
+
+        string text = $"{name}: {suffix}";
+        Vector2 ts = ImGui.CalcTextSize(text);
+        Vector4 txtCol = active
+            ? new Vector4(0.95f, 0.98f, 1.00f, 1f)
+            : (hov ? new Vector4(0.86f, 0.90f, 0.96f, 1f) : new Vector4(0.68f, 0.72f, 0.80f, 0.94f));
+        dl.AddText(new Vector2(origin.X + 18f + MathF.Max(0f, (size.X - 24f - ts.X) * 0.5f), origin.Y + (size.Y - ts.Y) * 0.5f),
+            ImGui.ColorConvertFloat4ToU32(txtCol), text);
+
+        if (clicked)
             onClick();
-        ImGui.PopStyleColor();
     }
 
     // ========================================================================
-    //  UNIFIED 4-CHANNEL BRIDGE STATUS BAR (UNIFORM STUDIO GREEN)
+    //  UNIFIED 5-CHANNEL BRIDGE STATUS BAR (UNIFORM STUDIO GREEN)
     // ========================================================================
     private void DrawUnifiedBridgeStatusBar()
     {
         if (_bridgeLoader == null || _shaderInstaller == null ||
-            _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null)
+            _lightIpc == null || _colorIpc == null || _opticsIpc == null || _ssgiIpc == null || _godRaysIpc == null)
             return;
 
-        bool bridgeFound = _lightStatus  != ShaderConnectionStatus.BridgeNotInstalled ||
-                           _colorStatus  != ColorConnectionStatus.BridgeNotInstalled ||
-                           _opticsStatus != ColorConnectionStatus.BridgeNotInstalled ||
-                           _ssgiStatus   != ShaderConnectionStatus.BridgeNotInstalled;
+        bool bridgeFound = _lightStatus   != ShaderConnectionStatus.BridgeNotInstalled ||
+                           _colorStatus   != ColorConnectionStatus.BridgeNotInstalled ||
+                           _opticsStatus  != ColorConnectionStatus.BridgeNotInstalled ||
+                           _ssgiStatus    != ShaderConnectionStatus.BridgeNotInstalled ||
+                           _godRaysStatus != ShaderConnectionStatus.BridgeNotInstalled;
 
         if (!bridgeFound)
         {
@@ -1075,10 +1268,11 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
 
-        bool effectsOff = _lightStatus  == ShaderConnectionStatus.ReshadeEffectsOff ||
-                          _colorStatus  == ColorConnectionStatus.ReShadeEffectsOff ||
-                          _opticsStatus == ColorConnectionStatus.ReShadeEffectsOff ||
-                          _ssgiStatus   == ShaderConnectionStatus.ReshadeEffectsOff;
+        bool effectsOff = _lightStatus   == ShaderConnectionStatus.ReshadeEffectsOff ||
+                          _colorStatus   == ColorConnectionStatus.ReShadeEffectsOff ||
+                          _opticsStatus  == ColorConnectionStatus.ReShadeEffectsOff ||
+                          _ssgiStatus    == ShaderConnectionStatus.ReshadeEffectsOff ||
+                          _godRaysStatus == ShaderConnectionStatus.ReshadeEffectsOff;
         if (effectsOff)
         {
             ImGui.TextColored(new Vector4(1.00f, 0.65f, 0.20f, 1f), "● ReShade / GShade Global Effects: OFF");
@@ -1089,83 +1283,136 @@ public sealed class Plugin : IDalamudPlugin
                 _colorEnableReqSeq++;
                 _opticsEnableReqSeq++;
                 _ssgiEnableReqSeq++;
+                _godRaysEnableReqSeq++;
             }
             return;
         }
 
-        uint ver = Math.Max(Math.Max(_lightIpc.BridgeVersion, _colorIpc.BridgeVersion),
-                            Math.Max(_opticsIpc.BridgeVersion, _ssgiIpc.BridgeVersion));
-        Vector4 green = new(0.25f, 0.95f, 0.55f, 1f);
-        Vector4 amber = new(1.00f, 0.78f, 0.22f, 1f);
-        Vector4 red   = new(1.00f, 0.42f, 0.35f, 1f);
+        uint ver = GetActiveBridgeVersion();
 
-        ImGui.TextColored(green, $"● v{ver / 10000}.{(ver / 100) % 100}.{ver % 100}");
+        StudioTheme.DrawVersionPill($"v{ver / 10000}.{(ver / 100) % 100}.{ver % 100}", StudioTheme.StatusGreen, "Embedded ReShade Bridge connected");
         if (_bridgeLoader.HasLegacyManualBridge)
         {
-            ImGui.SameLine(0, 4);
-            ImGui.TextColored(amber, "[Manual]");
-            if (ImGui.IsItemHovered())
-            {
-                ImGui.BeginTooltip();
-                ImGui.TextUnformatted(_bridgeLoader.DetailMessage);
-                ImGui.EndTooltip();
-            }
+            ImGui.SameLine(0, 5);
+            StudioTheme.DrawVersionPill("Manual", StudioTheme.StatusAmber, _bridgeLoader.DetailMessage);
         }
-        ImGui.SameLine(); ImGui.TextDisabled("|"); ImGui.SameLine();
+        ImGui.SameLine(0, 6); ImGui.TextDisabled("|"); ImGui.SameLine(0, 6);
 
-        // Compact 4-shader badges (click amber badge to 1-click enable!)
-        DrawCompactShaderBadge("SSGI",
+        // Compact 5-shader glass status pills (click amber pill to 1-click enable!)
+        StudioTheme.DrawStatusPill("SSGI",
             _ssgiStatus == ShaderConnectionStatus.ShaderEnabled ? 2 : (_ssgiStatus == ShaderConnectionStatus.ShaderDisabled ? 1 : 0),
-            "Helesthetic_SSGI_Studio.fx (Channel 4)", green, amber, red, () => _ssgiEnableReqSeq++);
-        ImGui.SameLine(0, 8);
+            "Helesthetic_SSGI_Studio.fx (Channel 4)", () => _ssgiEnableReqSeq++);
+        ImGui.SameLine(0, 4);
 
-        DrawCompactShaderBadge("Light",
+        StudioTheme.DrawStatusPill("Light",
             _lightStatus == ShaderConnectionStatus.ShaderEnabled ? 2 : (_lightStatus == ShaderConnectionStatus.ShaderDisabled ? 1 : 0),
-            "Helesthetic_StudioLight.fx (Channel 1)", green, amber, red, () => _lightEnableReqSeq++);
-        ImGui.SameLine(0, 8);
+            "Helesthetic_StudioLight.fx (Channel 1)", () => _lightEnableReqSeq++);
+        ImGui.SameLine(0, 4);
 
-        DrawCompactShaderBadge("DoF",
-            _opticsStatus == ColorConnectionStatus.ConnectedAndEnabled ? 2 : (_opticsStatus == ColorConnectionStatus.ShaderDisabled ? 1 : 0),
-            "Helesthetic_OpticsDOF.fx (Channel 3)", green, amber, red, () => _opticsEnableReqSeq++);
-        ImGui.SameLine(0, 8);
-
-        DrawCompactShaderBadge("Color",
-            _colorStatus == ColorConnectionStatus.ConnectedAndEnabled ? 2 : (_colorStatus == ColorConnectionStatus.ShaderDisabled ? 1 : 0),
-            "Helesthetic_ColorStudio.fx (Channel 2)", green, amber, red, () => _colorEnableReqSeq++);
-
-        bool anyMissingShader = _ssgiStatus == ShaderConnectionStatus.ShaderNotInstalled
-                             || _lightStatus == ShaderConnectionStatus.ShaderNotInstalled
-                             || _opticsStatus == ColorConnectionStatus.ShaderNotFound
-                             || _colorStatus == ColorConnectionStatus.ShaderNotFound;
-        if (anyMissingShader && _shaderInstaller.HasBundledShaders && _workspaceMode != 3)
+        bool godRaysOldShader = _godRaysStatus is ShaderConnectionStatus.ShaderEnabled or ShaderConnectionStatus.ShaderDisabled
+                             && !_godRaysIpc.HasUniforms;
+        if (godRaysOldShader)
         {
-            ImGui.SameLine(0, 10);
-            if (ImGui.SmallButton("Install Shaders"))
-                _workspaceMode = 3;
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Open Settings → Guided Shader Setup to install the missing core .fx shaders.");
-        }
-    }
-
-    private static void DrawCompactShaderBadge(
-        string label, int state, string shaderDesc, Vector4 green, Vector4 amber, Vector4 red, Action onEnableClick)
-    {
-        if (state == 2)
-        {
-            ImGui.TextColored(green, $"● {label}");
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{shaderDesc}\nStatus: ENABLED & READY");
-        }
-        else if (state == 1)
-        {
-            ImGui.TextColored(amber, $"● {label}: OFF");
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{shaderDesc}\nStatus: Disabled in ReShade.\nClick to 1-Click Enable!");
-            if (ImGui.IsItemClicked()) onEnableClick();
+            StudioTheme.DrawVersionPill("Rays: OLD", StudioTheme.StatusAmber,
+                "Outdated Helesthetic_GodRays.fx detected (missing HGR_* Bridge uniforms).\nOpen Settings -> Guided Shader Setup -> Install / Update Core Shaders, then Reload ReShade.");
         }
         else
         {
-            ImGui.TextColored(red, $"● {label}: ?");
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{shaderDesc}\nStatus: Shader not loaded in active ReShade preset.");
+            StudioTheme.DrawStatusPill("Rays",
+                _godRaysStatus == ShaderConnectionStatus.ShaderEnabled ? 2 : (_godRaysStatus == ShaderConnectionStatus.ShaderDisabled ? 1 : 0),
+                "Helesthetic_GodRays.fx (Channel 5)", () => _godRaysEnableReqSeq++);
         }
+        ImGui.SameLine(0, 4);
+
+        StudioTheme.DrawStatusPill("DoF",
+            _opticsStatus == ColorConnectionStatus.ConnectedAndEnabled ? 2 : (_opticsStatus == ColorConnectionStatus.ShaderDisabled ? 1 : 0),
+            "Helesthetic_OpticsDOF.fx (Channel 3)", () => _opticsEnableReqSeq++);
+        ImGui.SameLine(0, 4);
+
+        StudioTheme.DrawStatusPill("Color",
+            _colorStatus == ColorConnectionStatus.ConnectedAndEnabled ? 2 : (_colorStatus == ColorConnectionStatus.ShaderDisabled ? 1 : 0),
+            "Helesthetic_ColorStudio.fx (Channel 2)", () => _colorEnableReqSeq++);
+
+        bool anyMissingShader = _ssgiStatus    == ShaderConnectionStatus.ShaderNotInstalled
+                             || _lightStatus   == ShaderConnectionStatus.ShaderNotInstalled
+                             || _godRaysStatus == ShaderConnectionStatus.ShaderNotInstalled
+                             || godRaysOldShader
+                             || _opticsStatus  == ColorConnectionStatus.ShaderNotFound
+                             || _colorStatus   == ColorConnectionStatus.ShaderNotFound;
+        if (anyMissingShader && _shaderInstaller.HasBundledShaders && _workspaceMode != 3)
+        {
+            ImGui.SameLine(0, 8);
+            if (ImGui.SmallButton(godRaysOldShader ? "Update Shaders" : "Install Shaders"))
+                _workspaceMode = 3;
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Open Settings -> Guided Shader Setup to install/update the core .fx shaders.");
+        }
+
+        // Compact 1-Click ReShade / GShade Reload pill button (Bridge v1.3.1+ full, v1.3.2+ Smart Fast Reload)
+        long nowBarMs = Environment.TickCount64;
+        bool barReloadSupported = ver >= 10301u;
+        bool barFastReload = ver >= 10302u;
+        bool barReloadEnabled = barReloadSupported && nowBarMs >= _reshadeReloadCooldownUntilMs;
+        string barReloadTip = _reshadeReloadPending
+            ? "Reloading ReShade / GShade effects..."
+            : !barReloadSupported
+                ? $"Reload ReShade requires Bridge v1.3.1+ (currently v{ver / 10000}.{(ver / 100) % 100}.{ver % 100}).\nRestart FFXIV once to load the updated embedded Bridge."
+                : !barReloadEnabled
+                    ? "Cooldown active — please wait a moment before reloading again."
+                    : barFastReload
+                        ? "Click: Smart Fast Reload (Helesthetic shaders only — preserves cache for all other shaders)\nShift+Click: Full Reload all ReShade / GShade shaders"
+                        : "Reload ReShade / GShade effects (Full Reload).\nTip: Restart FFXIV once to activate Bridge v1.3.2 Smart Fast Reload (< 2s).";
+
+        ImGui.SameLine(0, 6);
+        if (StudioTheme.DrawReloadPillButton("##reshade_reload_bar", barReloadEnabled, _reshadeReloadPending, barReloadTip))
+            TriggerReshadeReload(ImGui.GetIO().KeyShift);
+
+        if (nowBarMs < _reshadeReloadNoticeUntilMs && !string.IsNullOrEmpty(_reshadeReloadNotice))
+        {
+            ImGui.SameLine(0, 5);
+            StudioTheme.DrawVersionPill("Reloaded", StudioTheme.StatusGreen, _reshadeReloadNotice);
+        }
+    }
+
+    private uint GetActiveBridgeVersion() =>
+        Math.Max(Math.Max(_lightIpc?.BridgeVersion ?? 0u, _colorIpc?.BridgeVersion ?? 0u),
+                 Math.Max(Math.Max(_opticsIpc?.BridgeVersion ?? 0u, _ssgiIpc?.BridgeVersion ?? 0u), _godRaysIpc?.BridgeVersion ?? 0u));
+
+    private string TriggerReshadeReload(bool forceFull = false)
+    {
+        uint ver = GetActiveBridgeVersion();
+        if (ver < 10301u)
+            return "Reload ReShade requires Bridge v1.3.1+. Restart FFXIV once to load the updated embedded Bridge.";
+
+        long nowMs = Environment.TickCount64;
+        if (_reshadeReloadPending)
+            return "ReShade reload already in progress...";
+        if (nowMs < _reshadeReloadCooldownUntilMs)
+        {
+            double rem = (_reshadeReloadCooldownUntilMs - nowMs) / 1000.0;
+            return $"Please wait {rem:0.0}s before reloading ReShade again.";
+        }
+
+        _reshadeReloadBaseline = _godRaysIpc?.ReloadCompletedCount ?? 0u;
+        _reshadeReloadPending = true;
+        _reshadeReloadCooldownUntilMs = nowMs + 2000;
+        _reshadeReloadDeadlineMs = nowMs + (forceFull ? 8000 : 5000);
+
+        _reshadeReloadSeqCounter = (_reshadeReloadSeqCounter % 65535u) + 1u;
+        uint targetMask = 0x1Fu;
+        if (!forceFull && _shaderInstaller != null && _shaderInstaller.LastModifiedCoreMask != 0u)
+        {
+            targetMask = _shaderInstaller.LastModifiedCoreMask & 0x1Fu;
+            _shaderInstaller.ClearLastModifiedCoreMask();
+        }
+
+        _reshadeReloadReqSeq = _reshadeReloadSeqCounter
+                             | ((targetMask & 0x1Fu) << 16)
+                             | (forceFull ? 0x01000000u : 0u);
+
+        return (forceFull || ver < 10302u)
+            ? "Full-reloading all ReShade / GShade shaders..."
+            : "Fast-reloading Helesthetic core shaders...";
     }
 
     private void SaveFullScenePreset(string rawName)
@@ -1183,7 +1430,7 @@ public sealed class Plugin : IDalamudPlugin
                 cPos = Vector3.Zero;
                 cFwd = Vector3.UnitZ;
             }
-            FullScenePresetDto.SaveToFile(path, _studioState, _ssgiState, _colorState, cPos, cFwd);
+            FullScenePresetDto.SaveToFile(path, _studioState, _ssgiState, _godRaysState, _colorState, cPos, cFwd);
             RefreshScenePresetList();
             _sceneToast = $"Saved full scene: {safe}.json";
         }
@@ -1197,7 +1444,7 @@ public sealed class Plugin : IDalamudPlugin
             cPos = Vector3.Zero;
             cFwd = Vector3.UnitZ;
         }
-        if (FullScenePresetDto.LoadFromFile(path, _studioState, _ssgiState, _colorState, cPos, cFwd))
+        if (FullScenePresetDto.LoadFromFile(path, _studioState, _ssgiState, _godRaysState, _colorState, cPos, cFwd))
             _sceneToast = $"Loaded full scene: {Path.GetFileNameWithoutExtension(path)}";
         else
             _sceneToast = "Failed to load full scene preset.";

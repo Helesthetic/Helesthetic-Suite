@@ -30,6 +30,7 @@ public sealed class StudioConfig : IPluginConfiguration
 
     // --- 3. Default Module Guards & Behavior ---
     public bool DefaultSsgiGposeOnly { get; set; } = true;
+    public bool DefaultGodRaysGposeOnly { get; set; } = true;
     public bool DefaultDofGposeOnly { get; set; } = true;
     public bool DefaultColorGposeOnly { get; set; } = false;
     public int DefaultSpawnAnchorMode { get; set; } = 0; // 0=Camera Focus, 1=Target, 2=Local Player
@@ -40,6 +41,8 @@ public sealed class StudioConfig : IPluginConfiguration
     public bool SavedLightActive { get; set; } = false;
     public bool SavedSsgiEnabled { get; set; } = false;
     public bool SavedSsgiGposeOnly { get; set; } = true;
+    public bool SavedGodRaysEnabled { get; set; } = false;
+    public bool SavedGodRaysGposeOnly { get; set; } = true;
     public bool SavedColorEnabled { get; set; } = false;
     public bool SavedColorGposeOnly { get; set; } = false;
     public bool SavedDofEnabled { get; set; } = false;
@@ -62,6 +65,7 @@ public sealed class StudioConfig : IPluginConfiguration
         AutoHideGizmosOutsideLighting = false;
 
         DefaultSsgiGposeOnly = true;
+        DefaultGodRaysGposeOnly = true;
         DefaultDofGposeOnly = true;
         DefaultColorGposeOnly = false;
         DefaultSpawnAnchorMode = 0;

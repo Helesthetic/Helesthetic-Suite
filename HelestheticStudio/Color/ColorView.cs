@@ -1047,7 +1047,7 @@ public sealed class ColorView
 
     private bool SliderWithUndo(string label, ref float val, float min, float max, string fmt, float? rightClickResetVal = null)
     {
-        bool changed = ImGui.SliderFloat(label, ref val, min, max, fmt);
+        bool changed = StudioTheme.SliderFloatGlass(label, ref val, min, max, fmt);
         if (ImGui.IsItemActivated()) _state.PushUndo();
 
         if (rightClickResetVal.HasValue && ImGui.IsItemHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
@@ -1065,7 +1065,7 @@ public sealed class ColorView
 
     private bool SliderIntWithUndo(string label, ref int val, int min, int max, int? rightClickResetVal = null)
     {
-        bool changed = ImGui.SliderInt(label, ref val, min, max);
+        bool changed = StudioTheme.SliderIntGlass(label, ref val, min, max);
         if (ImGui.IsItemActivated()) _state.PushUndo();
 
         if (rightClickResetVal.HasValue && ImGui.IsItemHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Right))

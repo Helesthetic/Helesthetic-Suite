@@ -1,5 +1,6 @@
 // ============================================================================
-//  Helesthetic_StudioLight.fx  (v1.3.0)
+//  Helesthetic_StudioLight.fx  (v1.5.0)
+//  @version 1.5.0
 //  Pure Plugin-Driven 8-Light Studio Lighting, Contact-Hardening Shadows,
 //  and V-Ray Style Tube / Ring / 3D Curved Spline Lights + Visible 3D Neon
 //  for FFXIV GPose — 100% Controlled by HelestheticStudio Dalamud Plugin

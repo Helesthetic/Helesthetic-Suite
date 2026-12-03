@@ -1,5 +1,6 @@
 // ============================================================================
 //  Helesthetic_OpticsDOF.fx  (v1.0.0)
+//  @version 1.0.0
 //  Pure Plugin-Driven Physically-Based Camera Optics & Depth of Field Renderer
 //  for FFXIV — 100% Controlled by HelestheticColor Dalamud Plugin (/hcolor)
 //  via HelestheticStudioBridge.addon64 v1.4.0+ (Channel 3: HelestheticOpticsIPC_v1)

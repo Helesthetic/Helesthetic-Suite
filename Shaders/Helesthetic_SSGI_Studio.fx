@@ -1,5 +1,6 @@
 // ============================================================================
-//  Helesthetic_SSGI_Studio.fx
+//  Helesthetic_SSGI_Studio.fx  (v1.0.0)
+//  @version 1.0.0
 //  Bridge-Driven Horizon-Based SSGI & AO for Helesthetic Studio v2.0
 //
 //  Driven via Unified Quad-Channel Bridge v1.5.0+ (Channel 4: HSG_*):

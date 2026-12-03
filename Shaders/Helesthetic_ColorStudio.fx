@@ -1,5 +1,6 @@
 // ============================================================================
 //  Helesthetic_ColorStudio.fx  (v1.0.0)
+//  @version 1.0.0
 //  Pure Plugin-Driven Universal Camera ISP & 32-Bit Color Grading Engine
 //  for FFXIV — 100% Controlled by HelestheticColor Dalamud Plugin (/hcolor)
 //  via HelestheticStudioBridge.addon64 v1.3.0+ (Channel 2: HelestheticColorIPC_v1)
