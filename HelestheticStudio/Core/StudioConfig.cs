@@ -72,6 +72,8 @@ public sealed class StudioConfig : IPluginConfiguration
 
     // --- 6. Engine v2.0 Features ---
     public bool EnableNativePreUi { get; set; } = false; // Renders ReShade before FFXIV Nameplates & HUD (replaces FFKeepUI)
+    public bool EnableGBufferCapture { get; set; } = false; // Captures FFXIV G-Buffer RT0..RT2 (Phase 3A)
+    public bool GBufferUseSecondaryMrt { get; set; } = false; // false = Primary MRT (#1), true = Secondary MRT (#2)
 
     public void ResetToDefaults()
     {
@@ -119,5 +121,7 @@ public sealed class StudioConfig : IPluginConfiguration
         VerticalPreviewKeyAlt = false;
 
         EnableNativePreUi = false;
+        EnableGBufferCapture = false;
+        GBufferUseSecondaryMrt = false;
     }
 }

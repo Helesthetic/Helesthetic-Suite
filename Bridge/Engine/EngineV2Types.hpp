@@ -7,8 +7,8 @@
 //  PID-scoped MMF + Lock-Free Seqlock (100% backward compatible with v1.x)
 // ============================================================================
 static constexpr uint32_t HSE2_CFG_MAGIC        = 0x48453243u; // 'HE2C'
-static constexpr uint32_t HSE2_CFG_VERSION      = 1u;
-static constexpr const wchar_t *HSE2_CFG_PREFIX = L"Local\\HelestheticEngineV2IPC_v1";
+static constexpr uint32_t HSE2_CFG_VERSION      = 2u;
+static constexpr const wchar_t *HSE2_CFG_PREFIX = L"Local\\HelestheticEngineV2IPC_v2";
 
 static constexpr uint32_t HSE2_ST_MAGIC         = 0x48453253u; // 'HE2S'
 static constexpr uint32_t HSE2_ST_VERSION       = 1u;
@@ -17,10 +17,11 @@ static constexpr const wchar_t *HSE2_ST_PREFIX  = L"Local\\HelestheticEngineV2St
 static constexpr uint32_t HSE2_MAX_PASS_RECORDS = 256u;
 
 // Feature flags on HSEngineV2ConfigV1::featureFlags
-static constexpr uint32_t HSE2_FEAT_PRE_UI          = (1u << 0);
-static constexpr uint32_t HSE2_FEAT_GBUFFER         = (1u << 1);
-static constexpr uint32_t HSE2_FEAT_PRE_TONEMAP     = (1u << 2);
-static constexpr uint32_t HSE2_FEAT_MOTION_VECTORS  = (1u << 3);
+static constexpr uint32_t HSE2_FEAT_PRE_UI            = (1u << 0);
+static constexpr uint32_t HSE2_FEAT_GBUFFER           = (1u << 1);
+static constexpr uint32_t HSE2_FEAT_PRE_TONEMAP       = (1u << 2);
+static constexpr uint32_t HSE2_FEAT_MOTION_VECTORS    = (1u << 3);
+static constexpr uint32_t HSE2_FEAT_GBUFFER_SECONDARY = (1u << 4); // 0 = Primary MRT (#29), 1 = Secondary MRT (#68)
 
 // Feature availability states reported per v2.0 subsystem (PatchWatch contract)
 enum HSE2FeatureState : uint32_t
@@ -44,11 +45,14 @@ static constexpr uint32_t HSE2_PASS_FLAG_RES_MATCHES_SWP  = (1u << 4);
 struct HSEngineV2ConfigV1
 {
     uint32_t magic;              // HSE2_CFG_MAGIC ('HE2C')
-    uint32_t version;            // HSE2_CFG_VERSION (1)
+    uint32_t version;            // HSE2_CFG_VERSION (2)
     uint32_t sequence;           // Seqlock counter (odd = writing, even = stable)
-    uint32_t featureFlags;       // Reserved for Phase 2-5 feature toggles (0 in Phase 0)
+    uint32_t featureFlags;       // HSE2_FEAT_*
     uint32_t activeModulesMask;  // Bitmask of active channels (0 = all idle -> 0% overhead)
     uint32_t capturePassSeq;     // Increment to request a 1-frame FFXIV render pass capture
+    float    camRight[4];        // xyz = World Camera Right,   w = hasValidCamera (1.0 or 0.0)
+    float    camUp[4];           // xyz = World Camera Up,      w = 0.0
+    float    camFwd[4];          // xyz = World Camera Forward, w = 0.0
     uint32_t reserved[6];
 };
 
@@ -92,6 +96,6 @@ struct HSEngineV2StatusV1
 
 #pragma pack(pop)
 
-static_assert(sizeof(HSEngineV2ConfigV1)   == 48,    "HSEngineV2ConfigV1 size mismatch");
+static_assert(sizeof(HSEngineV2ConfigV1)   == 96,    "HSEngineV2ConfigV1 size mismatch");
 static_assert(sizeof(HSRenderPassRecordV1) == 80,    "HSRenderPassRecordV1 size mismatch");
 static_assert(sizeof(HSEngineV2StatusV1)   == 20544, "HSEngineV2StatusV1 size mismatch");

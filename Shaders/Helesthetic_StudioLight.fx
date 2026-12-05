@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_StudioLight.fx  (v1.6.3)
-//  @version 1.6.3
+//  Helesthetic_StudioLight.fx  (v1.8.3)
+//  @version 1.8.3
 //  Pure Plugin-Driven 8-Light Studio Lighting, Contact-Hardening Shadows,
 //  and V-Ray Style Tube / Ring / 3D Curved Spline Lights + Visible 3D Neon
 //  for FFXIV GPose — 100% Controlled by HelestheticStudio Dalamud Plugin
@@ -80,10 +80,23 @@ uniform float4 HSB_IesLUT[32]              < hidden = true; >; // 4 IES slots x 
 uniform float4 HSB_StageMask0              < hidden = true; > = float4(0.0, 100.0, 0.05, 0.0); // active, cutoffZ, feather, replaceFloor
 uniform float4 HSB_StageFloorPos           < hidden = true; > = float4(0.0, 0.0, 3.0, 0.0);    // viewPos.xyz, 0
 uniform float4 HSB_StageFloorUp            < hidden = true; > = float4(0.0, 1.0, 0.0, 0.0);    // viewUp.xyz, 0
+uniform int    HSB_HasGBuffer              < hidden = true; > = 0;                             // Engine v2.0 Phase 3: 1 = HS_GBUF_RT0..2 bound
+uniform float4 HSB_CamRight                < hidden = true; > = float4(1.0, 0.0, 0.0, 0.0);    // World->View Camera Right.xyz, w = valid
+uniform float4 HSB_CamUp                   < hidden = true; > = float4(0.0, 1.0, 0.0, 0.0);    // World->View Camera Up.xyz
+uniform float4 HSB_CamFwd                  < hidden = true; > = float4(0.0, 0.0, 1.0, 0.0);    // World->View Camera Forward.xyz
 
 namespace HelestheticStudioLight
 {
     uniform uint FrameCount < source = "framecount"; >;
+
+    // Engine v2.0 Phase 3A: Optional FFXIV G-Buffer semantic textures (bound by HelestheticStudioBridge v1.6.2+)
+    texture TexHSGBuf0 : HS_GBUF_RT0;
+    texture TexHSGBuf1 : HS_GBUF_RT1;
+    texture TexHSGBuf2 : HS_GBUF_RT2;
+
+    sampler sHSGBuf0 { Texture = TexHSGBuf0; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sHSGBuf1 { Texture = TexHSGBuf1; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sHSGBuf2 { Texture = TexHSGBuf2; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
 
     // ========================================================================
     //  TEXTURES & SAMPLERS (Dual RGBA16F for 8 Independent Progressive Shadows)
@@ -872,6 +885,30 @@ namespace HelestheticStudioLight
         return Median5(dL, dR, dU, dD, dC);
     }
 
+    // Engine v2.0 Phase 3B: Decode FFXIV World-Space G-Buffer Normal (RT0) -> Shader View Space
+    bool TrySampleGBufferViewNormal(float2 uv, out float3 outViewN)
+    {
+        outViewN = float3(0.0, 0.0, -1.0);
+        if (HSB_HasGBuffer == 0 || HSB_CamRight.w < 0.5)
+            return false;
+
+        float3 raw = tex2Dlod(sHSGBuf0, float4(uv, 0, 0)).rgb;
+        if (dot(raw, raw) < 1e-4)
+            return false;
+
+        float3 wN = raw * 2.0 - 1.0;
+        float len2 = dot(wN, wN);
+        if (len2 < 1e-4)
+            return false;
+
+        wN *= rsqrt(len2);
+        outViewN = normalize(float3(
+            dot(wN, HSB_CamRight.xyz),
+            dot(wN, HSB_CamUp.xyz),
+            dot(wN, HSB_CamFwd.xyz)) + 1e-6);
+        return true;
+    }
+
     float3 ReconstructNormal(float2 uv, float centerDepth, float3 centerPos)
     {
         // Use Median5-sealed depth so FFXIV dithered hair cards don't produce checkerboard cliff normals!
@@ -1247,6 +1284,8 @@ namespace HelestheticStudioLight
         float3 viewDir,
         float3 pseudoAlbedo,
         float  skinAffinity,
+        float  pixelRoughness,
+        float  pixelSpecMult,
         float  normalVar,
         float  hairEdgeFactor,
         ResolvedLight Lgt,
@@ -1560,8 +1599,8 @@ namespace HelestheticStudioLight
 
         if (!customSpec)
             specL = L;
-        float rough = GetSurfaceRoughness();
-        float alpha = saturate(max(rough * rough, 0.045) + normalVar * 0.72 + hairEdgeFactor * 0.45);
+        float rough = clamp(pixelRoughness, 0.06, 0.98);
+        float alpha = saturate(max(rough * rough, 0.025) + normalVar * 0.72 + hairEdgeFactor * 0.45);
         float alphaPrime = alpha;
         float areaNorm = 1.0;
 
@@ -1594,8 +1633,8 @@ namespace HelestheticStudioLight
 
         float F = 0.04 + 0.96 * pow(1.0 - saturate(dot(H, viewDir)), 5.0) * (1.0 - hairEdgeFactor * 0.90);
         float specMask = smoothstep(-0.15, 0.35, NdotL) * (1.0 - hairEdgeFactor * 0.96);
-        float spec = D * F * (0.25 / max(NdotV + 0.25, 0.25)) * GetSpecularStrength() * specMask;
-        spec = min(spec, 1.65);
+        float spec = D * F * (0.25 / max(NdotV + 0.25, 0.25)) * GetSpecularStrength() * pixelSpecMult * specMask;
+        spec = min(spec, 1.85);
 
         float3 diffuseTerm  = pseudoAlbedo * diffuseFactor;
         float3 specTint     = lerp(float3(1.0, 1.0, 1.0), saturate(pseudoAlbedo * 1.15), 0.35);
@@ -1617,6 +1656,10 @@ namespace HelestheticStudioLight
             return float4(0.0, 0.0, -1.0, centerDepth);
 
         float3 viewPos = GetViewPos(uv, centerDepth);
+        float3 gbNormal;
+        if (TrySampleGBufferViewNormal(uv, gbNormal))
+            return float4(gbNormal, centerDepth);
+
         float3 normal  = ReconstructNormal(uv, centerDepth, viewPos);
         return float4(normal, centerDepth);
     }
@@ -1627,6 +1670,10 @@ namespace HelestheticStudioLight
             return float4(0.0, 0.0, -1.0, 1.0);
 
         float4 center = tex2Dlod(texSamp, float4(uv, 0, 0));
+        // Engine v2.0 Phase 3B: Native G-Buffer normals are already per-pixel smooth & exact — skip expensive A-trous blur!
+        if (HSB_HasGBuffer != 0 && HSB_CamRight.w > 0.5)
+            return center;
+
         float smoothRad = GetNormalSmoothRadius();
         float skyCut = GetSkyCutoff();
         if (smoothRad <= 0.01 || center.a >= skyCut)
@@ -2627,6 +2674,30 @@ namespace HelestheticStudioLight
             return float4(lerp(float3(0.08, 0.12, 0.30), float3(0.15, 0.95, 0.50), conf), 1.0);
         }
 
+        // Engine v2.0 Phase 3A: Live G-Buffer Inspector (Left 70% = RGB, Right 30% = Alpha)
+        if (debugView >= 6 && debugView <= 8)
+        {
+            if (HSB_HasGBuffer == 0)
+            {
+                float checker = step(0.5, frac((floor(pos.x * 0.0625) + floor(pos.y * 0.0625)) * 0.5));
+                float3 standby = lerp(float3(0.18, 0.07, 0.05), float3(0.28, 0.12, 0.07), checker);
+                return float4(lerp(origSRGB * 0.35, standby, 0.55), 1.0);
+            }
+
+            float4 gb = (debugView == 6)
+                ? tex2Dlod(sHSGBuf0, float4(uv, 0, 0))
+                : ((debugView == 7)
+                    ? tex2Dlod(sHSGBuf1, float4(uv, 0, 0))
+                    : tex2Dlod(sHSGBuf2, float4(uv, 0, 0)));
+
+            const float alphaSplitX = 0.70;
+            if (abs(uv.x - alphaSplitX) < ReShade::PixelSize.x * 1.5)
+                return float4(0.20, 0.90, 1.00, 1.0);
+            if (uv.x > alphaSplitX)
+                return float4(gb.aaa, 1.0);
+            return float4(saturate(gb.rgb), 1.0);
+        }
+
         float3 anchorPos   = float3(0.0, 0.0, max(HSB_AnchorDepth, 0.2));
         float  effSceneDim = HSB_SceneDimming;
         float  effBgDim    = HSB_BackdropDimming;
@@ -2656,7 +2727,17 @@ namespace HelestheticStudioLight
             float3 viewDir   = normalize(-viewPos);
             float3 normal    = normalize(tex2Dlod(sNormalV,   float4(uv, 0, 0)).xyz + 1e-6);
             float3 rawNormal = normalize(tex2Dlod(sNormalRaw, float4(uv, 0, 0)).xyz + 1e-6);
-            float  normalVar = saturate((1.0 - saturate(dot(rawNormal, normal))) * 2.5);
+
+            bool   hasGbPixel = false;
+            float3 gb0Raw     = float3(0.0, 0.0, 0.0);
+            if (HSB_HasGBuffer != 0 && HSB_CamRight.w > 0.5)
+            {
+                gb0Raw = tex2Dlod(sHSGBuf0, float4(uv, 0, 0)).rgb;
+                hasGbPixel = (dot(gb0Raw, gb0Raw) > 1e-4);
+            }
+
+            // When native G-Buffer normal is valid, skip depth-noise smoothing penalty so fine detail stays crisp
+            float  normalVar = hasGbPixel ? 0.0 : saturate((1.0 - saturate(dot(rawNormal, normal))) * 2.5);
 
             float4 shadA, shadB;
             SampleUpsampledShadowsDual(uv, centerDepth, shadA, shadB);
@@ -2672,7 +2753,62 @@ namespace HelestheticStudioLight
 
             float3 chroma = origLinear / max(lum, 0.02);
             float skinMask = saturate((chroma.r - chroma.b) * 1.6) * saturate((chroma.r - chroma.g * 0.88) * 2.5);
-            float skinAffinity = lerp(0.18, 1.0, skinMask);
+            float skinAffinity   = lerp(0.18, 1.0, skinMask);
+            float pixelRoughness = GetSurfaceRoughness();
+            float pixelSpecMult  = 1.0;
+            float hairZoneMask   = 0.0;
+
+            if (hasGbPixel)
+            {
+                float4 gb1 = tex2Dlod(sHSGBuf1, float4(uv, 0, 0)); // R=Spec/Metal, G=Roughness, B=Skin SSS Mask, A=Material/Shading ID
+                float3 gb2 = tex2Dlod(sHSGBuf2, float4(uv, 0, 0)).rgb; // Unlit Albedo (used for micro-AO & forward-hair mismatch check)
+
+                // Exact FFXIV Dawntrail Hair detection using Material/Shading ID (RT1.a ~= 0) + non-skin (RT1.b low):
+                // catches 100% of hair uniformly (both red & olive-green RT1 strands) without patchy mismatch!
+                float2 hPx = ReShade::PixelSize * 1.5;
+                float4 gb1L = tex2Dlod(sHSGBuf1, float4(uv + float2(-hPx.x,   0.0), 0, 0));
+                float4 gb1R = tex2Dlod(sHSGBuf1, float4(uv + float2( hPx.x,   0.0), 0, 0));
+                float4 gb1U = tex2Dlod(sHSGBuf1, float4(uv + float2(  0.0, -hPx.y), 0, 0));
+                float4 gb1D = tex2Dlod(sHSGBuf1, float4(uv + float2(  0.0,  hPx.y), 0, 0));
+
+                float hC = (1.0 - smoothstep(0.08, 0.22, gb1.a))  * (1.0 - smoothstep(0.22, 0.38, gb1.b));
+                float hL = (1.0 - smoothstep(0.08, 0.22, gb1L.a)) * (1.0 - smoothstep(0.22, 0.38, gb1L.b));
+                float hR = (1.0 - smoothstep(0.08, 0.22, gb1R.a)) * (1.0 - smoothstep(0.22, 0.38, gb1R.b));
+                float hU = (1.0 - smoothstep(0.08, 0.22, gb1U.a)) * (1.0 - smoothstep(0.22, 0.38, gb1U.b));
+                float hD = (1.0 - smoothstep(0.08, 0.22, gb1D.a)) * (1.0 - smoothstep(0.22, 0.38, gb1D.b));
+                hairZoneMask = max(hC, max(max(hL, hR), max(hU, hD)) * 0.80);
+
+                // Keep seamless pseudoAlbedo from BackBuffer everywhere so FFXIV's own baked shadows
+                // (under bangs, chin, eyelids, cleavage, hair strands) and wispy transparent bang tips stay 100% seamless!
+                // Use RT2 only to measure gameMicroAO and detect forward-transparent hair tips over forehead skin.
+                float3 rawUnlitAlbedo  = max(SRGBToLinear(gb2), 0.015);
+                float  litToUnlitRatio = saturate(Luma(origLinear) / max(Luma(rawUnlitAlbedo), 0.03));
+                float  gameMicroAO     = lerp(0.30, 1.0, pow(litToUnlitRatio, 0.65));
+
+                float3 origNormChroma  = origLinear / max(Luma(origLinear), 0.02);
+                float3 gbNormChroma    = rawUnlitAlbedo / max(Luma(rawUnlitAlbedo), 0.02);
+                float  chromaDiff      = length(origNormChroma - gbNormChroma);
+                float  gbSurfaceMatch  = 1.0 - smoothstep(0.35, 0.95, chromaDiff);
+
+                // Per-pixel roughness modulated by user's artistic Surface Roughness slider (neutral at 0.48);
+                // uniform silky hair roughness across all hair strands (zero red-vs-green patching!).
+                float roughBias = clamp(GetSurfaceRoughness() / 0.48, 0.30, 2.20);
+                float baseRough = clamp(lerp(0.08, 0.96, gb1.g) * roughBias, 0.06, 0.98);
+                float hairRough = clamp(0.56 * roughBias, 0.38, 0.82);
+                pixelRoughness  = lerp(baseRough, hairRough, hairZoneMask);
+
+                // Micro-normal specular AA (2 neighbor taps, zero derivative-in-branch hazard)
+                float2 nPx = ReShade::PixelSize;
+                float3 nR  = normalize(tex2Dlod(sNormalRaw, float4(uv + float2(nPx.x, 0.0), 0, 0)).xyz + 1e-6);
+                float3 nD  = normalize(tex2Dlod(sNormalRaw, float4(uv + float2(0.0, nPx.y), 0, 0)).xyz + 1e-6);
+                float  nDeriv = saturate((length(nR - normal) + length(nD - normal)) * 0.22);
+                pixelRoughness = max(pixelRoughness, lerp(0.0, 0.26, nDeriv));
+
+                // Per-pixel specular reflectance & true Skin SSS mask (gated on surface match so wispy bangs don't glow peach)
+                float baseSpec = lerp(0.35, 1.45, gb1.r) * lerp(0.45, 1.0, gameMicroAO);
+                pixelSpecMult  = lerp(baseSpec, 0.55, hairZoneMask);
+                skinAffinity   = smoothstep(0.22, 0.65, gb1.b) * (1.0 - hairZoneMask) * lerp(0.25, 1.0, gbSurfaceMatch);
+            }
 
             // FOV-invariant 8-neighbor geometric slope guard (works identically from FOV 10° telephoto to 80° wide!)
             float2 ePx = ReShade::PixelSize;
@@ -2689,7 +2825,7 @@ namespace HelestheticStudioLight
             float hairEdgeFactor = smoothstep(2.6, 8.0, edgeSlope);
 
             // Prevent 1-pixel bright alpha-hair fringe pixels from being amplified into white/cyan sparkles
-            if (hairEdgeFactor > 0.05)
+            if ((!hasGbPixel || hairZoneMask > 0.20) && hairEdgeFactor > 0.05)
             {
                 float lL = Luma(SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2(-ePx.x, 0.0), 0, 0)).rgb));
                 float lR = Luma(SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2( ePx.x, 0.0), 0, 0)).rgb));
@@ -2705,13 +2841,14 @@ namespace HelestheticStudioLight
 
             float distBehindSubject = viewPos.z - anchorPos.z;
             float bgMask = smoothstep(effBgStart, effBgStart + effBgRange, distBehindSubject);
-            // Smoothly soften low-poly studio dome / backdrop normals far behind the subject
+            // Smoothly soften low-poly studio dome / backdrop normals far behind the subject (gentle when G-Buffer active)
             float bgDomeSmooth = smoothstep(max(effBgStart * 0.65, 0.45), effBgStart + effBgRange * 0.75, distBehindSubject);
-            normal = normalize(lerp(normal, viewDir, bgDomeSmooth * 0.72) + 1e-6);
+            normal = normalize(lerp(normal, viewDir, bgDomeSmooth * (hasGbPixel ? 0.15 : 0.72)) + 1e-6);
 
             float shadArr[8] = { shadA.x, shadA.y, shadA.z, shadA.w, shadB.x, shadB.y, shadB.z, shadB.w };
             float3 studioLight = float3(0.0, 0.0, 0.0);
             int lightCount = clamp(HSB_LightCount, 0, HSL_MAX_LIGHTS);
+            float effHairEdge = hasGbPixel ? (hairEdgeFactor * lerp(0.25, 0.92, hairZoneMask)) : hairEdgeFactor;
 
             [loop]
             for (int i = 0; i < lightCount; ++i)
@@ -2721,7 +2858,7 @@ namespace HelestheticStudioLight
                     continue;
 
                 float sv = (RL.shadowSlot >= 0 && RL.shadowSlot < 8) ? shadArr[RL.shadowSlot] : 1.0;
-                studioLight += EvaluateStudioLight(viewPos, normal, viewDir, pseudoAlbedo, skinAffinity, normalVar, hairEdgeFactor, RL, sv);
+                studioLight += EvaluateStudioLight(viewPos, normal, viewDir, pseudoAlbedo, skinAffinity, pixelRoughness, pixelSpecMult, normalVar, effHairEdge, RL, sv);
             }
 
             studioLight *= exp2(effExpEV);

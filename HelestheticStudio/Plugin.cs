@@ -594,7 +594,9 @@ public sealed class Plugin : IDalamudPlugin
             if (_stageState.Enabled) activeMask |= (1u << 6);
             uint featureFlags = 0u;
             if (_config.EnableNativePreUi) featureFlags |= EngineV2BridgeIpc.FeatureFlagPreUi;
-            _engineV2Ipc.PublishConfig(featureFlags, activeMask);
+            if (_config.EnableGBufferCapture) featureFlags |= EngineV2BridgeIpc.FeatureFlagGBuffer;
+            if (_config.GBufferUseSecondaryMrt) featureFlags |= EngineV2BridgeIpc.FeatureFlagGBufferSecondary;
+            _engineV2Ipc.PublishConfig(featureFlags, activeMask, _cam);
         }
     }
 

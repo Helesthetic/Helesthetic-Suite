@@ -13,11 +13,11 @@
 
 using namespace reshade::api;
 
-extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.6.1";
+extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.6.4";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "v1.6.1 - Unified 8-Channel ReShade Bridge for Helesthetic Studio (20 Studio Lights + Stage 3D + ColorStudio + OpticsDOF + Live-FOV SSGI + 3D GodRays + Vertical Previewer + Engine v2.0 Native Pre-UI & Pass Logger).";
+    "v1.6.4 - Unified 8-Channel ReShade Bridge for Helesthetic Studio (20 Studio Lights + Stage 3D + ColorStudio + OpticsDOF + Live-FOV SSGI + 3D GodRays + Vertical Previewer + Engine v2.0 Native Pre-UI & Full PBR G-Buffer).";
 
-static constexpr uint32_t HS_BRIDGE_VERSION = 10601u; // v1.6.1 (Phase 2 Native Pre-UI)
+static constexpr uint32_t HS_BRIDGE_VERSION = 10604u; // v1.6.4 (Hot-reload SRV unbind safety fix)
 
 // Safe lifecycle state (outside Windows Loader Lock + atomic render-thread callback drain)
 static HMODULE           g_hModule = nullptr;

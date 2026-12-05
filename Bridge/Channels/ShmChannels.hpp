@@ -48,6 +48,10 @@ struct StudioUniforms
     effect_uniform_variable stageMask0 = { 0 };    // active, cutoffZ, feather, replaceFloor
     effect_uniform_variable stageFloorPos = { 0 }; // propPos.xyz, 0
     effect_uniform_variable stageFloorUp = { 0 };  // propUp.xyz, 0
+    effect_uniform_variable hasGBuffer = { 0 };    // Engine v2.0 Phase 3: 1 when HS_GBUF_RT0..2 are bound
+    effect_uniform_variable camRight = { 0 };      // Engine v2.0 Phase 3B: World->View camera basis X
+    effect_uniform_variable camUp = { 0 };         // Engine v2.0 Phase 3B: World->View camera basis Y
+    effect_uniform_variable camFwd = { 0 };        // Engine v2.0 Phase 3B: World->View camera basis Z
 
     bool resolved = false;
 };
@@ -166,6 +170,10 @@ struct SsgiUniforms
     effect_uniform_variable denoise0 = { 0 };
     effect_uniform_variable fade0    = { 0 };
     effect_uniform_variable modesInt = { 0 };
+    effect_uniform_variable hasGBuffer = { 0 };
+    effect_uniform_variable camRight   = { 0 };
+    effect_uniform_variable camUp      = { 0 };
+    effect_uniform_variable camFwd     = { 0 };
     bool resolved = false;
 };
 

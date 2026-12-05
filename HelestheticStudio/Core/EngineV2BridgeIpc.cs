@@ -1,4 +1,5 @@
 using System.IO.MemoryMappedFiles;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -22,6 +23,9 @@ public unsafe struct HSEngineV2ConfigV1
     public uint FeatureFlags;
     public uint ActiveModulesMask;
     public uint CapturePassSeq;
+    public fixed float CamRight[4];
+    public fixed float CamUp[4];
+    public fixed float CamFwd[4];
     public fixed uint Reserved[6];
 }
 
@@ -69,15 +73,16 @@ public struct HSEngineV2StatusHeaderV1
 public sealed unsafe class EngineV2BridgeIpc : IDisposable
 {
     public const uint CfgMagic       = 0x48453243u; // 'HE2C'
-    public const uint CfgVersion     = 1u;
+    public const uint CfgVersion     = 2u;
     public const uint StatusMagic    = 0x48453253u; // 'HE2S'
     public const uint StatusVersion  = 1u;
     public const int  MaxPassRecords = 256;
 
-    public const uint FeatureFlagPreUi         = 1u << 0;
-    public const uint FeatureFlagGBuffer       = 1u << 1;
-    public const uint FeatureFlagPreTonemap    = 1u << 2;
-    public const uint FeatureFlagMotionVectors = 1u << 3;
+    public const uint FeatureFlagPreUi            = 1u << 0;
+    public const uint FeatureFlagGBuffer          = 1u << 1;
+    public const uint FeatureFlagPreTonemap       = 1u << 2;
+    public const uint FeatureFlagMotionVectors    = 1u << 3;
+    public const uint FeatureFlagGBufferSecondary = 1u << 4;
 
     private const uint PassFlagHasDsv        = 1u << 0;
     private const uint PassFlagIsSwapchainRt = 1u << 1;
@@ -85,7 +90,7 @@ public sealed unsafe class EngineV2BridgeIpc : IDisposable
     private const uint PassFlagHasFloatRt    = 1u << 3;
     private const uint PassFlagResMatchesSwp = 1u << 4;
 
-    public static string ConfigIpcName { get; } = $@"Local\HelestheticEngineV2IPC_v1_{Environment.ProcessId}";
+    public static string ConfigIpcName { get; } = $@"Local\HelestheticEngineV2IPC_v2_{Environment.ProcessId}";
     public static string StatusIpcName { get; } = $@"Local\HelestheticEngineV2Status_v1_{Environment.ProcessId}";
 
     private readonly string _diagnosticsDir;
@@ -148,7 +153,7 @@ public sealed unsafe class EngineV2BridgeIpc : IDisposable
         return LastCaptureSummary;
     }
 
-    public void PublishConfig(uint featureFlags, uint activeModulesMask)
+    public void PublishConfig(uint featureFlags, uint activeModulesMask, SharedCameraTracker? cam = null)
     {
         if (_cfgAccessor == null) return;
 
@@ -168,6 +173,31 @@ public sealed unsafe class EngineV2BridgeIpc : IDisposable
                 dst->FeatureFlags = featureFlags;
                 dst->ActiveModulesMask = activeModulesMask;
                 dst->CapturePassSeq = _captureReqSeq;
+
+                if (cam != null && cam.HasCamera)
+                {
+                    Vector3 r = cam.CamRight;
+                    Vector3 u = cam.CamUp;
+                    Vector3 f = cam.CamForward;
+                    dst->CamRight[0] = float.IsFinite(r.X) ? r.X : 1f;
+                    dst->CamRight[1] = float.IsFinite(r.Y) ? r.Y : 0f;
+                    dst->CamRight[2] = float.IsFinite(r.Z) ? r.Z : 0f;
+                    dst->CamRight[3] = 1f;
+
+                    dst->CamUp[0]    = float.IsFinite(u.X) ? u.X : 0f;
+                    dst->CamUp[1]    = float.IsFinite(u.Y) ? u.Y : 1f;
+                    dst->CamUp[2]    = float.IsFinite(u.Z) ? u.Z : 0f;
+                    dst->CamUp[3]    = 0f;
+
+                    dst->CamFwd[0]   = float.IsFinite(f.X) ? f.X : 0f;
+                    dst->CamFwd[1]   = float.IsFinite(f.Y) ? f.Y : 0f;
+                    dst->CamFwd[2]   = float.IsFinite(f.Z) ? f.Z : 1f;
+                    dst->CamFwd[3]   = 0f;
+                }
+                else
+                {
+                    dst->CamRight[3] = 0f;
+                }
 
                 Thread.MemoryBarrier();
                 _cfgSequence++; // even

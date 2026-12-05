@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_SSGI_Studio.fx  (v1.0.1)
-//  @version 1.0.1
+//  Helesthetic_SSGI_Studio.fx  (v1.2.2)
+//  @version 1.2.2
 //  Bridge-Driven Horizon-Based SSGI & AO for Helesthetic Studio v2.0
 //
 //  Driven via Unified Quad-Channel Bridge v1.5.0+ (Channel 4: HSG_*):
@@ -49,12 +49,22 @@ uniform float4 HSG_Ray0     < hidden = true; > = float4(4.50, 0.75, 0.24, 0.45);
 uniform float4 HSG_Ray1     < hidden = true; > = float4(0.035, 60.0, 0.0, 0.50); // normalBias, liveFovDeg, camMotion, splitPos
 uniform float4 HSG_Denoise0 < hidden = true; > = float4(0.90, 0.55, 1.75, 35.0); // tempStr, antiGhost, denoiseRad, edgeSharp
 uniform float4 HSG_Fade0    < hidden = true; > = float4(0.55, 0.45, 0.96, 0.00); // hlProtect, fadeStart, fadeEnd, pad
-uniform int4   HSG_ModesInt < hidden = true; > = int4(4, 8, 1, 0);               // slices, steps, enableTemporal, debugView
+uniform int4   HSG_ModesInt   < hidden = true; > = int4(4, 8, 1, 0);               // slices, steps, enableTemporal, debugView
+uniform int    HSG_HasGBuffer < hidden = true; > = 0;                              // Engine v2.0 Phase 3B: 1 = HS_GBUF_RT0 bound
+uniform float4 HSG_CamRight   < hidden = true; > = float4(1.0, 0.0, 0.0, 0.0);     // World->View Camera Right.xyz, w = valid
+uniform float4 HSG_CamUp      < hidden = true; > = float4(0.0, 1.0, 0.0, 0.0);     // World->View Camera Up.xyz
+uniform float4 HSG_CamFwd     < hidden = true; > = float4(0.0, 0.0, 1.0, 0.0);     // World->View Camera Forward.xyz
 
 uniform uint HSG_FrameCount < source = "framecount"; >;
 
 namespace HelestheticSSGIStudio
 {
+    // Engine v2.0 Phase 3B: Optional FFXIV G-Buffer World-Space Normal & Material textures
+    texture TexHSGBuf0 : HS_GBUF_RT0;
+    texture TexHSGBuf1 : HS_GBUF_RT1;
+    sampler sHSGBuf0 { Texture = TexHSGBuf0; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sHSGBuf1 { Texture = TexHSGBuf1; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+
     texture TexRadiance    { Width = HSGS_RAD_W; Height = HSGS_RAD_H; Format = RGBA16F; };
     texture TexGI          { Width = HSGS_W;     Height = HSGS_H;     Format = RGBA16F; };
     texture TexTemporal    { Width = HSGS_W;     Height = HSGS_H;     Format = RGBA16F; };
@@ -160,6 +170,40 @@ namespace HelestheticSSGIStudio
         return n;
     }
 
+    float3 GetBestNormal(float2 uv, float centerDepth, float3 centerPos, float tanHalfFov)
+    {
+        if (HSG_HasGBuffer != 0 && HSG_CamRight.w > 0.5)
+        {
+            float3 raw = tex2Dlod(sHSGBuf0, float4(uv, 0, 0)).rgb;
+            if (dot(raw, raw) > 1e-4)
+            {
+                float3 wN = raw * 2.0 - 1.0;
+                float len2 = dot(wN, wN);
+                if (len2 > 1e-4)
+                {
+                    wN *= rsqrt(len2);
+                    float3 gbViewN = normalize(float3(
+                        dot(wN, HSG_CamRight.xyz),
+                        dot(wN, HSG_CamUp.xyz),
+                        dot(wN, HSG_CamFwd.xyz)) + 1e-6);
+
+                    // On FFXIV Dawntrail hair (RT1.a ~= 0, non-skin RT1.b low), blend gently with depth normal
+                    // so bangs & hair strands preserve natural ambient occlusion depth uniformly
+                    float4 gb1 = tex2Dlod(sHSGBuf1, float4(uv, 0, 0));
+                    float hairMask = (1.0 - smoothstep(0.08, 0.22, gb1.a))
+                                   * (1.0 - smoothstep(0.22, 0.38, gb1.b));
+                    if (hairMask > 0.05)
+                    {
+                        float3 depthN = ReconstructNormal(uv, centerDepth, centerPos, tanHalfFov);
+                        return normalize(lerp(gbViewN, depthN, hairMask * 0.45) + 1e-6);
+                    }
+                    return gbViewN;
+                }
+            }
+        }
+        return ReconstructNormal(uv, centerDepth, centerPos, tanHalfFov);
+    }
+
     float IntegrateArc(float h1, float h2, float n)
     {
         float cosN = cos(n);
@@ -246,7 +290,7 @@ namespace HelestheticSSGIStudio
 
         float3 viewPos   = GetViewPos(uv, centerDepth, tanHalfFov);
         float3 viewDir   = normalize(-viewPos);
-        float3 normal    = ReconstructNormal(uv, centerDepth, viewPos, tanHalfFov);
+        float3 normal    = GetBestNormal(uv, centerDepth, viewPos, tanHalfFov);
         float3 originPos = viewPos + normal * (HSG_Ray1.x * viewPos.z * 0.05);
 
         float rayRadius       = max(HSG_Ray0.x, 0.2);
@@ -687,11 +731,11 @@ namespace HelestheticSSGIStudio
                 return float4(origSRGB, 1.0);
         }
 
-        if (debugView == 4) // Reconstructed Normals
+        if (debugView == 4) // Normals (G-Buffer Native when active, else Reconstructed)
         {
             float tanHalfFov = tan(radians(clamp(HSG_Ray1.y, 12.0, 120.0)) * 0.5);
             float3 vp = GetViewPos(uv, fullDepth, tanHalfFov);
-            float3 n  = ReconstructNormal(uv, fullDepth, vp, tanHalfFov);
+            float3 n  = GetBestNormal(uv, fullDepth, vp, tanHalfFov);
             return float4(n * 0.5 + 0.5, 1.0);
         }
 

@@ -712,7 +712,43 @@ public sealed class SettingsView
                     ImGui.PopStyleColor();
                 }
 
-                ImGui.BulletText($"Upcoming: G-Buffer [{EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.GBufferState)}] | Pre-Tonemap [{EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.PreTonemapState)}]");
+                bool gbCap = cfg.EnableGBufferCapture;
+                if (ImGui.Checkbox("Enable Native G-Buffer PBR (Real Normals, Material & Albedo)", ref gbCap))
+                {
+                    cfg.EnableGBufferCapture = gbCap;
+                    dirty = true;
+                    _toast = gbCap
+                        ? "Native G-Buffer PBR enabled — StudioLight & SSGI now use FFXIV's true normals, roughness, skin mask & albedo!"
+                        : "Native G-Buffer PBR disabled — returned to v1.x depth normals (0 VRAM overhead).";
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Feeds FFXIV's true G-Buffer Normals, Roughness, Skin SSS Mask, and Unlit Albedo directly into StudioLight & SSGI.\nEliminates depth-normal artifacts on faces/hair, enables per-pixel specular on eyes/metal, and auto-falls back cleanly if disabled.");
+
+                if (cfg.EnableGBufferCapture)
+                {
+                    ImGui.Indent(16f);
+                    int mrtSrc = cfg.GBufferUseSecondaryMrt ? 1 : 0;
+                    ImGui.SetNextItemWidth(260f);
+                    if (ImGui.Combo("G-Buffer MRT Source", ref mrtSrc, "Primary MRT (#1 — Main World/Opaque)\0Secondary MRT (#2 — Overlay/Detail)\0"))
+                    {
+                        cfg.GBufferUseSecondaryMrt = (mrtSrc == 1);
+                        dirty = true;
+                    }
+                    ImGui.Unindent(16f);
+                }
+
+                ImGui.Bullet();
+                ImGui.TextUnformatted("G-Buffer Engine:");
+                ImGui.SameLine(0, 5);
+                Vector4 gbCol = engineV2Ipc.GBufferState switch
+                {
+                    EngineV2FeatureState.Active     => colGreen,
+                    EngineV2FeatureState.FallbackV1 => colRed,
+                    _                               => new Vector4(0.75f, 0.80f, 0.88f, 1f),
+                };
+                ImGui.TextColored(gbCol, EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.GBufferState));
+
+                ImGui.BulletText($"Upcoming: Pre-Tonemap [{EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.PreTonemapState)}]");
 
                 bool canCapture = engineV2Ipc.IsBridgeAlive && !engineV2Ipc.IsCapturePending;
                 if (!canCapture) ImGui.BeginDisabled();

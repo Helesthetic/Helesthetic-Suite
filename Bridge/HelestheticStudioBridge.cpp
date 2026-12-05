@@ -27,26 +27,85 @@
 #include "Channels/PresentStatus.hpp"
 #include "Engine/EngineV2Types.hpp"
 #include "Engine/PreUiInjector.hpp"
+#include "Engine/GBufferCapture.hpp"
 #include "Engine/FramePassLogger.hpp"
 
 // ============================================================================
 //  RESHADE RUNTIME CALLBACKS
 // ============================================================================
+static void OnBridgeReloadedEffects(effect_runtime *runtime)
+{
+    OnReloadedEffects(runtime);
+    MarkGBufferBindingsDirtyForReload();
+}
+
+static void OnBridgeDestroyEffectRuntime(effect_runtime *runtime)
+{
+    OnGBufferDestroyRuntimeOrSwapchain(runtime, runtime != nullptr ? runtime->get_device() : nullptr);
+    OnPreUiDestroyEffectRuntime(runtime);
+}
+
+static void OnBridgeDestroySwapchain(swapchain *swp)
+{
+    OnGBufferDestroyRuntimeOrSwapchain(nullptr, swp != nullptr ? swp->get_device() : nullptr);
+    OnPreUiDestroySwapchain(swp);
+}
+
 static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_view, resource_view)
 {
     CallbackGuard guard;
     if (!guard.entered || runtime == nullptr) return;
 
     if (runtime != g_lastRuntime)
+    {
         ResetUniformCachesForRuntime(runtime);
+        MarkGBufferBindingsDirtyForReload();
+    }
 
     static uint32_t frameTick = 0;
     ++frameTick;
 
+    SyncGBufferBindingsOnBeginEffects(runtime);
+
+    // Read latest live World->View Camera Basis from Channel 8 with zero frame lag
+    float camR[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+    float camU[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
+    float camF[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+    bool  hasCamBasis = false;
+    if (g_e2CfgView != nullptr)
+    {
+        HSEngineV2ConfigV1 e2cfg = {};
+        if (TryReadSeqlock(g_e2CfgView, e2cfg) &&
+            e2cfg.magic == HSE2_CFG_MAGIC && e2cfg.version == HSE2_CFG_VERSION &&
+            e2cfg.camRight[3] > 0.5f)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                camR[i] = SafeFloat(e2cfg.camRight[i], -1.0f, 1.0f, (i == 0) ? 1.0f : 0.0f);
+                camU[i] = SafeFloat(e2cfg.camUp[i],    -1.0f, 1.0f, (i == 1) ? 1.0f : 0.0f);
+                camF[i] = SafeFloat(e2cfg.camFwd[i],   -1.0f, 1.0f, (i == 2) ? 1.0f : 0.0f);
+            }
+            camR[3] = 1.0f;
+            hasCamBasis = true;
+        }
+    }
+
+    const int32_t hasGb = (IsGBufferAvailableForShaders() && hasCamBasis) ? 1 : 0;
+
     UpdateStudioChannel(runtime, frameTick);
+    if (g_u.hasGBuffer.handle != 0) runtime->set_uniform_value_int(g_u.hasGBuffer, &hasGb, 1);
+    if (g_u.camRight.handle   != 0) runtime->set_uniform_value_float(g_u.camRight, camR, 4);
+    if (g_u.camUp.handle      != 0) runtime->set_uniform_value_float(g_u.camUp,    camU, 4);
+    if (g_u.camFwd.handle     != 0) runtime->set_uniform_value_float(g_u.camFwd,   camF, 4);
+
     UpdateColorChannel(runtime, frameTick);
     UpdateOpticsChannel(runtime, frameTick);
     UpdateSsgiChannel(runtime, frameTick);
+    if (g_gu.hasGBuffer.handle != 0) runtime->set_uniform_value_int(g_gu.hasGBuffer, &hasGb, 1);
+    if (g_gu.camRight.handle   != 0) runtime->set_uniform_value_float(g_gu.camRight, camR, 4);
+    if (g_gu.camUp.handle      != 0) runtime->set_uniform_value_float(g_gu.camUp,    camU, 4);
+    if (g_gu.camFwd.handle     != 0) runtime->set_uniform_value_float(g_gu.camFwd,   camF, 4);
+
     UpdateGodRaysChannel(runtime, frameTick);
     UpdateVertPrevChannel(runtime, frameTick);
     UpdateStageChannel(runtime, frameTick);
@@ -135,14 +194,14 @@ static int32_t InitBridgeInternal(HMODULE addonMod, HMODULE reshadeMod)
     TryOpenEngineV2ConfigMemory();
 
     g_active.store(true, std::memory_order_release);
-    reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(OnReloadedEffects);
+    reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(OnBridgeReloadedEffects);
     reshade::register_event<reshade::addon_event::reshade_begin_effects>(OnBeginEffects);
     reshade::register_event<reshade::addon_event::reshade_present>(OnPresent);
 
-    // Engine v2.0 lifecycle + Native Pre-UI & Pass Logger hooks (~0 ns when idle)
+    // Engine v2.0 lifecycle + Native Pre-UI, G-Buffer Capture & Pass Logger hooks (~0 ns when idle)
     reshade::register_event<reshade::addon_event::init_effect_runtime>(OnPreUiInitEffectRuntime);
-    reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnPreUiDestroyEffectRuntime);
-    reshade::register_event<reshade::addon_event::destroy_swapchain>(OnPreUiDestroySwapchain);
+    reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnBridgeDestroyEffectRuntime);
+    reshade::register_event<reshade::addon_event::destroy_swapchain>(OnBridgeDestroySwapchain);
     reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnEngineV2BindRenderTargets);
     reshade::register_event<reshade::addon_event::bind_pipeline>(OnEngineV2BindPipeline);
     reshade::register_event<reshade::addon_event::draw>(OnEngineV2Draw);
@@ -156,6 +215,7 @@ static void ShutdownBridgeInternal()
         return;
 
     // 1. Block new callback entries and detach all ReShade events first
+    g_gbEnabled.store(false, std::memory_order_release);
     g_puiEnabled.store(false, std::memory_order_release);
     g_e2CaptureState.store(0, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
@@ -164,12 +224,12 @@ static void ShutdownBridgeInternal()
     reshade::unregister_event<reshade::addon_event::draw>(OnEngineV2Draw);
     reshade::unregister_event<reshade::addon_event::bind_pipeline>(OnEngineV2BindPipeline);
     reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnEngineV2BindRenderTargets);
-    reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnPreUiDestroySwapchain);
-    reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnPreUiDestroyEffectRuntime);
+    reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnBridgeDestroySwapchain);
+    reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnBridgeDestroyEffectRuntime);
     reshade::unregister_event<reshade::addon_event::init_effect_runtime>(OnPreUiInitEffectRuntime);
     reshade::unregister_event<reshade::addon_event::reshade_present>(OnPresent);
     reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(OnBeginEffects);
-    reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(OnReloadedEffects);
+    reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(OnBridgeReloadedEffects);
 
     // 2. Drain any in-flight render-thread callbacks BEFORE unregistering addon or unmapping shared memory
     for (int i = 0; i < 1000 && g_inCallback.load(std::memory_order_acquire) > 0; ++i)
@@ -183,10 +243,19 @@ static void ShutdownBridgeInternal()
         return;
     }
 
-    reshade::unregister_addon(g_hModule);
-    ResetUniformCachesForRuntime(nullptr);
+    // 3. Reset G-Buffer uniforms & unbind SRVs from ReShade BEFORE destroying D3D11 views or unregistering addon!
+    if (g_gbRuntime != nullptr)
+    {
+        const int32_t zero = 0;
+        if (g_u.hasGBuffer.handle  != 0) g_gbRuntime->set_uniform_value_int(g_u.hasGBuffer,  &zero, 1);
+        if (g_gu.hasGBuffer.handle != 0) g_gbRuntime->set_uniform_value_int(g_gu.hasGBuffer, &zero, 1);
+    }
+    ShutdownGBufferCapture();
     ShutdownPreUiInjector();
     ResetEngineV2State();
+    ResetUniformCachesForRuntime(nullptr);
+
+    reshade::unregister_addon(g_hModule);
 
     g_hasLastStudioSnap = false;
     g_hasLastColorSnap = false;
@@ -277,6 +346,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
     case DLL_PROCESS_DETACH:
         // Never call Sleep() or ReShade APIs inside DllMain (Windows Loader Lock deadlock hazard).
         // Full teardown runs outside Loader Lock via HSBridge_Shutdown() or AddonUninit().
+        g_gbEnabled.store(false, std::memory_order_release);
         g_puiEnabled.store(false, std::memory_order_release);
         g_e2CaptureState.store(0, std::memory_order_release);
         g_active.store(false, std::memory_order_release);

@@ -203,13 +203,16 @@ static bool OnEngineV2Draw(command_list *, uint32_t, uint32_t, uint32_t, uint32_
         return false;
 
     const bool puiOn = g_puiEnabled.load(std::memory_order_relaxed);
+    const bool gbOn  = g_gbEnabled.load(std::memory_order_relaxed);
     const bool capOn = (g_e2CaptureState.load(std::memory_order_relaxed) == 1);
-    if (!puiOn && !capOn)
+    if (!puiOn && !gbOn && !capOn)
         return false;
 
     CallbackGuard guard;
     if (!guard.entered) return false;
 
+    if (gbOn)
+        NotifyGBufferDraw();
     if (puiOn)
         NotifyPreUiDraw();
 
@@ -234,13 +237,16 @@ static bool OnEngineV2DrawIndexed(command_list *, uint32_t, uint32_t, uint32_t, 
         return false;
 
     const bool puiOn = g_puiEnabled.load(std::memory_order_relaxed);
+    const bool gbOn  = g_gbEnabled.load(std::memory_order_relaxed);
     const bool capOn = (g_e2CaptureState.load(std::memory_order_relaxed) == 1);
-    if (!puiOn && !capOn)
+    if (!puiOn && !gbOn && !capOn)
         return false;
 
     CallbackGuard guard;
     if (!guard.entered) return false;
 
+    if (gbOn)
+        NotifyGBufferDraw();
     if (puiOn)
         NotifyPreUiDraw();
 
@@ -266,13 +272,16 @@ static void OnEngineV2BindRenderTargets(
         return;
 
     const bool puiOn = g_puiEnabled.load(std::memory_order_relaxed);
+    const bool gbOn  = g_gbEnabled.load(std::memory_order_relaxed);
     const bool capOn = (g_e2CaptureState.load(std::memory_order_relaxed) == 1);
-    if (!puiOn && !capOn)
+    if (!puiOn && !gbOn && !capOn)
         return;
 
     CallbackGuard guard;
     if (!guard.entered || cmd_list == nullptr) return;
 
+    if (gbOn)
+        ProcessGBufferBindRenderTargets(cmd_list, count, rtvs, dsv);
     if (puiOn)
         ProcessPreUiBindRenderTargets(cmd_list, count, rtvs, dsv);
 
@@ -424,8 +433,11 @@ static void UpdateEngineV2OnPresent(effect_runtime *runtime, uint32_t presentTic
         }
     }
 
-    const bool wantPreUi = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_PRE_UI) != 0u);
-    const uint32_t preUiState = FinalizePreUiOnPresent(runtime, wantPreUi, presentTick);
+    const bool wantPreUi     = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_PRE_UI) != 0u);
+    const bool wantGBuffer   = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_GBUFFER) != 0u);
+    const bool useSecMrt     = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_GBUFFER_SECONDARY) != 0u);
+    const uint32_t preUiState   = FinalizePreUiOnPresent(runtime, wantPreUi, presentTick);
+    const uint32_t gBufferState = FinalizeGBufferOnPresent(runtime, wantGBuffer, useSecMrt);
 
     // 2. If a 1-frame capture was recording during this frame, finalize and publish it now!
     bool justFinishedCapture = false;
@@ -449,7 +461,7 @@ static void UpdateEngineV2OnPresent(effect_runtime *runtime, uint32_t presentTic
         g_e2StView->bridgeHeartbeat       = ++g_e2Heartbeat;
         g_e2StView->bridgeVersion         = HS_BRIDGE_VERSION;
         g_e2StView->preUiState            = preUiState;
-        g_e2StView->gBufferState          = HSE2_STATE_STANDBY_V1;
+        g_e2StView->gBufferState          = gBufferState;
         g_e2StView->preTonemapState       = HSE2_STATE_STANDBY_V1;
         g_e2StView->motionVecState        = HSE2_STATE_STANDBY_V1;
         g_e2StView->swapchainWidth        = g_e2SwpWidth;
@@ -475,7 +487,7 @@ static void UpdateEngineV2OnPresent(effect_runtime *runtime, uint32_t presentTic
         g_e2StView->bridgeHeartbeat = ++g_e2Heartbeat;
         g_e2StView->bridgeVersion   = HS_BRIDGE_VERSION;
         g_e2StView->preUiState      = preUiState;
-        g_e2StView->gBufferState    = HSE2_STATE_STANDBY_V1;
+        g_e2StView->gBufferState    = gBufferState;
         g_e2StView->preTonemapState = HSE2_STATE_STANDBY_V1;
         g_e2StView->motionVecState  = HSE2_STATE_STANDBY_V1;
         g_e2StView->swapchainWidth  = g_e2SwpWidth;

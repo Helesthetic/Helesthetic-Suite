@@ -56,6 +56,9 @@ public sealed class LightingView
         "Reconstructed Normals",
         "Before / After Split Screen",
         "Progressive Shadow Convergence",
+        "G-Buffer RT0 Inspector (RGB | Alpha)",
+        "G-Buffer RT1 Inspector (RGB | Alpha)",
+        "G-Buffer RT2 Inspector (RGB | Alpha)",
     ];
     private static readonly string[] SsgiQualityModes =
         ["Auto (GPose Ultra / Gameplay Fast)", "Manual Custom Sliders"];

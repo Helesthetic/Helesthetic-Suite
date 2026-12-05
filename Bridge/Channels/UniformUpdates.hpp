@@ -52,6 +52,10 @@ static void ResolveStudioUniforms(effect_runtime *runtime)
     g_u.stageMask0       = runtime->find_uniform_variable(FX, "HSB_StageMask0");
     g_u.stageFloorPos    = runtime->find_uniform_variable(FX, "HSB_StageFloorPos");
     g_u.stageFloorUp     = runtime->find_uniform_variable(FX, "HSB_StageFloorUp");
+    g_u.hasGBuffer       = runtime->find_uniform_variable(FX, "HSB_HasGBuffer");
+    g_u.camRight         = runtime->find_uniform_variable(FX, "HSB_CamRight");
+    g_u.camUp            = runtime->find_uniform_variable(FX, "HSB_CamUp");
+    g_u.camFwd           = runtime->find_uniform_variable(FX, "HSB_CamFwd");
 
     if (!g_u.resolved || g_u.arrIesLut.handle != prevIesHandle)
         g_iesLastSeq = 0; // Force fresh IES LUT upload only after reload / handle change
@@ -163,8 +167,12 @@ static void ResolveSsgiUniforms(effect_runtime *runtime)
     g_gu.ray0     = runtime->find_uniform_variable(FX, "HSG_Ray0");
     g_gu.ray1     = runtime->find_uniform_variable(FX, "HSG_Ray1");
     g_gu.denoise0 = runtime->find_uniform_variable(FX, "HSG_Denoise0");
-    g_gu.fade0    = runtime->find_uniform_variable(FX, "HSG_Fade0");
-    g_gu.modesInt = runtime->find_uniform_variable(FX, "HSG_ModesInt");
+    g_gu.fade0      = runtime->find_uniform_variable(FX, "HSG_Fade0");
+    g_gu.modesInt   = runtime->find_uniform_variable(FX, "HSG_ModesInt");
+    g_gu.hasGBuffer = runtime->find_uniform_variable(FX, "HSG_HasGBuffer");
+    g_gu.camRight   = runtime->find_uniform_variable(FX, "HSG_CamRight");
+    g_gu.camUp      = runtime->find_uniform_variable(FX, "HSG_CamUp");
+    g_gu.camFwd     = runtime->find_uniform_variable(FX, "HSG_CamFwd");
 
     g_gu.resolved = true;
 }
