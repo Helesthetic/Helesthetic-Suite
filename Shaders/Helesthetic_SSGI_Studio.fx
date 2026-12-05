@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_SSGI_Studio.fx  (v1.0.0)
-//  @version 1.0.0
+//  Helesthetic_SSGI_Studio.fx  (v1.0.1)
+//  @version 1.0.1
 //  Bridge-Driven Horizon-Based SSGI & AO for Helesthetic Studio v2.0
 //
 //  Driven via Unified Quad-Channel Bridge v1.5.0+ (Channel 4: HSG_*):
@@ -65,13 +65,13 @@ namespace HelestheticSSGIStudio
     texture TexDenoiseV    { Width = HSGS_W;     Height = HSGS_H;     Format = RGBA16F; };
 
     sampler sRadiance    { Texture = TexRadiance;    AddressU = CLAMP; AddressV = CLAMP; };
-    sampler sGI          { Texture = TexGI;          AddressU = CLAMP; AddressV = CLAMP; };
-    sampler sTemporal    { Texture = TexTemporal;    AddressU = CLAMP; AddressV = CLAMP; };
-    sampler sMetaTemp    { Texture = TexMetaTemp;    AddressU = CLAMP; AddressV = CLAMP; };
-    sampler sHistoryGI   { Texture = TexHistoryGI;   AddressU = CLAMP; AddressV = CLAMP; };
-    sampler sHistoryMeta { Texture = TexHistoryMeta; AddressU = CLAMP; AddressV = CLAMP; };
-    sampler sDenoiseH    { Texture = TexDenoiseH;    AddressU = CLAMP; AddressV = CLAMP; };
-    sampler sDenoiseV    { Texture = TexDenoiseV;    AddressU = CLAMP; AddressV = CLAMP; };
+    sampler sGI          { Texture = TexGI;          AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sTemporal    { Texture = TexTemporal;    AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sMetaTemp    { Texture = TexMetaTemp;    AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sHistoryGI   { Texture = TexHistoryGI;   AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sHistoryMeta { Texture = TexHistoryMeta; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sDenoiseH    { Texture = TexDenoiseH;    AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+    sampler sDenoiseV    { Texture = TexDenoiseV;    AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
 
     float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
@@ -93,9 +93,35 @@ namespace HelestheticSSGIStudio
         return frac(m.z * frac(dot(p, m.xy)));
     }
 
+    // 5-tap exact median filter seals 1-pixel FFXIV alpha-dithered hair/tail depth holes cleanly
+    float Median5(float a, float b, float c, float d, float e)
+    {
+        float t;
+        t = min(a, b); b = max(a, b); a = t;
+        t = min(c, d); d = max(c, d); c = t;
+        a = max(a, c);
+        b = min(b, d);
+        t = min(a, b); b = max(a, b); a = t;
+        return clamp(e, a, b);
+    }
+
+    float GetCleanDepth(float2 uv)
+    {
+        float2 px = ReShade::PixelSize;
+        float dC = ReShade::GetLinearizedDepth(uv);
+        float dL = ReShade::GetLinearizedDepth(uv + float2(-px.x, 0.0));
+        float dR = ReShade::GetLinearizedDepth(uv + float2( px.x, 0.0));
+        float dU = ReShade::GetLinearizedDepth(uv + float2( 0.0, -px.y));
+        float dD = ReShade::GetLinearizedDepth(uv + float2( 0.0,  px.y));
+        return Median5(dL, dR, dU, dD, dC);
+    }
+
     float3 GetViewPos(float2 uv, float linearDepth, float tanHalfFov)
     {
-        float z = max(linearDepth * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE, 0.01);
+        // Normalized relative depthScale (FFXIV default NearPlane = 0.1) preserves existing AO/GI presets
+        // while staying dynamically synced when NearPlane or DepthScaleMultiplier changes in Dalamud.
+        float relDepthScale = (HSG_Fade0.w > 0.0001) ? (HSG_Fade0.w / 0.1) : 1.0;
+        float z = max(linearDepth * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * relDepthScale, 0.01);
         float2 ndc = uv * 2.0 - 1.0;
         float2 xy = float2(ndc.x * BUFFER_ASPECT_RATIO, -ndc.y) * tanHalfFov * z;
         return float3(xy, z);
@@ -104,10 +130,10 @@ namespace HelestheticSSGIStudio
     float3 ReconstructNormal(float2 uv, float centerDepth, float3 centerPos, float tanHalfFov)
     {
         float2 px = ReShade::PixelSize;
-        float dL = ReShade::GetLinearizedDepth(uv + float2(-px.x, 0.0));
-        float dR = ReShade::GetLinearizedDepth(uv + float2( px.x, 0.0));
-        float dU = ReShade::GetLinearizedDepth(uv + float2( 0.0, -px.y));
-        float dD = ReShade::GetLinearizedDepth(uv + float2( 0.0,  px.y));
+        float dL = GetCleanDepth(uv + float2(-px.x, 0.0));
+        float dR = GetCleanDepth(uv + float2( px.x, 0.0));
+        float dU = GetCleanDepth(uv + float2( 0.0, -px.y));
+        float dD = GetCleanDepth(uv + float2( 0.0,  px.y));
 
         float diffL = abs(dL - centerDepth);
         float diffR = abs(dR - centerDepth);
@@ -160,17 +186,30 @@ namespace HelestheticSSGIStudio
             return float4(0.0, 0.0, 0.0, 1.0);
 
         float2 px = ReShade::PixelSize;
-        float3 cC = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb);
-        float3 c0 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2(-px.x, -px.y), 0, 0)).rgb);
-        float3 c1 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2( px.x, -px.y), 0, 0)).rgb);
-        float3 c2 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2(-px.x,  px.y), 0, 0)).rgb);
-        float3 c3 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv + float2( px.x,  px.y), 0, 0)).rgb);
+        float2 uv0 = uv + float2(-px.x, -px.y);
+        float2 uv1 = uv + float2( px.x, -px.y);
+        float2 uv2 = uv + float2(-px.x,  px.y);
+        float2 uv3 = uv + float2( px.x,  px.y);
+
+        float3 cC = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv,  0, 0)).rgb);
+        float3 c0 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv0, 0, 0)).rgb);
+        float3 c1 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv1, 0, 0)).rgb);
+        float3 c2 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv2, 0, 0)).rgb);
+        float3 c3 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv3, 0, 0)).rgb);
+
+        // Depth-aware Karis weighting stops bright backdrop neon from bleeding into silhouette texels
+        float depth = ReShade::GetLinearizedDepth(uv);
+        float invD  = rcp(depth + 0.0015);
+        float wd0   = exp(-abs(ReShade::GetLinearizedDepth(uv0) - depth) * invD * 45.0);
+        float wd1   = exp(-abs(ReShade::GetLinearizedDepth(uv1) - depth) * invD * 45.0);
+        float wd2   = exp(-abs(ReShade::GetLinearizedDepth(uv2) - depth) * invD * 45.0);
+        float wd3   = exp(-abs(ReShade::GetLinearizedDepth(uv3) - depth) * invD * 45.0);
 
         float wC = 2.0 / (1.0 + Luma(cC) * 1.5);
-        float w0 = 1.0 / (1.0 + Luma(c0) * 1.5);
-        float w1 = 1.0 / (1.0 + Luma(c1) * 1.5);
-        float w2 = 1.0 / (1.0 + Luma(c2) * 1.5);
-        float w3 = 1.0 / (1.0 + Luma(c3) * 1.5);
+        float w0 = wd0 / (1.0 + Luma(c0) * 1.5);
+        float w1 = wd1 / (1.0 + Luma(c1) * 1.5);
+        float w2 = wd2 / (1.0 + Luma(c2) * 1.5);
+        float w3 = wd3 / (1.0 + Luma(c3) * 1.5);
         float3 rad = (cC * wC + c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(wC + w0 + w1 + w2 + w3, 1e-5);
 
         float emissiveBoost = HSG_GI0.w;
@@ -184,7 +223,6 @@ namespace HelestheticSSGIStudio
         if (newLum > hlClamp)
             rad *= hlClamp / max(newLum, 1e-5);
 
-        float depth = ReShade::GetLinearizedDepth(uv);
         return float4(rad, depth);
     }
 
@@ -199,7 +237,7 @@ namespace HelestheticSSGIStudio
         float fadeStart = HSG_Fade0.y;
         float fadeEnd   = max(HSG_Fade0.z, 0.05);
 
-        float centerDepth = ReShade::GetLinearizedDepth(uv);
+        float centerDepth = GetCleanDepth(uv);
         if (centerDepth >= fadeEnd || centerDepth >= 0.999)
             return float4(0.0, 0.0, 0.0, 1.0);
 
@@ -514,11 +552,13 @@ namespace HelestheticSSGIStudio
             effRadius *= lerp(1.15, 0.72, saturate(confidence * 2.0));
         }
 
-        float centerD = ReShade::GetLinearizedDepth(uv);
-        float invD    = rcp(centerD + 0.0015);
-        float edgeShp = max(HSG_Denoise0.w, 1.0);
-        float sharpGI = edgeShp * 0.65;
-        float sharpAO = edgeShp;
+        float centerD  = ReShade::GetLinearizedDepth(uv);
+        float invD     = rcp(centerD + 0.0015);
+        float edgeShp  = max(HSG_Denoise0.w, 1.0);
+        // Quadratic Gaussian edge-stop for GI: stays smooth on gently curved skin/cloth
+        // while hard-blocking bright backdrop radiance across silhouette depth jumps!
+        float sharpGI2 = edgeShp * edgeShp * 0.85;
+        float sharpAO  = edgeShp;
 
         static const float weights[6] = { 0.21, 0.18, 0.135, 0.085, 0.045, 0.02 };
         float3 giSum  = center.rgb * weights[0];
@@ -542,8 +582,8 @@ namespace HelestheticSSGIStudio
             float4 sP = tex2Dlod(s, float4(uvP, 0, 0));
             float4 sN = tex2Dlod(s, float4(uvN, 0, 0));
 
-            float wGIP = weights[i] * exp(-relP * sharpGI);
-            float wGIN = weights[i] * exp(-relN * sharpGI);
+            float wGIP = weights[i] * exp(-(relP * relP) * sharpGI2);
+            float wGIN = weights[i] * exp(-(relN * relN) * sharpGI2);
             giSum  += sP.rgb * wGIP + sN.rgb * wGIN;
             wGISum += wGIP + wGIN;
 

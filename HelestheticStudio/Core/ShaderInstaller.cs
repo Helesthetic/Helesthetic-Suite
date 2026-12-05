@@ -40,6 +40,7 @@ public sealed class ShaderInstaller
         "Helesthetic_SSGI_Studio.fx",
         "Helesthetic_GodRays.fx",
         "Helesthetic_VerticalPreview.fx",
+        "Helesthetic_Stage3D.fx",
     ];
 
     public static readonly string[] CorePresetFiles =

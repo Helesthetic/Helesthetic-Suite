@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_OpticsDOF.fx  (v1.0.0)
-//  @version 1.0.0
+//  Helesthetic_OpticsDOF.fx  (v1.0.1)
+//  @version 1.0.1
 //  Pure Plugin-Driven Physically-Based Camera Optics & Depth of Field Renderer
 //  for FFXIV — 100% Controlled by HelestheticColor Dalamud Plugin (/hcolor)
 //  via HelestheticStudioBridge.addon64 v1.4.0+ (Channel 3: HelestheticOpticsIPC_v1)
@@ -73,6 +73,12 @@ namespace HelestheticOpticsDOF
         AddressU = CLAMP; AddressV = CLAMP;
         MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
     };
+    sampler sHalfColorPt
+    {
+        Texture = HalfColorTex;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
+    };
 
     texture FgDilateTempTex
     {
@@ -110,7 +116,7 @@ namespace HelestheticOpticsDOF
     {
         Texture = HalfBokehTex;
         AddressU = CLAMP; AddressV = CLAMP;
-        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+        MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
     };
 
     texture HalfSmoothTex
@@ -123,7 +129,7 @@ namespace HelestheticOpticsDOF
     {
         Texture = HalfSmoothTex;
         AddressU = CLAMP; AddressV = CLAMP;
-        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+        MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
     };
 
     static const float3 LUMA_W      = float3(0.2126, 0.7152, 0.0722);
@@ -294,16 +300,17 @@ namespace HelestheticOpticsDOF
         float coc2 = tex2Dlod(sFullCoC, float4(uv2, 0, 0)).x;
         float coc3 = tex2Dlod(sFullCoC, float4(uv3, 0, 0)).x;
 
-        float w0 = 1.0 / (1.0 + max(c0.r, max(c0.g, c0.b)));
-        float w1 = 1.0 / (1.0 + max(c1.r, max(c1.g, c1.b)));
-        float w2 = 1.0 / (1.0 + max(c2.r, max(c2.g, c2.b)));
-        float w3 = 1.0 / (1.0 + max(c3.r, max(c3.g, c3.b)));
-
-        float3 avgColor = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
-
         float minCoC = min(min(coc0, coc1), min(coc2, coc3));
         float maxCoC = max(max(coc0, coc1), max(coc2, coc3));
         float repCoC = (abs(minCoC) > abs(maxCoC)) ? minCoC : maxCoC;
+
+        // Karis luma + CoC-similarity weighting prevents HDR neon background from bleeding into in-focus texels
+        float w0 = exp(-abs(coc0 - repCoC) * 0.75) / (1.0 + max(c0.r, max(c0.g, c0.b)));
+        float w1 = exp(-abs(coc1 - repCoC) * 0.75) / (1.0 + max(c1.r, max(c1.g, c1.b)));
+        float w2 = exp(-abs(coc2 - repCoC) * 0.75) / (1.0 + max(c2.r, max(c2.g, c2.b)));
+        float w3 = exp(-abs(coc3 - repCoC) * 0.75) / (1.0 + max(c3.r, max(c3.g, c3.b)));
+
+        float3 avgColor = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
 
         return float4(avgColor, repCoC);
     }
@@ -445,8 +452,12 @@ namespace HelestheticOpticsDOF
 
             if (sCoC >= 0.0)
             {
-                float wBg = saturate(min(centerBgCoC, sCoC) - distShape + 1.0);
-                float w = wBg * optWeight;
+                // Strict background-to-foreground depth rejection prevents bright blurred neon from bleeding onto sharp edges
+                bool  isFarBleed      = (sCoC > centerBgCoC + 1.0);
+                float depthBleedGuard = isFarBleed ? smoothstep(0.5, 2.0, centerBgCoC) : 1.0;
+                float hlBg            = (centerBgCoC < 1.5 && isFarBleed) ? 1.0 : hl;
+                float wBg             = saturate(min(centerBgCoC, sCoC) - distShape + 0.35) * depthBleedGuard;
+                float w               = wBg * edge * hlBg;
                 farAcc += sl * w;
                 farW += w;
             }
@@ -473,7 +484,7 @@ namespace HelestheticOpticsDOF
     }
 
     // ========================================================================
-    //  PASS 7 — HALF-RES 4-TAP BILINEAR TENT POST-FILTER
+    //  PASS 7 — HALF-RES COC-AWARE BILATERAL TENT POST-FILTER
     // ========================================================================
     float4 PS_PostFilter(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
@@ -484,23 +495,83 @@ namespace HelestheticOpticsDOF
         if (HDB_BokehInt.z == 0)
             return center;
 
-        float2 d  = ReShade::PixelSize;
-        float4 s0 = tex2Dlod(sHalfBokeh, float4(uv + float2(-d.x, -d.y), 0, 0));
-        float4 s1 = tex2Dlod(sHalfBokeh, float4(uv + float2( d.x, -d.y), 0, 0));
-        float4 s2 = tex2Dlod(sHalfBokeh, float4(uv + float2(-d.x,  d.y), 0, 0));
-        float4 s3 = tex2Dlod(sHalfBokeh, float4(uv + float2( d.x,  d.y), 0, 0));
+        float cCoC      = tex2Dlod(sHalfColorPt, float4(uv, 0, 0)).a;
+        float cR        = abs(cCoC);
+        float fgDilated = tex2Dlod(sFgDilate, float4(uv, 0, 0)).x;
+        float smoothAmt = smoothstep(0.75, 2.5, max(cR, fgDilated));
+        if (smoothAmt <= 0.001)
+            return center;
 
-        float4 filtered  = (s0 + s1 + s2 + s3) * 0.25;
-        float  cR        = abs(tex2Dlod(sHalfColor, float4(uv, 0, 0)).a);
-        float  fgDilated = tex2Dlod(sFgDilate, float4(uv, 0, 0)).x;
-        float  smoothAmt = smoothstep(0.75, 2.5, max(cR, fgDilated));
+        // 5-tap CoC-aware bilateral filter on integer half-res texels (POINT sampled)
+        float2 d  = ReShade::PixelSize * 2.0;
+        float2 u0 = uv + float2(-d.x,  0.0);
+        float2 u1 = uv + float2( d.x,  0.0);
+        float2 u2 = uv + float2( 0.0, -d.y);
+        float2 u3 = uv + float2( 0.0,  d.y);
 
+        float4 s0 = tex2Dlod(sHalfBokeh, float4(u0, 0, 0));
+        float4 s1 = tex2Dlod(sHalfBokeh, float4(u1, 0, 0));
+        float4 s2 = tex2Dlod(sHalfBokeh, float4(u2, 0, 0));
+        float4 s3 = tex2Dlod(sHalfBokeh, float4(u3, 0, 0));
+
+        float w0 = exp(-abs(tex2Dlod(sHalfColorPt, float4(u0, 0, 0)).a - cCoC) * 0.65);
+        float w1 = exp(-abs(tex2Dlod(sHalfColorPt, float4(u1, 0, 0)).a - cCoC) * 0.65);
+        float w2 = exp(-abs(tex2Dlod(sHalfColorPt, float4(u2, 0, 0)).a - cCoC) * 0.65);
+        float w3 = exp(-abs(tex2Dlod(sHalfColorPt, float4(u3, 0, 0)).a - cCoC) * 0.65);
+
+        float4 filtered = (center + s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / max(1.0 + w0 + w1 + w2 + w3, 1e-5);
         return lerp(center, filtered, smoothAmt);
     }
 
     // ========================================================================
-    //  PASS 8 — FULL-RES COMPOSITE & DIAGNOSTIC OVERLAYS
+    //  PASS 8 — FULL-RES JOINT-BILATERAL COMPOSITE & DIAGNOSTIC OVERLAYS
     // ========================================================================
+    float4 SampleUpsampledBokeh(float2 uv, float fullCoC)
+    {
+        float2 halfRes = float2(BUFFER_WIDTH / 2, BUFFER_HEIGHT / 2);
+        float2 invHalf = rcp(halfRes);
+        float2 fCoord  = uv * halfRes - 0.5;
+        float2 baseIdx = floor(fCoord);
+        float2 fracUV  = saturate(fCoord - baseIdx);
+
+        float2 uv00 = (baseIdx + float2(0.5, 0.5)) * invHalf;
+        float2 uv10 = (baseIdx + float2(1.5, 0.5)) * invHalf;
+        float2 uv01 = (baseIdx + float2(0.5, 1.5)) * invHalf;
+        float2 uv11 = (baseIdx + float2(1.5, 1.5)) * invHalf;
+
+        float4 b00 = tex2Dlod(sHalfSmooth, float4(uv00, 0, 0));
+        float4 b10 = tex2Dlod(sHalfSmooth, float4(uv10, 0, 0));
+        float4 b01 = tex2Dlod(sHalfSmooth, float4(uv01, 0, 0));
+        float4 b11 = tex2Dlod(sHalfSmooth, float4(uv11, 0, 0));
+
+        float d00 = abs(tex2Dlod(sHalfColorPt, float4(uv00, 0, 0)).a - fullCoC);
+        float d10 = abs(tex2Dlod(sHalfColorPt, float4(uv10, 0, 0)).a - fullCoC);
+        float d01 = abs(tex2Dlod(sHalfColorPt, float4(uv01, 0, 0)).a - fullCoC);
+        float d11 = abs(tex2Dlod(sHalfColorPt, float4(uv11, 0, 0)).a - fullCoC);
+
+        float f00 = (1.0 - fracUV.x) * (1.0 - fracUV.y);
+        float f10 = fracUV.x         * (1.0 - fracUV.y);
+        float f01 = (1.0 - fracUV.x) * fracUV.y;
+        float f11 = fracUV.x         * fracUV.y;
+
+        float w00 = f00 * exp(-d00 * 0.85);
+        float w10 = f10 * exp(-d10 * 0.85);
+        float w01 = f01 * exp(-d01 * 0.85);
+        float w11 = f11 * exp(-d11 * 0.85);
+
+        float wSum = w00 + w10 + w01 + w11;
+        if (wSum < 1e-4)
+        {
+            float4 bestB = b00;
+            float  bestD = d00;
+            if (d10 < bestD) { bestD = d10; bestB = b10; }
+            if (d01 < bestD) { bestD = d01; bestB = b01; }
+            if (d11 < bestD) { bestB = b11; }
+            return bestB;
+        }
+        return (b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11) / wSum;
+    }
+
     float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
         float3 sharpSRGB = tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb;
@@ -523,10 +594,10 @@ namespace HelestheticOpticsDOF
             return float4(dbg, 1.0);
         }
 
-        float4 bokeh    = tex2Dlod(sHalfSmooth, float4(uv, 0, 0));
+        float4 bokeh    = SampleUpsampledBokeh(uv, fullCoC);
         float3 sharpLin = SRGBToLinear(sharpSRGB);
 
-        float bgBlend = smoothstep(0.5, 2.0, fullCoC);
+        float bgBlend = smoothstep(0.75, 2.25, fullCoC);
         float fgBlend = max(bokeh.a, smoothstep(0.5, 2.0, -fullCoC));
         float blend   = lerp(fgBlend, 1.0, bgBlend);
 
@@ -574,7 +645,7 @@ namespace HelestheticOpticsDOF
 //  TECHNIQUE
 // ============================================================================
 technique Helesthetic_OpticsDOF <
-    ui_label = "Helesthetic Optics DOF v1.0 (Plugin-Driven)";
+    ui_label = "Helesthetic Optics DOF v1.0.1 (Plugin-Driven)";
     ui_tooltip = "100% Plugin-Driven Camera Optics Depth of Field controlled via /hcolor (HelestheticColor + HelestheticStudioBridge v1.4.0+). Features Camera Sensor Sync, Live FOV Focal Length, 3D Target Eye-AF, and zero-cost passthrough outside GPose.";
 >
 {

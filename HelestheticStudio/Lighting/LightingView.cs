@@ -32,16 +32,20 @@ public sealed class LightingView
     private bool _wasGodRaysGizmoUsing = false;
     private Vector3 _dragPivot = Vector3.Zero;
     private Matrix4x4 _dragModel = Matrix4x4.Identity;
-    private readonly List<(int Idx, Vector3 Pos, Vector3 Tgt, Vector3 Mid, float Size, float PlaneH, float SpotAng)> _dragSnapshots = [];
+    private Quaternion _dragStartBasisQ = Quaternion.Identity;
+    private bool _gizmoLocalSpace = false; // false=World, true=Local
+    private readonly List<(int Idx, Vector3 Pos, Vector3 Tgt, Vector3 Mid, float Size, float PlaneH, float SpotAng, Vector3 Euler)> _dragSnapshots = [];
     private readonly TransformWidget _transformWidget = new();
     private Vector3 _groupEulerDeg = Vector3.Zero;
+    private Vector3 _groupDragEuler = Vector3.Zero;
     private Vector3 _groupScale3 = Vector3.One;
 
     private static readonly string[] LightTypes =
-        ["Softbox (Area)", "Spotlight (Cone)", "Point Light", "Directional (Sun)", "Tube Light (LED Bar)", "Ring Light (Halo)", "Spline Light (3D Curve)", "Plane Light (Rect)", "IES Light (Photometric)"];
-    private static readonly string[] LightTypeBadges = ["SOFT", "SPOT", "PNT", "SUN", "TUBE", "RING", "SPLN", "PLN", "IES"];
+        ["Softbox (Area)", "Spotlight (Cone)", "Point Light", "Directional (Sun)", "Tube Light (LED Bar)", "Ring Light (Halo)", "Spline Light (3D Curve)", "Plane Light (Rect)", "IES Light (Photometric)", "Spiral Light (3D Helix)"];
+    private static readonly string[] LightTypeBadges = ["SOFT", "SPOT", "PNT", "SUN", "TUBE", "RING", "SPLN", "PLN", "IES", "SPIR"];
     private static readonly string[] GoboTypes = ["None", "Window Blinds", "Vertical Slats", "Studio Ring"];
     private static readonly string[] SplineShapeTypes = ["Smooth Arch (Bezier)", "S-Curve Wave", "Closed Halo Loop"];
+    private static readonly string[] SpiralStyleTypes = ["Single Helix", "Double Helix (DNA)", "Tapered Vortex"];
     private static readonly string[] SpawnAnchorModes =
         ["Camera Focus (Brio/Ktisis)", "Selected Target (GPose)", "Local Player"];
     private static readonly string[] LightDebugViews =
@@ -152,9 +156,12 @@ public sealed class LightingView
         Action drawUnifiedStatusBar,
         Action<Vector2> drawVerticalPreviewTool,
         ShaderConnectionStatus godRaysStatus = ShaderConnectionStatus.ShaderEnabled,
-        bool godRaysHasUniforms = true)
+        bool godRaysHasUniforms = true,
+        Action<Vector2>? drawPopoutTool = null,
+        bool globalSnap45 = false)
     {
-        DrawStickyHeader(drawUnifiedStatusBar, drawVerticalPreviewTool);
+        _transformWidget.Snap45Enabled = globalSnap45;
+        DrawStickyHeader(drawUnifiedStatusBar, drawVerticalPreviewTool, drawPopoutTool);
 
         int prevTab = _activeTab;
         _activeTab = StudioIconButtons.DrawLightingTabBar(_activeTab);
@@ -178,7 +185,7 @@ public sealed class LightingView
         ImGui.EndChild();
     }
 
-    private void DrawStickyHeader(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool)
+    private void DrawStickyHeader(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool, Action<Vector2>? drawPopoutTool)
     {
         Vector2 iconSize = new(40f, 34f);
         float rowStartY = ImGui.GetCursorPosY();
@@ -273,14 +280,21 @@ public sealed class LightingView
             "Align Existing Rig to Active Camera PoV\nRotates & re-centers your lights to face the current camera (ideal after switching to Ktisis Camera #2!)."))
             AlignExistingRigToLiveCamera();
 
-        // Far-right: Vertical Previewer + Reset Lighting, SSGI & GodRays button (undoable)
+        // Far-right: Pop-Out + Vertical Previewer + Reset Lighting, SSGI & GodRays button (undoable)
         ImGui.SameLine(0, 8);
-        float rightGroupW = toolSize.X * 2f + 4f;
-        float vpX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - rightGroupW);
-        ImGui.SetCursorPos(new Vector2(vpX, row2Y));
+        int rightBtnCount = drawPopoutTool != null ? 3 : 2;
+        float rightGroupW = toolSize.X * rightBtnCount + 4f * (rightBtnCount - 1);
+        float curRightX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - rightGroupW);
+        if (drawPopoutTool != null)
+        {
+            ImGui.SetCursorPos(new Vector2(curRightX, row2Y));
+            drawPopoutTool(toolSize);
+            curRightX += toolSize.X + 4f;
+        }
+        ImGui.SetCursorPos(new Vector2(curRightX, row2Y));
         drawVerticalPreviewTool(toolSize);
 
-        float resetX = vpX + toolSize.X + 4f;
+        float resetX = curRightX + toolSize.X + 4f;
         ImGui.SetCursorPos(new Vector2(resetX, row2Y));
         if (StudioIconButtons.DrawToolResetButton("##ltb_reset", toolSize,
             "Reset Lighting Material, Shadows, SSGI & GodRays to Defaults\n(Undoable via Undo button)"))
@@ -412,6 +426,13 @@ public sealed class LightingView
             else _studio.SelectAllLights();
         }
 
+        ImGui.SameLine(0, 6); ImGui.SetCursorPosY(gzRowY);
+        if (StudioIconButtons.DrawGizmoSpaceButton("##lgt_gz_space", _gizmoLocalSpace, new Vector2(58f, rigBtn.Y),
+            _gizmoLocalSpace
+                ? "Gizmo Orientation: LOCAL\nMove & Rotate axes follow the selected light's aim orientation.\nClick to switch to World axes."
+                : "Gizmo Orientation: WORLD\nMove & Rotate axes stay aligned to World X/Y/Z.\nClick to switch to Local light axes."))
+            _gizmoLocalSpace = !_gizmoLocalSpace;
+
         ImGui.SetCursorPos(new Vector2(baseX, gzRowY + rigBtn.Y + 5f));
 
         // Row A: Quick Rigs
@@ -457,48 +478,58 @@ public sealed class LightingView
 
         ImGui.SetCursorPos(new Vector2(baseX, rigRowY + rigBtn.Y + 5f));
 
-        // Row B: Spawn Light Icons (exact same column X & pixel-locked baseline!)
+        // Row B1 (Non-Visible Studio Lights) + Row B2 (Visible 3D Neon Lights)
+        // Single "Lighting:" label vertically centered between both rows, with Clear All aligned to bottom row.
         bool canSpawn = _studio.Lights.Count < StudioState.MaxLights;
         float spRowY = ImGui.GetCursorPosY();
+        float neonRowY = spRowY + spBtn.Y + 4f;
         float spRightEdge = baseX + ImGui.GetContentRegionAvail().X;
-        float spTextY = spRowY + MathF.Max(0f, (spBtn.Y - ImGui.GetTextLineHeight()) * 0.5f);
+        float twoRowH = spBtn.Y * 2f + 4f;
+        float lightingTextY = spRowY + MathF.Max(0f, (twoRowH - ImGui.GetTextLineHeight()) * 0.5f);
 
-        ImGui.SetCursorPos(new Vector2(baseX, spTextY));
-        ImGui.TextUnformatted($"Spawn ({_studio.Lights.Count}/{StudioState.MaxLights}):");
+        ImGui.SetCursorPos(new Vector2(baseX, lightingTextY));
+        ImGui.TextUnformatted("Lighting:");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip($"Spawn Studio & 3D Neon Lights ({_studio.Lights.Count}/{StudioState.MaxLights})\nTop Row: Non-Visible Studio Lights (Softbox, Spot, Point, Sun, IES)\nBottom Row: Visible 3D Neon Lights (Tube, Ring, Spline, Plane, Spiral)");
 
-        ImGui.SameLine();
+        // Row B1: Non-Visible Studio Lights (Softbox, Spotlight, Point, Sun, IES)
         ImGui.SetCursorPos(new Vector2(iconColX, spRowY));
-        if (StudioIconButtons.DrawSpawnSoftboxButton("##sp_soft", canSpawn, spBtn, "Spawn +Softbox (Area Light)\nSpawns in front of active Camera PoV aiming at subject."))
+        if (StudioIconButtons.DrawSpawnSoftboxButton("##sp_soft", canSpawn, spBtn, "Spawn +Softbox (Area Light)\nNon-visible studio light aiming at subject."))
             SpawnNewLight(0);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnSpotlightButton("##sp_spot", canSpawn, spBtn, "Spawn +Spotlight (Cone + Gobo)\nSpawns in front of active Camera PoV aiming at subject."))
+        if (StudioIconButtons.DrawSpawnSpotlightButton("##sp_spot", canSpawn, spBtn, "Spawn +Spotlight (Cone + Gobo)\nNon-visible directional cone aiming at subject."))
             SpawnNewLight(1);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnPointLightButton("##sp_point", canSpawn, spBtn, "Spawn +Point Light (Omnidirectional)\nSpawns in front of active Camera PoV."))
+        if (StudioIconButtons.DrawSpawnPointLightButton("##sp_point", canSpawn, spBtn, "Spawn +Point Light (Omnidirectional)\nNon-visible 360° point light."))
             SpawnNewLight(2);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
         if (StudioIconButtons.DrawSpawnSunLightButton("##sp_sun", canSpawn, spBtn, "Spawn +Directional / Sun Light\nParallel directional rays from Camera PoV."))
             SpawnNewLight(3);
         ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnTubeLightButton("##sp_tube", canSpawn, spBtn, "Spawn +Tube Light (3D LED Bar)\nDrag End A & End B in 3D with elongated reflections & optional Visible Neon."))
-            SpawnNewLight(4);
-        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnRingLightButton("##sp_ring", canSpawn, spBtn, "Spawn +Ring Light (3D Halo)\nWrap-around beauty light with circular catchlight & optional Visible Neon."))
-            SpawnNewLight(5);
-        ImGui.SameLine(0, 3); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnSplineLightButton("##sp_spline", canSpawn, spBtn, "Spawn +Spline Light (3D Curved Light)\nV-Ray style 3-point curve (Arch / S-Curve / Halo Loop) with Visible 3D Neon!"))
-            SpawnNewLight(6);
-        ImGui.SameLine(0, 3); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnPlaneLightButton("##sp_plane", canSpawn, spBtn, "Spawn +Plane Light (V-Ray Rect Softbox)\nOriented W x H rectangular softbox with rectangular catchlights & optional Visible Panel."))
-            SpawnNewLight(7);
-        ImGui.SameLine(0, 3); ImGui.SetCursorPosY(spRowY);
-        if (StudioIconButtons.DrawSpawnIesLightButton("##sp_ies", canSpawn, spBtn, "Spawn +IES Photometric Light\nSupports real IESNA LM-63 .ies files + 6 built-in studio photometric profiles!"))
+        if (StudioIconButtons.DrawSpawnIesLightButton("##sp_ies", canSpawn, spBtn, "Spawn +IES Photometric Light\nReal IESNA LM-63 .ies files + 6 built-in studio photometric profiles!"))
             SpawnNewLight(8);
 
-        // Far-right isolated Clear All trash icon
+        // Row B2: Visible 3D Neon-Capable Lights (Tube, Ring, Spline, Plane, Spiral) + Far-right Clear All
+        ImGui.SetCursorPos(new Vector2(iconColX, neonRowY));
+        if (StudioIconButtons.DrawSpawnTubeLightButton("##sp_tube", canSpawn, spBtn, "Spawn +Tube Light (3D LED Bar)\nSupports Visible 3D Neon + elongated reflections."))
+            SpawnNewLight(4);
+        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(neonRowY);
+        if (StudioIconButtons.DrawSpawnRingLightButton("##sp_ring", canSpawn, spBtn, "Spawn +Ring Light (3D Halo)\nSupports Visible 3D Neon + circular catchlight."))
+            SpawnNewLight(5);
+        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(neonRowY);
+        if (StudioIconButtons.DrawSpawnSplineLightButton("##sp_spline", canSpawn, spBtn, "Spawn +Spline Light (3D Curve)\nSupports Visible 3D Neon (Arch / S-Curve / Halo Loop)."))
+            SpawnNewLight(6);
+        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(neonRowY);
+        if (StudioIconButtons.DrawSpawnPlaneLightButton("##sp_plane", canSpawn, spBtn, "Spawn +Plane Light (V-Ray Rect Softbox)\nSupports Visible 3D Panel + rectangular catchlights."))
+            SpawnNewLight(7);
+        ImGui.SameLine(0, 4); ImGui.SetCursorPosY(neonRowY);
+        if (StudioIconButtons.DrawSpawnSpiralLightButton("##sp_spiral", canSpawn, spBtn, "Spawn +3D Spiral / Helix Neon\nSupports Visible 3D Neon (Single / Double DNA / Tapered Vortex)."))
+            SpawnNewLight(9);
+
+        // Far-right isolated Clear All trash icon aligned with the bottom (3D Neon) row
         ImGui.SameLine(0, 8);
         float clearX = MathF.Max(ImGui.GetCursorPosX(), spRightEdge - rigBtn.X);
-        ImGui.SetCursorPos(new Vector2(clearX, spRowY));
+        ImGui.SetCursorPos(new Vector2(clearX, neonRowY));
         if (StudioIconButtons.DrawToolTrashButton("##sp_clear", _studio.Lights.Count > 0, rigBtn,
             "Clear All Lights\nRemoves all studio lights (Undoable via Undo button)."))
         {
@@ -507,7 +538,7 @@ public sealed class LightingView
         }
 
         // Clean 10px breathing space between Spawn icons and Light Lister box
-        ImGui.SetCursorPos(new Vector2(baseX, spRowY + spBtn.Y + 10f));
+        ImGui.SetCursorPos(new Vector2(baseX, neonRowY + spBtn.Y + 10f));
 
         // Light Lister with Crisp Vector Icons (Power, Solo Star, Duplicate, Delete)
         if (_studio.Lights.Count == 0)
@@ -552,10 +583,26 @@ public sealed class LightingView
                     ImGui.SameLine(0, 3);
 
                     if (StudioIconButtons.DrawMiniSoloButton("##solo", l.Solo, miniBtn,
-                        l.Solo ? "Solo: ON (Click to un-solo)" : "Solo Light (Isolate this light)"))
+                        l.Solo ? "Solo: ON (Click to un-solo)\nShift+Click: Multi-Solo" : "Solo Light (Isolate only this light)\nShift+Click: Multi-Solo"))
                     {
                         PushUndo();
-                        l.Solo = !l.Solo;
+                        if (IsShiftHeld())
+                        {
+                            l.Solo = !l.Solo;
+                        }
+                        else
+                        {
+                            bool hadOtherSolos = false;
+                            for (int si = 0; si < _studio.Lights.Count; si++)
+                            {
+                                if (si != i && _studio.Lights[si].Solo)
+                                {
+                                    _studio.Lights[si].Solo = false;
+                                    hadOtherSolos = true;
+                                }
+                            }
+                            l.Solo = hadOtherSolos ? true : !l.Solo;
+                        }
                     }
                     ImGui.SameLine(0, 6);
 
@@ -626,8 +673,7 @@ public sealed class LightingView
             }
             else if (!editWhole)
             {
-                int hm = (light.Type == 6) ? Math.Clamp(_studio.GizmoHandleMode, 0, 2)
-                       : ((light.Type == 1 || light.Type == 3 || light.Type == 4 || light.Type == 5 || light.Type == 7 || light.Type == 8) && _studio.GizmoHandleMode == 1 ? 1 : 0);
+                int hm = ResolveHandleMode(light);
                 activePos = hm == 1 ? light.WorldTarget : (hm == 2 ? light.WorldMid : light.WorldPos);
                 badgeTxt = hm == 2 ? "Point: Mid P1" : (hm == 1 ? "Point: End / Aim" : "Point: Origin / Start");
             }
@@ -637,8 +683,26 @@ public sealed class LightingView
                 badgeTxt = $"{_studio.SelectedLightIndex + 1}: {light.Name}";
             }
 
-            Vector3 curEuler = isGroupSel ? _groupEulerDeg : light.GizmoEulerDeg;
+            Vector3 curEuler;
+            if (!isGroupSel && StudioState.HasDirectionalOrientation(light))
+            {
+                // Always display the true 3D World orientation (Pitch / Yaw / Roll) from live light geometry!
+                curEuler = TransformWidget.QuatToEulerDeg(StudioState.ComputeLightWorldRotation(light));
+                light.GizmoEulerDeg = curEuler;
+            }
+            else
+            {
+                curEuler = isGroupSel ? _groupEulerDeg : light.GizmoEulerDeg;
+            }
             Vector3 curScale = isGroupSel ? _groupScale3 : light.GizmoScale3;
+
+            Vector3? aimDirWorld = null;
+            if (!isGroupSel && light.Type != 2)
+            {
+                Vector3 rawAim = light.WorldTarget - light.WorldPos;
+                if (rawAim.LengthSquared() > 1e-6f)
+                    aimDirWorld = Vector3.Normalize(rawAim);
+            }
 
             var tr = _transformWidget.Draw(
                 "light_transform",
@@ -649,7 +713,9 @@ public sealed class LightingView
                 _cam.HasCamera ? _cam.CamRight : Vector3.UnitX,
                 _cam.HasCamera ? _cam.CamUp : Vector3.UnitY,
                 _cam.HasCamera ? _cam.CamForward : Vector3.UnitZ,
-                badgeTxt);
+                badgeTxt,
+                _cam.HasCamera,
+                aimDirWorld);
 
             if (tr.BeginUndo) PushUndo();
             if (tr.RequestedGizmoOp >= 0)
@@ -663,8 +729,7 @@ public sealed class LightingView
             {
                 if (!editWhole && !isGroupSel)
                 {
-                    int hm = (light.Type == 6) ? Math.Clamp(_studio.GizmoHandleMode, 0, 2)
-                           : ((light.Type == 1 || light.Type == 3 || light.Type == 4 || light.Type == 5) && _studio.GizmoHandleMode == 1 ? 1 : 0);
+                    int hm = ResolveHandleMode(light);
                     if (hm == 1) light.WorldTarget += tr.PositionDelta;
                     else if (hm == 2) light.WorldMid += tr.PositionDelta;
                     else light.WorldPos += tr.PositionDelta;
@@ -684,7 +749,9 @@ public sealed class LightingView
             // Apply Rotation Delta (or Reset Rotation)
             if (tr.ResetRotation)
             {
-                Quaternion invQ = Quaternion.Inverse(TransformWidget.EulerDegToQuat(curEuler));
+                Quaternion invQ = (!isGroupSel && StudioState.HasDirectionalOrientation(light))
+                    ? Quaternion.Inverse(StudioState.ComputeLightWorldRotation(light))
+                    : Quaternion.Inverse(TransformWidget.EulerDegToQuat(curEuler));
                 foreach (int gi in selGroup)
                 {
                     var gl = _studio.Lights[gi];
@@ -716,7 +783,9 @@ public sealed class LightingView
                     }
                 }
                 if (isGroupSel) _groupEulerDeg = tr.NewEulerDeg;
-                else light.GizmoEulerDeg = tr.NewEulerDeg;
+                else light.GizmoEulerDeg = StudioState.HasDirectionalOrientation(light)
+                    ? TransformWidget.QuatToEulerDeg(StudioState.ComputeLightWorldRotation(light))
+                    : tr.NewEulerDeg;
             }
 
             // Apply Scale Ratio (or Reset Scale)
@@ -747,14 +816,17 @@ public sealed class LightingView
                 ImGui.SameLine();
                 if (ImGui.RadioButton("End P2", ref dragMode, 1)) { _studio.GizmoWholeObject = false; _studio.GizmoHandleMode = 1; _studio.GizmoOperationMode = 0; }
             }
-            else if (light.Type == 4)
+            else if (light.Type == 4 || light.Type == 9)
             {
                 int dragMode = _studio.GizmoWholeObject ? -1 : (_studio.GizmoHandleMode == 1 ? 1 : 0);
-                if (ImGui.RadioButton("Whole Tube", ref dragMode, -1)) { _studio.GizmoWholeObject = true; }
+                string wholeLbl = light.Type == 9 ? "Whole Spiral" : "Whole Tube";
+                string ptALbl   = light.Type == 9 ? "Base" : "End A";
+                string ptBLbl   = light.Type == 9 ? "Top"  : "End B";
+                if (ImGui.RadioButton(wholeLbl, ref dragMode, -1)) { _studio.GizmoWholeObject = true; }
                 ImGui.SameLine();
-                if (ImGui.RadioButton("End A", ref dragMode, 0)) { _studio.GizmoWholeObject = false; _studio.GizmoHandleMode = 0; _studio.GizmoOperationMode = 0; }
+                if (ImGui.RadioButton(ptALbl, ref dragMode, 0)) { _studio.GizmoWholeObject = false; _studio.GizmoHandleMode = 0; _studio.GizmoOperationMode = 0; }
                 ImGui.SameLine();
-                if (ImGui.RadioButton("End B", ref dragMode, 1)) { _studio.GizmoWholeObject = false; _studio.GizmoHandleMode = 1; _studio.GizmoOperationMode = 0; }
+                if (ImGui.RadioButton(ptBLbl, ref dragMode, 1)) { _studio.GizmoWholeObject = false; _studio.GizmoHandleMode = 1; _studio.GizmoOperationMode = 0; }
             }
             else if (light.Type == 1 || light.Type == 3 || light.Type == 5 || light.Type == 7 || light.Type == 8)
             {
@@ -783,6 +855,16 @@ public sealed class LightingView
                     light.WorldMid = 0.5f * (light.WorldPos + light.WorldTarget) + new Vector3(0f, 0.85f, 0f);
                 if (type == 4 || type == 6) light.Size = Math.Clamp(light.Size, 0.02f, 0.12f);
                 if (type == 5) light.Size = Math.Clamp(light.Size, 0.35f, 1.25f);
+                if (type == 9)
+                {
+                    if (Vector3.Distance(light.WorldPos, light.WorldTarget) < 0.35f)
+                        light.WorldTarget = light.WorldPos + new Vector3(0f, 2.0f, 0f);
+                    light.Size = Math.Clamp(light.Size, 0.25f, 1.50f);
+                    light.SpotAngle = Math.Clamp(light.SpotAngle, 0.5f, 8.0f);
+                    if (light.SpotAngle > 8.0f) light.SpotAngle = 3.0f;
+                    light.SpotSoftness = Math.Clamp(light.SpotSoftness, 0.15f, 2.0f);
+                    if (light.VisibleGlow < 0.05f) light.VisibleGlow = 0.95f;
+                }
             }
 
             float kelvin = light.Kelvin;
@@ -815,6 +897,26 @@ public sealed class LightingView
                 bool dbl = light.Gobo == 1;
                 if (ImGui.Checkbox("Double-Sided Emission (Plane)", ref dbl)) { PushUndo(); light.Gobo = dbl ? 1 : 0; }
             }
+            else if (light.Type == 9)
+            {
+                int style = Math.Clamp(light.Gobo, 0, SpiralStyleTypes.Length - 1);
+                if (ImGui.Combo("Spiral Style", ref style, SpiralStyleTypes, SpiralStyleTypes.Length))
+                {
+                    PushUndo();
+                    light.Gobo = style;
+                    if (style == 2 && light.SpotSoftness > 0.75f)
+                        light.SpotSoftness = 0.25f;
+                    else if (style != 2 && MathF.Abs(light.SpotSoftness - 0.25f) < 0.05f)
+                        light.SpotSoftness = 1.0f;
+                }
+                if (SliderWithUndo("Spiral Radius (m)", ref size, 0.10f, 3.00f, "%.2f m")) light.Size = size;
+                float turns = Math.Clamp(light.SpotAngle, 0.5f, 8.0f);
+                if (SliderWithUndo("Spiral Turns", ref turns, 0.5f, 8.0f, "%.1f turns")) light.SpotAngle = turns;
+                float taper = Math.Clamp(light.SpotSoftness, 0.05f, 2.50f);
+                if (SliderWithUndo("Top Taper Ratio", ref taper, 0.05f, 2.50f, "%.2fx")) light.SpotSoftness = taper;
+                float thick = light.TubeThickness;
+                if (SliderWithUndo("Neon Tube Thickness", ref thick, 0.012f, 0.25f, "%.3f m")) light.TubeThickness = thick;
+            }
             else
             {
                 if (SliderWithUndo("Emitter Size (m)", ref size, 0.05f, 4f, "%.2f m")) light.Size = size;
@@ -846,7 +948,7 @@ public sealed class LightingView
                 DrawIesInspectorSection(light);
             }
 
-            if (light.Type >= 4 && light.Type <= 7)
+            if ((light.Type >= 4 && light.Type <= 7) || light.Type == 9)
             {
                 float vGlow = light.VisibleGlow;
                 if (SliderWithUndo("Visible 3D Neon (0=Off)", ref vGlow, 0f, 4f, "%.2f"))
@@ -1012,7 +1114,7 @@ public sealed class LightingView
         {
             if (gi < 0 || gi >= _studio.Lights.Count) continue;
             var gl = _studio.Lights[gi];
-            if (selGroup.Count == 1 && (gl.Type == 4 || gl.Type == 6))
+            if (selGroup.Count == 1 && (gl.Type == 4 || gl.Type == 6 || gl.Type == 9))
             {
                 gl.WorldPos    = pivot + (gl.WorldPos - pivot) * ratio;
                 gl.WorldTarget = pivot + (gl.WorldTarget - pivot) * ratio;
@@ -2027,8 +2129,9 @@ public sealed class LightingView
             && screenPos.Y >= vpPos.Y - 32f && screenPos.Y <= vpPos.Y + vpSize.Y + 32f;
     }
 
-    public void DrawViewportImGuizmo(float gizmoScale = 1.0f, bool suppressed = false, bool onLightingWorkspace = false)
+    public void DrawViewportImGuizmo(float gizmoScale = 1.0f, bool suppressed = false, bool onLightingWorkspace = false, bool globalSnap45 = false)
     {
+        _transformWidget.Snap45Enabled = globalSnap45;
         // Optional GodRays interactive viewport handles (2D Screen Drag or 3D Move ImGuizmo)
         // Strictly active only while Studio window is open on Lighting & GI -> GodRays tab, and hidden in Photo Mode!
         if (onLightingWorkspace && _activeTab == 4 && !_studio.PhotoModeHideGizmos &&
@@ -2133,10 +2236,10 @@ public sealed class LightingView
             if (_studio.IsLightEffectivelyEnabled(selL) && (selL.Type == 1 || selL.Type == 3 || selL.Type >= 4))
             {
                 var subPts = new List<(int Handle, Vector3 World, string Tag)>();
-                if (selL.Type == 4)
+                if (selL.Type == 4 || selL.Type == 9)
                 {
-                    subPts.Add((0, selL.WorldPos, "A"));
-                    subPts.Add((1, selL.WorldTarget, "B"));
+                    subPts.Add((0, selL.WorldPos, selL.Type == 9 ? "Base" : "A"));
+                    subPts.Add((1, selL.WorldTarget, selL.Type == 9 ? "Top" : "B"));
                 }
                 else if (selL.Type == 6)
                 {
@@ -2272,8 +2375,7 @@ public sealed class LightingView
         if (!isGroupOrWhole)
         {
             var l = _studio.Lights[selectedList[0]];
-            singleHandleMode = (l.Type == 6) ? Math.Clamp(_studio.GizmoHandleMode, 0, 2)
-                             : ((l.Type == 1 || l.Type == 3 || l.Type == 4 || l.Type == 5 || l.Type == 7 || l.Type == 8) && _studio.GizmoHandleMode == 1 ? 1 : 0);
+            singleHandleMode = ResolveHandleMode(l);
             livePivot = singleHandleMode switch
             {
                 1 => l.WorldTarget,
@@ -2289,8 +2391,12 @@ public sealed class LightingView
             livePivot = sum / selectedList.Count;
         }
 
+        Quaternion localBasisQ = (_gizmoLocalSpace && selectedList.Count > 0)
+            ? StudioState.ComputeLightWorldRotation(_studio.Lights[selectedList[0]])
+            : Quaternion.Identity;
+
         if (!_wasGizmoUsing)
-            _dragModel = Matrix4x4.CreateTranslation(livePivot);
+            _dragModel = Matrix4x4.CreateFromQuaternion(localBasisQ) * Matrix4x4.CreateTranslation(livePivot);
 
         if (isGroupOrWhole && IsAltHeld() && !_wasGizmoUsing && _studio.Lights.Count + selectedList.Count <= StudioState.MaxLights
             && TryProjectWorldToScreen(livePivot, vp.Pos, vp.Size, out var altSp))
@@ -2306,7 +2412,8 @@ public sealed class LightingView
 
         int gzId = 4200 + selectedList[0] * 12 + (isGroupOrWhole ? 8 : singleHandleMode) + opMode;
         ImGuizmo.SetID(gzId);
-        bool manipulated = ImGuizmo.Manipulate(ref view, ref proj, gzOp, ImGuizmoMode.World, ref _dragModel);
+        var gzMode = _gizmoLocalSpace ? ImGuizmoMode.Local : ImGuizmoMode.World;
+        bool manipulated = ImGuizmo.Manipulate(ref view, ref proj, gzOp, gzMode, ref _dragModel);
         bool isUsing = ImGuizmo.IsUsing();
 
         if (isUsing && !_wasGizmoUsing)
@@ -2316,11 +2423,16 @@ public sealed class LightingView
                 _studio.DuplicateInPlaceForDrag(selectedList);
 
             _dragPivot = livePivot;
+            _dragStartBasisQ = localBasisQ;
+            _groupDragEuler = _groupEulerDeg;
             _dragSnapshots.Clear();
             foreach (int idx in selectedList)
             {
                 var sl = _studio.Lights[idx];
-                _dragSnapshots.Add((idx, sl.WorldPos, sl.WorldTarget, sl.WorldMid, sl.Size, sl.PlaneHeight, sl.SpotAngle));
+                Vector3 startEuler = StudioState.HasDirectionalOrientation(sl)
+                    ? TransformWidget.QuatToEulerDeg(StudioState.ComputeLightWorldRotation(sl))
+                    : sl.GizmoEulerDeg;
+                _dragSnapshots.Add((idx, sl.WorldPos, sl.WorldTarget, sl.WorldMid, sl.Size, sl.PlaneHeight, sl.SpotAngle, startEuler));
             }
         }
         _wasGizmoUsing = isUsing;
@@ -2347,21 +2459,73 @@ public sealed class LightingView
                     l.WorldMid    = snap.Mid + delta;
                 }
             }
-            else if (opMode == 1) // Rotate whole light / group around pivot
+            else if (opMode == 1) // Rotate whole light / group around pivot (supports World/Local + 45° snap!)
             {
-                foreach (var snap in _dragSnapshots)
+                Quaternion curQ = Quaternion.Normalize(Quaternion.CreateFromRotationMatrix(_dragModel));
+                Quaternion dragRotDelta = Quaternion.Normalize(curQ * Quaternion.Inverse(_dragStartBasisQ));
+                bool snap45 = _transformWidget.IsSnap45Active;
+
+                if (_dragSnapshots.Count == 1)
                 {
-                    if (snap.Idx < 0 || snap.Idx >= _studio.Lights.Count) continue;
-                    var l = _studio.Lights[snap.Idx];
-                    l.WorldPos    = Vector3.Transform(snap.Pos - _dragPivot, _dragModel);
-                    l.WorldTarget = Vector3.Transform(snap.Tgt - _dragPivot, _dragModel);
-                    l.WorldMid    = Vector3.Transform(snap.Mid - _dragPivot, _dragModel);
-                    if (l.Type == 7)
+                    var snap = _dragSnapshots[0];
+                    if (snap.Idx >= 0 && snap.Idx < _studio.Lights.Count)
                     {
-                        StudioState.GetPlaneWorldBasis(snap.Pos, snap.Tgt, snap.SpotAng, out var oldU, out _);
-                        var newU = Vector3.TransformNormal(oldU, _dragModel);
-                        l.SpotAngle = StudioState.ComputePlaneRollDeg(l.WorldPos, l.WorldTarget, newU);
+                        var l = _studio.Lights[snap.Idx];
+                        Quaternion effDelta = dragRotDelta;
+                        if (snap45)
+                        {
+                            Quaternion startQ = TransformWidget.EulerDegToQuat(snap.Euler);
+                            Vector3 rawEuler  = TransformWidget.QuatToEulerDeg(Quaternion.Normalize(dragRotDelta * startQ));
+                            Vector3 snapEuler = TransformWidget.SnapChangedAxes45(snap.Euler, rawEuler);
+                            effDelta = Quaternion.Normalize(TransformWidget.EulerDegToQuat(snapEuler) * Quaternion.Inverse(startQ));
+                        }
+
+                        l.WorldPos    = _dragPivot + Vector3.Transform(snap.Pos - _dragPivot, effDelta);
+                        l.WorldTarget = _dragPivot + Vector3.Transform(snap.Tgt - _dragPivot, effDelta);
+                        l.WorldMid    = _dragPivot + Vector3.Transform(snap.Mid - _dragPivot, effDelta);
+                        if (l.Type == 7)
+                        {
+                            StudioState.GetPlaneWorldBasis(snap.Pos, snap.Tgt, snap.SpotAng, out var oldU, out _);
+                            var newU = Vector3.Transform(oldU, effDelta);
+                            l.SpotAngle = StudioState.ComputePlaneRollDeg(l.WorldPos, l.WorldTarget, newU);
+                        }
+                        l.GizmoEulerDeg = StudioState.HasDirectionalOrientation(l)
+                            ? TransformWidget.QuatToEulerDeg(StudioState.ComputeLightWorldRotation(l))
+                            : TransformWidget.QuatToEulerDeg(Quaternion.Normalize(effDelta * TransformWidget.EulerDegToQuat(snap.Euler)));
                     }
+                }
+                else
+                {
+                    Quaternion effDelta = dragRotDelta;
+                    if (snap45)
+                    {
+                        Vector3 dEuler = TransformWidget.QuatToEulerDeg(dragRotDelta);
+                        Vector3 snappedDelta = new(
+                            TransformWidget.SnapAngle45(dEuler.X),
+                            TransformWidget.SnapAngle45(dEuler.Y),
+                            TransformWidget.SnapAngle45(dEuler.Z));
+                        effDelta = TransformWidget.EulerDegToQuat(snappedDelta);
+                    }
+
+                    foreach (var snap in _dragSnapshots)
+                    {
+                        if (snap.Idx < 0 || snap.Idx >= _studio.Lights.Count) continue;
+                        var l = _studio.Lights[snap.Idx];
+                        l.WorldPos    = _dragPivot + Vector3.Transform(snap.Pos - _dragPivot, effDelta);
+                        l.WorldTarget = _dragPivot + Vector3.Transform(snap.Tgt - _dragPivot, effDelta);
+                        l.WorldMid    = _dragPivot + Vector3.Transform(snap.Mid - _dragPivot, effDelta);
+                        if (l.Type == 7)
+                        {
+                            StudioState.GetPlaneWorldBasis(snap.Pos, snap.Tgt, snap.SpotAng, out var oldU, out _);
+                            var newU = Vector3.Transform(oldU, effDelta);
+                            l.SpotAngle = StudioState.ComputePlaneRollDeg(l.WorldPos, l.WorldTarget, newU);
+                        }
+                        l.GizmoEulerDeg = StudioState.HasDirectionalOrientation(l)
+                            ? TransformWidget.QuatToEulerDeg(StudioState.ComputeLightWorldRotation(l))
+                            : TransformWidget.QuatToEulerDeg(Quaternion.Normalize(effDelta * TransformWidget.EulerDegToQuat(snap.Euler)));
+                    }
+                    _groupEulerDeg = TransformWidget.QuatToEulerDeg(
+                        Quaternion.Normalize(effDelta * TransformWidget.EulerDegToQuat(_groupDragEuler)));
                 }
             }
             else // Scale whole light / group
@@ -2379,7 +2543,7 @@ public sealed class LightingView
                 {
                     if (snap.Idx < 0 || snap.Idx >= _studio.Lights.Count) continue;
                     var l = _studio.Lights[snap.Idx];
-                    if (_dragSnapshots.Count == 1 && (l.Type == 4 || l.Type == 6))
+                    if (_dragSnapshots.Count == 1 && (l.Type == 4 || l.Type == 6 || l.Type == 9))
                     {
                         // Stretch/scale Tube length or Spline curve geometry directly in 3D!
                         l.WorldPos    = Vector3.Transform(snap.Pos - _dragPivot, _dragModel);
@@ -2449,6 +2613,13 @@ public sealed class LightingView
             l.WorldMid    = newChest + Vector3.Transform(l.WorldMid - oldAnchor, rotY);
         }
         _studio.SubjectAnchorWorld = newChest;
+    }
+
+    private int ResolveHandleMode(StudioLight l)
+    {
+        if (l.Type == 6)
+            return Math.Clamp(_studio.GizmoHandleMode, 0, 2);
+        return (l.Type != 0 && l.Type != 2 && _studio.GizmoHandleMode == 1) ? 1 : 0;
     }
 
     private void SpawnNewLight(int lightType)

@@ -27,16 +27,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include <reshade.hpp>
 
 using namespace reshade::api;
 
-extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.3.3";
+extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.5.3";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "v1.3.3 - Unified 6-Channel ReShade Bridge for Helesthetic Studio (Auto-Loaded Embedded Bridge + 20 Studio Lights, ColorStudio, OpticsDOF, Live-FOV SSGI, 3D GodRays, Live-Rotated Vertical Previewer, Smart Fast Reload).";
+    "v1.5.3 - Unified 7-Channel ReShade Bridge for Helesthetic Studio (20 Studio Lights + World-Locked 3D Spiral Neon, Stage & 3D Prop/SDF Engine v2 with 16 Props, Dual-Zone 16-bit RGBA8 Smooth 3D Typography + Analytical Normals + Cast Shadows, ColorStudio, OpticsDOF, Live-FOV SSGI, 3D GodRays, Vertical Previewer, Smart Fast Reload).";
 
-static constexpr uint32_t HS_BRIDGE_VERSION = 10303u; // v1.3.3
+static constexpr uint32_t HS_BRIDGE_VERSION = 10503u; // v1.5.3
 
 // Safe lifecycle state (outside Windows Loader Lock + atomic render-thread callback drain)
 static HMODULE           g_hModule = nullptr;
@@ -187,6 +188,27 @@ static constexpr const wchar_t *HVP_IPC_PREFIX    = L"Local\\HelestheticVertPrev
 static constexpr uint32_t HVP_STATUS_MAGIC    = 0x48565331u; // 'HVS1'
 static constexpr uint32_t HVP_STATUS_VERSION  = 1u;
 static constexpr const wchar_t *HVP_STATUS_PREFIX = L"Local\\HelestheticVertPrevStatus_v1";
+
+// ============================================================================
+//  CHANNEL 7 — HELESTHETIC STAGE & 3D PROP/SDF ENGINE (IPC v2 PID-SCOPED, 16 PROPS)
+// ============================================================================
+static constexpr uint32_t HST_IPC_MAGIC       = 0x48535432u; // 'HST2'
+static constexpr uint32_t HST_IPC_VERSION     = 2u;
+static constexpr int      HST_MAX_PROPS       = 16;
+static constexpr const wchar_t *HST_IPC_PREFIX    = L"Local\\HelestheticStageIPC_v2";
+
+static constexpr uint32_t HST_STATUS_MAGIC    = 0x48545331u; // 'HTS1'
+static constexpr uint32_t HST_STATUS_VERSION  = 1u;
+static constexpr const wchar_t *HST_STATUS_PREFIX = L"Local\\HelestheticStageStatus_v1";
+
+// Dynamic Dual-Zone HD 3D Text SDF Atlas (2048x2048 RGBA8: 16-bit RG SDF + BA smooth float32 normals!)
+static constexpr uint32_t HSTX_IPC_MAGIC      = 0x48535458u; // 'HSTX'
+static constexpr uint32_t HSTX_IPC_VERSION    = 4u;          // v4: 2048x2048 RGBA8 Dual-Zone 16-bit RG + BA normal
+static constexpr uint32_t HSTX_ATLAS_W        = 2048u;
+static constexpr uint32_t HSTX_ATLAS_H        = 2048u;
+static constexpr uint32_t HSTX_BPP            = 4u;          // 4 bytes/pixel (RGBA8 - primary native ReShade 6 pass-through)
+static constexpr uint32_t HSTX_ATLAS_BYTES    = HSTX_ATLAS_W * HSTX_ATLAS_H * HSTX_BPP;
+static constexpr const wchar_t *HSTX_IPC_PREFIX   = L"Local\\HelestheticStageText_v4";
 
 #pragma pack(push, 4)
 
@@ -487,6 +509,81 @@ struct HVPBridgeStatusV1
     uint32_t pad;
 };
 
+// --- Channel 7 Structs (Helesthetic Stage & 3D Prop/SDF Engine IPC v1) ---
+struct HSStagePropV1
+{
+    int32_t enabled;       // 0/1
+    int32_t shapeType;     // 0=Cyclorama Cove, 1=Flat Backdrop, 2..6=Reserved SDF Primitives/Text
+    int32_t styleMode;     // Cyclorama: 0=Seamless Cove, 1=2-Tone Gradient, 2=Infinite Solid, 3=Chroma Key
+    int32_t flags;         // bit0=Wireframe, bit1=ReceiveLighting, bit2=CastGroundShadow
+
+    float viewPos[4];      // xyz = View-Space anchor (floor center), w = width / radius
+    float viewRight[4];    // xyz = View-Space local +X, w = height / coveRadius
+    float viewUp[4];       // xyz = View-Space local +Y, w = depth / wallDist
+    float viewFwd[4];      // xyz = View-Space local +Z (wall back dir), w = subjectCutoffDist
+
+    float baseColor[4];    // rgb = Primary sRGB, a = roughness (0.1..1.0)
+    float accentColor[4];  // rgb = Secondary/Gradient sRGB, a = metallic/emissive
+    float params0[4];      // x = lightResponse (0..1.5), y = groundShadow (0..1), z = edgeFeather, w = groundShadowRadius
+};
+
+struct HSStageDataV1
+{
+    uint32_t magic;             // 'HST1'
+    uint32_t version;           // 1
+    uint32_t sequence;
+    uint32_t active;            // 0 = Off/Passthrough, 1 = Active, 2 = Standby
+
+    uint32_t requestEnableSeq;  // 1-Click Auto-Enable Helesthetic_Stage3D
+    int32_t  propCount;         // 0..8
+    int32_t  selectedPropIdx;   // -1..7
+    int32_t  debugView;         // 0=Final, 1=Cutout Mask, 2=Stage Normals, 3=Stage Depth
+
+    float    fovDegrees;
+    float    depthScale;
+    float    skyCutoff;
+    float    showWireframes;    // 0/1
+
+    float    subjectViewPos[4]; // xyz = Character feet/root in View-Space, w = subjectViewDepth
+
+    // Reserved for Fase 2 (3D Floor Mist / Atmosphere)
+    float    mistParams0[4];    // x=enabled, y=density, z=height, w=startDist
+    float    mistParams1[4];    // rgb=mistColor, a=lightReact
+    float    mistParams2[4];    // x=noiseStrength, y=noiseScale, z=seed, w=floorOffsetY
+
+    HSStagePropV1 props[HST_MAX_PROPS];
+};
+
+struct HSStageStatusV1
+{
+    uint32_t magic;             // 'HTS1'
+    uint32_t version;           // 1
+    uint32_t bridgeHeartbeat;
+    uint32_t shaderState;       // 0 = Not Loaded, 1 = Loaded Disabled, 2 = Loaded & Enabled
+    uint32_t effectsEnabled;
+    uint32_t bridgeVersion;
+    uint32_t hasUniforms;
+    uint32_t pad;
+};
+
+struct HSStageTextHeaderV1
+{
+    uint32_t magic;             // 'HSTX'
+    uint32_t version;           // 2
+    uint32_t sequence;          // seqlock (odd = writing, even = stable)
+    uint32_t width;             // 1024
+    uint32_t height;            // 1024
+    uint32_t slotCount;         // 4
+    uint32_t spreadPx;          // 12
+    uint32_t bytesPerPixel;     // 2 (R16_UNORM)
+};
+
+struct HSStageTextShmV1
+{
+    HSStageTextHeaderV1 hdr;
+    uint8_t pixels[HSTX_ATLAS_BYTES];
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(HOBridgeDataV1) == 136, "HOBridgeDataV1 size mismatch");
@@ -495,6 +592,11 @@ static_assert(sizeof(HGBridgeDataV1) == 136, "HGBridgeDataV1 size mismatch");
 static_assert(sizeof(HGBridgeStatusV1) == 32, "HGBridgeStatusV1 size mismatch");
 static_assert(sizeof(HGRBridgeDataV1) == 120, "HGRBridgeDataV1 size mismatch");
 static_assert(sizeof(HGRBridgeStatusV1) == 32, "HGRBridgeStatusV1 size mismatch");
+static_assert(sizeof(HSStagePropV1) == 128, "HSStagePropV1 size mismatch");
+static_assert(sizeof(HSStageDataV1) == 112 + HST_MAX_PROPS * 128, "HSStageDataV1 size mismatch");
+static_assert(sizeof(HSStageStatusV1) == 32, "HSStageStatusV1 size mismatch");
+static_assert(sizeof(HSStageTextHeaderV1) == 32, "HSStageTextHeaderV1 size mismatch");
+static_assert(sizeof(HSStageTextShmV1) == 32 + HSTX_ATLAS_BYTES, "HSStageTextShmV1 size mismatch");
 
 // ============================================================================
 //  GLOBAL STATE — CHANNEL 1 (STUDIO LIGHT)
@@ -541,6 +643,9 @@ struct StudioUniforms
     effect_uniform_variable arrShadCfg = { 0 };
     effect_uniform_variable arrFlags = { 0 };
     effect_uniform_variable arrIesLut = { 0 };
+    effect_uniform_variable stageMask0 = { 0 };    // active, cutoffZ, feather, replaceFloor
+    effect_uniform_variable stageFloorPos = { 0 }; // propPos.xyz, 0
+    effect_uniform_variable stageFloorUp = { 0 };  // propUp.xyz, 0
 
     bool resolved = false;
 };
@@ -723,6 +828,61 @@ struct VerticalPreviewUniforms
 static VerticalPreviewUniforms g_vu;
 static HVPBridgeDataV1 g_lastVertPrevSnap = {};
 static bool            g_hasLastVertPrevSnap = false;
+
+// ============================================================================
+//  GLOBAL STATE — CHANNEL 7 (STAGE & 3D PROP/SDF ENGINE)
+// ============================================================================
+static HANDLE g_sShmHandle = nullptr;
+static const HSStageDataV1 *g_sShmView = nullptr;
+static uint32_t g_sLastSeq = 0;
+static uint32_t g_sStaleFrames = 999;
+
+static HANDLE g_sStatusHandle = nullptr;
+static HSStageStatusV1 *g_sStatusView = nullptr;
+static uint32_t g_sStatusHeartbeat = 0;
+static uint32_t g_sLastEnableReqSeq = 0;
+static bool     g_sHasInitEnableReq = false;
+
+static HANDLE g_sTextShmHandle = nullptr;
+static const HSStageTextShmV1 *g_sTextShmView = nullptr;
+static uint32_t g_sTextLastSeq = 0;
+static std::vector<uint8_t> g_sTextCopyBuf;
+
+struct StageUniforms
+{
+    effect_technique technique = { 0 };
+    effect_technique techniqueProps = { 0 }; // Helesthetic_Stage3D_Props (runs AFTER StudioLight for 100% solid 3D Text/Props!)
+    effect_texture_variable textSdfTex     = { 0 }; // 1024x1024 R16 HD 3D Text SDF Atlas
+    effect_uniform_variable active         = { 0 };
+    effect_uniform_variable metaInt        = { 0 }; // propCount, selectedPropIdx, debugView, lightCount
+    effect_uniform_variable camParams      = { 0 }; // fov, depthScale, skyCutoff, showWireframes
+    effect_uniform_variable subjectPos     = { 0 }; // xyz=subjectViewPos, w=subjectDepth
+    effect_uniform_variable lightGlobals   = { 0 }; // masterExpEV, lightActive, 0, 0
+    effect_uniform_variable mistParams0    = { 0 };
+    effect_uniform_variable mistParams1    = { 0 };
+    effect_uniform_variable mistParams2    = { 0 };
+
+    effect_uniform_variable propMeta       = { 0 }; // int4[8]: enabled, shapeType, styleMode, flags
+    effect_uniform_variable propPos        = { 0 }; // float4[8]
+    effect_uniform_variable propRight      = { 0 }; // float4[8]
+    effect_uniform_variable propUp         = { 0 }; // float4[8]
+    effect_uniform_variable propFwd        = { 0 }; // float4[8]
+    effect_uniform_variable propColA       = { 0 }; // float4[8]
+    effect_uniform_variable propColB       = { 0 }; // float4[8]
+    effect_uniform_variable propParams0    = { 0 }; // float4[8]
+
+    // Shared 20 Studio Lights (pushed from g_lastStudioSnap so 3D props react to live studio lights!)
+    effect_uniform_variable lightMeta      = { 0 }; // int4[20]: enabled, type, gobo, castShadow
+    effect_uniform_variable lightPosInt    = { 0 }; // float4[20]: viewPos.xyz, intensity
+    effect_uniform_variable lightTgtSize   = { 0 }; // float4[20]: viewTarget.xyz, size
+    effect_uniform_variable lightColKel    = { 0 }; // float4[20]: color.rgb, kelvin
+    effect_uniform_variable lightCone      = { 0 }; // float4[20]: range, spotAngle, spotSoftness, extraParam
+    bool resolved = false;
+};
+
+static StageUniforms g_su;
+static HSStageDataV1 g_lastStageSnap = {};
+static bool          g_hasLastStageSnap = false;
 
 // ============================================================================
 //  SHARED MEMORY HELPERS — CHANNEL 1 (STUDIO LIGHT)
@@ -1187,6 +1347,114 @@ static void CloseVertPrevStatusMemory()
 }
 
 // ============================================================================
+//  SHARED MEMORY HELPERS — CHANNEL 7 (STAGE & 3D PROP/SDF ENGINE)
+// ============================================================================
+static bool TryOpenStageSharedMemory()
+{
+    if (g_sShmView != nullptr)
+        return true;
+
+    wchar_t mapName[96];
+    MakePidMapName(mapName, HST_IPC_PREFIX);
+    g_sShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName);
+    if (g_sShmHandle == nullptr)
+        return false;
+
+    g_sShmView = static_cast<const HSStageDataV1 *>(
+        MapViewOfFile(g_sShmHandle, FILE_MAP_READ, 0, 0, sizeof(HSStageDataV1)));
+
+    if (g_sShmView == nullptr)
+    {
+        CloseHandle(g_sShmHandle);
+        g_sShmHandle = nullptr;
+        return false;
+    }
+
+    reshade::log_message(reshade::log_level::info,
+        "HelestheticUnifiedBridge v1.4.0: Connected to Channel 7 (HelestheticStage IPC v1).");
+    return true;
+}
+
+static void CloseStageSharedMemory()
+{
+    if (g_sShmView != nullptr) { UnmapViewOfFile(g_sShmView); g_sShmView = nullptr; }
+    if (g_sShmHandle != nullptr) { CloseHandle(g_sShmHandle); g_sShmHandle = nullptr; }
+}
+
+static bool TryOpenStageTextSharedMemory()
+{
+    if (g_sTextShmView != nullptr)
+        return true;
+
+    wchar_t mapName[96];
+    MakePidMapName(mapName, HSTX_IPC_PREFIX);
+    g_sTextShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName);
+    if (g_sTextShmHandle == nullptr)
+        return false;
+
+    g_sTextShmView = static_cast<const HSStageTextShmV1 *>(
+        MapViewOfFile(g_sTextShmHandle, FILE_MAP_READ, 0, 0, sizeof(HSStageTextShmV1)));
+
+    if (g_sTextShmView == nullptr)
+    {
+        CloseHandle(g_sTextShmHandle);
+        g_sTextShmHandle = nullptr;
+        return false;
+    }
+
+    g_sTextLastSeq = 0;
+    reshade::log_message(reshade::log_level::info,
+        "HelestheticUnifiedBridge v1.5.0: Connected to Stage 3D Text SDF Atlas IPC.");
+    return true;
+}
+
+static void CloseStageTextSharedMemory()
+{
+    if (g_sTextShmView != nullptr) { UnmapViewOfFile(g_sTextShmView); g_sTextShmView = nullptr; }
+    if (g_sTextShmHandle != nullptr) { CloseHandle(g_sTextShmHandle); g_sTextShmHandle = nullptr; }
+    g_sTextLastSeq = 0;
+    g_sTextCopyBuf.clear();
+    g_sTextCopyBuf.shrink_to_fit();
+}
+
+static bool TryOpenStageStatusMemory()
+{
+    if (g_sStatusView != nullptr)
+        return true;
+
+    wchar_t mapName[96];
+    MakePidMapName(mapName, HST_STATUS_PREFIX);
+    g_sStatusHandle = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HSStageStatusV1), mapName);
+    if (g_sStatusHandle == nullptr)
+        return false;
+
+    g_sStatusView = static_cast<HSStageStatusV1 *>(
+        MapViewOfFile(g_sStatusHandle, FILE_MAP_WRITE, 0, 0, sizeof(HSStageStatusV1)));
+
+    if (g_sStatusView == nullptr)
+    {
+        CloseHandle(g_sStatusHandle);
+        g_sStatusHandle = nullptr;
+        return false;
+    }
+
+    std::memset(g_sStatusView, 0, sizeof(HSStageStatusV1));
+    return true;
+}
+
+static void CloseStageStatusMemory()
+{
+    if (g_sStatusView != nullptr)
+    {
+        std::memset(g_sStatusView, 0, sizeof(HSStageStatusV1));
+        UnmapViewOfFile(g_sStatusView);
+        g_sStatusView = nullptr;
+    }
+    if (g_sStatusHandle != nullptr) { CloseHandle(g_sStatusHandle); g_sStatusHandle = nullptr; }
+}
+
+// ============================================================================
 //  UNIFORM RESOLUTION
 // ============================================================================
 static void ResolveStudioUniforms(effect_runtime *runtime)
@@ -1235,6 +1503,9 @@ static void ResolveStudioUniforms(effect_runtime *runtime)
     g_u.arrFlags         = runtime->find_uniform_variable(FX, "HSB_Flags");
     const uint64_t prevIesHandle = g_u.arrIesLut.handle;
     g_u.arrIesLut        = runtime->find_uniform_variable(FX, "HSB_IesLUT");
+    g_u.stageMask0       = runtime->find_uniform_variable(FX, "HSB_StageMask0");
+    g_u.stageFloorPos    = runtime->find_uniform_variable(FX, "HSB_StageFloorPos");
+    g_u.stageFloorUp     = runtime->find_uniform_variable(FX, "HSB_StageFloorUp");
 
     if (!g_u.resolved || g_u.arrIesLut.handle != prevIesHandle)
         g_iesLastSeq = 0; // Force fresh IES LUT upload only after reload / handle change
@@ -1403,6 +1674,51 @@ static void ResolveVertPrevUniforms(effect_runtime *runtime)
 
 static effect_runtime *g_lastRuntime = nullptr;
 
+static void ResolveStageUniforms(effect_runtime *runtime)
+{
+    constexpr const char *FX = nullptr;
+    g_su.technique = runtime->find_technique(FX, "Helesthetic_Stage3D");
+    g_su.techniqueProps = runtime->find_technique(FX, "Helesthetic_Stage3D_Props");
+    if (g_su.technique.handle == 0 || g_su.techniqueProps.handle == 0)
+    {
+        runtime->enumerate_techniques(FX, [](effect_runtime *rt, effect_technique tech) {
+            char nameBuf[128] = {};
+            size_t len = sizeof(nameBuf);
+            rt->get_technique_name(tech, nameBuf, &len);
+            if (g_su.techniqueProps.handle == 0 && std::strcmp(nameBuf, "Helesthetic_Stage3D_Props") == 0)
+                g_su.techniqueProps = tech;
+            else if (g_su.technique.handle == 0 && std::strcmp(nameBuf, "Helesthetic_Stage3D") == 0)
+                g_su.technique = tech;
+        });
+    }
+
+    g_su.active       = runtime->find_uniform_variable(FX, "HST_Active");
+    g_su.metaInt      = runtime->find_uniform_variable(FX, "HST_MetaInt");
+    g_su.camParams    = runtime->find_uniform_variable(FX, "HST_CamParams");
+    g_su.subjectPos   = runtime->find_uniform_variable(FX, "HST_SubjectPos");
+    g_su.lightGlobals = runtime->find_uniform_variable(FX, "HST_LightGlobals");
+    g_su.mistParams0  = runtime->find_uniform_variable(FX, "HST_MistParams0");
+    g_su.mistParams1  = runtime->find_uniform_variable(FX, "HST_MistParams1");
+    g_su.mistParams2  = runtime->find_uniform_variable(FX, "HST_MistParams2");
+
+    g_su.propMeta     = runtime->find_uniform_variable(FX, "HST_PropMeta");
+    g_su.propPos      = runtime->find_uniform_variable(FX, "HST_PropPos");
+    g_su.propRight    = runtime->find_uniform_variable(FX, "HST_PropRight");
+    g_su.propUp       = runtime->find_uniform_variable(FX, "HST_PropUp");
+    g_su.propFwd      = runtime->find_uniform_variable(FX, "HST_PropFwd");
+    g_su.propColA     = runtime->find_uniform_variable(FX, "HST_PropColA");
+    g_su.propColB     = runtime->find_uniform_variable(FX, "HST_PropColB");
+    g_su.propParams0  = runtime->find_uniform_variable(FX, "HST_PropParams0");
+
+    g_su.lightMeta    = runtime->find_uniform_variable(FX, "HST_LightMeta");
+    g_su.lightPosInt  = runtime->find_uniform_variable(FX, "HST_LightPosInt");
+    g_su.lightTgtSize = runtime->find_uniform_variable(FX, "HST_LightTgtSize");
+    g_su.lightColKel  = runtime->find_uniform_variable(FX, "HST_LightColKel");
+    g_su.lightCone    = runtime->find_uniform_variable(FX, "HST_LightCone");
+    g_su.textSdfTex   = runtime->find_texture_variable(FX, "HST_TextSdfTex");
+    g_su.resolved = true;
+}
+
 static void ResetUniformCachesForRuntime(effect_runtime *runtime)
 {
     g_u = {};
@@ -1411,8 +1727,10 @@ static void ResetUniformCachesForRuntime(effect_runtime *runtime)
     g_gu = {};
     g_ru = {};
     g_vu = {};
+    g_su = {};
     g_cCurveDirty = true;
     g_iesLastSeq = 0;
+    g_sTextLastSeq = 0;
     g_lastRuntime = runtime;
 }
 
@@ -1428,6 +1746,7 @@ static void OnReloadedEffects(effect_runtime *runtime)
     ResolveSsgiUniforms(runtime);
     ResolveGodRaysUniforms(runtime);
     ResolveVertPrevUniforms(runtime);
+    ResolveStageUniforms(runtime);
     g_reloadCompletedCount.fetch_add(1u, std::memory_order_acq_rel);
 }
 
@@ -1623,7 +1942,7 @@ static void UpdateStudioChannel(effect_runtime *runtime, uint32_t frameTick)
         };
         const int32_t flags[4]   = {
             SafeInt(L.enabled, 0, 1),
-            SafeInt(L.type, 0, 8),
+            SafeInt(L.type, 0, 9),
             SafeInt(L.gobo, 0, 8),
             SafeInt(L.castShadow, -1, 7)
         };
@@ -1911,7 +2230,7 @@ static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
         SafeInt(snap.focusInt[0], 0, 1),
         SafeInt(snap.focusInt[1], 0, 2),
         SafeInt(snap.focusInt[2], 0, 4),
-        SafeInt(snap.focusInt[3], 8, 128));
+        SafeInt(snap.focusInt[3], 16, 192));
     SetFloat4(runtime, g_ou.bokeh0,
         SafeFloat(snap.bokeh0[0], -360.0f, 360.0f, 0.0f),
         SafeFloat(snap.bokeh0[1], 0.0f, 1.0f, 0.35f),
@@ -1923,7 +2242,7 @@ static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
         SafeFloat(snap.bokeh1[2], 0.0f, 1.0f, 0.22f),
         SafeFloat(snap.bokeh1[3], 0.0f, 1.0f, 0.08f));
     SetInt4  (runtime, g_ou.bokehInt,
-        SafeInt(snap.bokehInt[0], 3, 15),
+        SafeInt(snap.bokehInt[0], 0, 12),
         SafeInt(snap.bokehInt[1], 0, 1),
         SafeInt(snap.bokehInt[2], 0, 1),
         0);
@@ -2019,7 +2338,7 @@ static void UpdateSsgiChannel(effect_runtime *runtime, uint32_t frameTick)
         SafeFloat(snap.fade0[0], 0.0f, 1.0f, 0.55f),
         SafeFloat(snap.fade0[1], 0.0f, 1.0f, 0.45f),
         SafeFloat(snap.fade0[2], 0.02f, 1.0f, 0.96f),
-        0.0f);
+        SafeFloat(snap.fade0[3], 0.001f, 50.0f, 0.1f));
     SetInt4  (runtime, g_gu.modesInt,
         SafeInt(snap.modesInt[0], 1, 8),
         SafeInt(snap.modesInt[1], 2, 16),
@@ -2113,7 +2432,7 @@ static void UpdateGodRaysChannel(effect_runtime *runtime, uint32_t frameTick)
         SafeFloat(snap.depth0[0], 0.0f, 1.0f, 0.35f),
         SafeFloat(snap.depth0[1], 0.01f, 1.0f, 0.25f),
         SafeFloat(snap.depth0[2], 0.0f, 100.0f, 40.0f),
-        0.0f);
+        SafeFloat(snap.depth0[3], 0.0f, 1.0f, 0.0f));
     SetInt4(runtime, g_ru.flagsInt,
         SafeInt(snap.flagsInt[0], 16, 128),
         SafeInt(snap.flagsInt[1], 0, 2),
@@ -2192,6 +2511,279 @@ static void UpdateVertPrevChannel(effect_runtime *runtime, uint32_t frameTick)
         0);
 }
 
+// ============================================================================
+//  PER-FRAME UPDATE: CHANNEL 7 (STAGE & 3D PROP/SDF ENGINE)
+// ============================================================================
+static void UpdateStageTextAtlas(effect_runtime *runtime, uint32_t frameTick)
+{
+    if (g_su.textSdfTex.handle == 0)
+        return;
+
+    if (g_sTextShmView == nullptr)
+    {
+        if ((frameTick % 30u) == 13u)
+            TryOpenStageTextSharedMemory();
+        if (g_sTextShmView == nullptr)
+            return;
+    }
+
+    const volatile uint32_t *seqPtr = reinterpret_cast<const volatile uint32_t *>(&g_sTextShmView->hdr.sequence);
+    const uint32_t seq1 = *seqPtr;
+    if ((seq1 & 1u) != 0u || seq1 == 0u || seq1 == g_sTextLastSeq)
+        return;
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+    HSStageTextHeaderV1 hdr = g_sTextShmView->hdr;
+    if (hdr.magic != HSTX_IPC_MAGIC || hdr.version != HSTX_IPC_VERSION ||
+        hdr.width != HSTX_ATLAS_W || hdr.height != HSTX_ATLAS_H ||
+        hdr.bytesPerPixel != HSTX_BPP)
+        return;
+
+    if (g_sTextCopyBuf.size() != HSTX_ATLAS_BYTES)
+        g_sTextCopyBuf.resize(HSTX_ATLAS_BYTES);
+
+    std::memcpy(g_sTextCopyBuf.data(), g_sTextShmView->pixels, HSTX_ATLAS_BYTES);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t seq2 = *seqPtr;
+    if (seq1 != seq2)
+        return;
+
+    runtime->update_texture(g_su.textSdfTex, HSTX_ATLAS_W, HSTX_ATLAS_H, g_sTextCopyBuf.data());
+    g_sTextLastSeq = seq1;
+}
+
+static void UpdateStageChannel(effect_runtime *runtime, uint32_t frameTick)
+{
+    if (!g_su.resolved || (g_su.active.handle == 0 && (frameTick % 60u) == 58u))
+        ResolveStageUniforms(runtime);
+
+    if (g_su.active.handle == 0)
+        return;
+
+    if (g_sShmView == nullptr)
+    {
+        if ((frameTick % 30u) == 27u)
+            TryOpenStageSharedMemory();
+
+        if (g_sShmView == nullptr)
+        {
+            SetInt1(runtime, g_su.active, 0);
+            return;
+        }
+    }
+
+    HSStageDataV1 snap;
+    if (TryReadSeqlock(g_sShmView, snap))
+    {
+        g_lastStageSnap = snap;
+        g_hasLastStageSnap = true;
+    }
+    else if (g_hasLastStageSnap)
+    {
+        snap = g_lastStageSnap;
+    }
+    else
+    {
+        SetInt1(runtime, g_su.active, 0);
+        return;
+    }
+
+    if (snap.magic != HST_IPC_MAGIC || snap.version != HST_IPC_VERSION)
+    {
+        SetInt1(runtime, g_su.active, 0);
+        return;
+    }
+
+    if (snap.sequence != g_sLastSeq)
+    {
+        g_sLastSeq = snap.sequence;
+        g_sStaleFrames = 0;
+    }
+    else if (g_sStaleFrames < 1000)
+    {
+        ++g_sStaleFrames;
+    }
+
+    const int32_t stageState = (g_sStaleFrames < 90) ? SafeInt(static_cast<int32_t>(snap.active), 0, 2) : 0;
+    SetInt1(runtime, g_su.active, stageState);
+
+    // Sync Stage3D Cyclorama mask into StudioLight so Stage3D -> StudioLight keeps 3D Neon & Light Wireframes 100% visible!
+    bool pushStageMask = false;
+    if (stageState == 1 && g_su.technique.handle != 0 && runtime->get_technique_state(g_su.technique))
+    {
+        const int32_t pc = SafeInt(snap.propCount, 0, HST_MAX_PROPS);
+        for (int i = 0; i < pc; ++i)
+        {
+            const HSStagePropV1 &P = snap.props[i];
+            if (P.enabled != 0 && P.shapeType <= 1)
+            {
+                SetFloat4(runtime, g_u.stageMask0,
+                    1.0f,
+                    SafeFloat(P.viewFwd[3], 0.05f, 100.0f, 4.5f),
+                    SafeFloat(P.params0[2], 0.005f, 2.0f, 0.06f),
+                    ((P.flags & 8) != 0) ? 1.0f : 0.0f);
+                SetFloat4(runtime, g_u.stageFloorPos,
+                    SafeFloat(P.viewPos[0], -500.0f, 500.0f, 0.0f),
+                    SafeFloat(P.viewPos[1], -500.0f, 500.0f, 0.0f),
+                    SafeFloat(P.viewPos[2], -500.0f, 500.0f, 3.0f),
+                    0.0f);
+                SetFloat4(runtime, g_u.stageFloorUp,
+                    SafeFloat(P.viewUp[0], -1.0f, 1.0f, 0.0f),
+                    SafeFloat(P.viewUp[1], -1.0f, 1.0f, 1.0f),
+                    SafeFloat(P.viewUp[2], -1.0f, 1.0f, 0.0f),
+                    0.0f);
+                pushStageMask = true;
+                break;
+            }
+        }
+    }
+    if (!pushStageMask)
+        SetFloat4(runtime, g_u.stageMask0, 0.0f, 100.0f, 0.05f, 0.0f);
+
+    if (stageState != 1)
+        return;
+
+    // Lazily upload HD 3D Text SDF atlas (0.00 ms unless text/font changed or shaders reloaded!)
+    UpdateStageTextAtlas(runtime, frameTick);
+
+    const int32_t propCount = SafeInt(snap.propCount, 0, HST_MAX_PROPS);
+    const int32_t selProp   = SafeInt(snap.selectedPropIdx, -1, HST_MAX_PROPS - 1);
+    const int32_t dbgView   = SafeInt(snap.debugView, 0, 3);
+
+    const bool lightsValid = g_hasLastStudioSnap && g_staleFrames < 90 && g_lastStudioSnap.active == 1u;
+    const int32_t lightCount = lightsValid ? SafeInt(g_lastStudioSnap.lightCount, 0, HS_MAX_LIGHTS) : 0;
+    const float masterExpEV  = lightsValid ? SafeFloat(g_lastStudioSnap.masterExposureEV, -6.0f, 6.0f, 0.0f) : 0.0f;
+
+    SetInt4(runtime, g_su.metaInt, propCount, selProp, dbgView, lightCount);
+    SetFloat4(runtime, g_su.camParams,
+        SafeFloat(snap.fovDegrees, 10.0f, 120.0f, 45.0f),
+        SafeFloat(snap.depthScale, 0.01f, 5.0f, 0.1f),
+        SafeFloat(snap.skyCutoff, 0.50f, 0.9999f, 0.985f),
+        SafeFloat(snap.showWireframes, 0.0f, 1.0f, 0.0f));
+    SetFloat4(runtime, g_su.subjectPos,
+        SafeFloat(snap.subjectViewPos[0], -500.0f, 500.0f, 0.0f),
+        SafeFloat(snap.subjectViewPos[1], -500.0f, 500.0f, -0.5f),
+        SafeFloat(snap.subjectViewPos[2], 0.05f, 500.0f, 3.0f),
+        SafeFloat(snap.subjectViewPos[3], 0.05f, 500.0f, 3.0f));
+    const bool propsPassActive = (g_su.techniqueProps.handle != 0 && runtime->get_technique_state(g_su.techniqueProps));
+    SetFloat4(runtime, g_su.lightGlobals, masterExpEV, lightsValid ? 1.0f : 0.0f, propsPassActive ? 1.0f : 0.0f, 0.0f);
+
+    SetFloat4Sanitized(runtime, g_su.mistParams0, snap.mistParams0, 0.0f, 100.0f, 0.0f);
+    SetFloat4Sanitized(runtime, g_su.mistParams1, snap.mistParams1, 0.0f, 4.0f, 0.0f);
+    SetFloat4Sanitized(runtime, g_su.mistParams2, snap.mistParams2, -100.0f, 1000.0f, 0.0f);
+
+    int32_t propMetaBuf[HST_MAX_PROPS * 4] = {};
+    float   propPosBuf[HST_MAX_PROPS * 4]  = {};
+    float   propRgtBuf[HST_MAX_PROPS * 4]  = {};
+    float   propUpBuf[HST_MAX_PROPS * 4]   = {};
+    float   propFwdBuf[HST_MAX_PROPS * 4]  = {};
+    float   propColABuf[HST_MAX_PROPS * 4] = {};
+    float   propColBBuf[HST_MAX_PROPS * 4] = {};
+    float   propPrmBuf[HST_MAX_PROPS * 4]  = {};
+
+    for (int i = 0; i < HST_MAX_PROPS; ++i)
+    {
+        const HSStagePropV1 &P = snap.props[i];
+        const int o = i * 4;
+        const int32_t en = (i < propCount && P.enabled != 0) ? 1 : 0;
+        propMetaBuf[o + 0] = en;
+        propMetaBuf[o + 1] = SafeInt(P.shapeType, 0, 8);
+        propMetaBuf[o + 2] = SafeInt(P.styleMode, 0, 8);
+        propMetaBuf[o + 3] = P.flags;
+
+        const bool isText = (propMetaBuf[o + 1] == 2);
+
+        propPosBuf[o + 0]  = SafeFloat(P.viewPos[0], -500.0f, 500.0f, 0.0f);
+        propPosBuf[o + 1]  = SafeFloat(P.viewPos[1], -500.0f, 500.0f, 0.0f);
+        propPosBuf[o + 2]  = SafeFloat(P.viewPos[2], -500.0f, 500.0f, 3.0f);
+        propPosBuf[o + 3]  = SafeFloat(P.viewPos[3], 0.1f, 50.0f, isText ? 0.75f : 6.0f);
+
+        propRgtBuf[o + 0]  = SafeFloat(P.viewRight[0], -1.0f, 1.0f, 1.0f);
+        propRgtBuf[o + 1]  = SafeFloat(P.viewRight[1], -1.0f, 1.0f, 0.0f);
+        propRgtBuf[o + 2]  = SafeFloat(P.viewRight[2], -1.0f, 1.0f, 0.0f);
+        propRgtBuf[o + 3]  = SafeFloat(P.viewRight[3], isText ? 0.002f : 0.05f, 25.0f, isText ? 0.08f : 2.0f);
+
+        propUpBuf[o + 0]   = SafeFloat(P.viewUp[0], -1.0f, 1.0f, 0.0f);
+        propUpBuf[o + 1]   = SafeFloat(P.viewUp[1], -1.0f, 1.0f, 1.0f);
+        propUpBuf[o + 2]   = SafeFloat(P.viewUp[2], -1.0f, 1.0f, 0.0f);
+        propUpBuf[o + 3]   = SafeFloat(P.viewUp[3], 0.1f, 30.0f, isText ? 1.5f : 2.5f);
+
+        propFwdBuf[o + 0]  = SafeFloat(P.viewFwd[0], -1.0f, 1.0f, 0.0f);
+        propFwdBuf[o + 1]  = SafeFloat(P.viewFwd[1], -1.0f, 1.0f, 0.0f);
+        propFwdBuf[o + 2]  = SafeFloat(P.viewFwd[2], -1.0f, 1.0f, 1.0f);
+        propFwdBuf[o + 3]  = SafeFloat(P.viewFwd[3], isText ? 0.0f : 0.05f, 100.0f, isText ? 0.015f : 4.5f);
+
+        propColABuf[o + 0] = SafeFloat(P.baseColor[0], 0.0f, 1.0f, 0.90f);
+        propColABuf[o + 1] = SafeFloat(P.baseColor[1], 0.0f, 1.0f, 0.90f);
+        propColABuf[o + 2] = SafeFloat(P.baseColor[2], 0.0f, 1.0f, 0.92f);
+        propColABuf[o + 3] = SafeFloat(P.baseColor[3], 0.05f, 1.0f, 0.85f);
+
+        propColBBuf[o + 0] = SafeFloat(P.accentColor[0], 0.0f, 1.0f, 0.72f);
+        propColBBuf[o + 1] = SafeFloat(P.accentColor[1], 0.0f, 1.0f, 0.75f);
+        propColBBuf[o + 2] = SafeFloat(P.accentColor[2], 0.0f, 1.0f, 0.80f);
+        propColBBuf[o + 3] = SafeFloat(P.accentColor[3], 0.0f, 4.0f, 0.0f);
+
+        propPrmBuf[o + 0]  = SafeFloat(P.params0[0], 0.0f, 2.0f, 0.85f);
+        propPrmBuf[o + 1]  = SafeFloat(P.params0[1], 0.0f, isText ? 4.0f : 1.0f, isText ? 0.0f : 0.55f);
+        propPrmBuf[o + 2]  = SafeFloat(P.params0[2], 0.002f, 2.0f, 0.06f);
+        propPrmBuf[o + 3]  = SafeFloat(P.params0[3], isText ? -3.2f : 0.15f, isText ? 3.2f : 6.0f, isText ? 0.0f : 0.95f);
+    }
+
+    if (g_su.propMeta.handle != 0)    runtime->set_uniform_value_int  (g_su.propMeta,    propMetaBuf, HST_MAX_PROPS * 4);
+    if (g_su.propPos.handle != 0)     runtime->set_uniform_value_float(g_su.propPos,     propPosBuf,  HST_MAX_PROPS * 4);
+    if (g_su.propRight.handle != 0)   runtime->set_uniform_value_float(g_su.propRight,   propRgtBuf,  HST_MAX_PROPS * 4);
+    if (g_su.propUp.handle != 0)      runtime->set_uniform_value_float(g_su.propUp,      propUpBuf,   HST_MAX_PROPS * 4);
+    if (g_su.propFwd.handle != 0)     runtime->set_uniform_value_float(g_su.propFwd,     propFwdBuf,  HST_MAX_PROPS * 4);
+    if (g_su.propColA.handle != 0)    runtime->set_uniform_value_float(g_su.propColA,    propColABuf, HST_MAX_PROPS * 4);
+    if (g_su.propColB.handle != 0)    runtime->set_uniform_value_float(g_su.propColB,    propColBBuf, HST_MAX_PROPS * 4);
+    if (g_su.propParams0.handle != 0) runtime->set_uniform_value_float(g_su.propParams0, propPrmBuf,  HST_MAX_PROPS * 4);
+
+    if (lightsValid && lightCount > 0)
+    {
+        int32_t lMeta[HS_MAX_LIGHTS * 4] = {};
+        float   lPosI[HS_MAX_LIGHTS * 4] = {};
+        float   lTgtS[HS_MAX_LIGHTS * 4] = {};
+        float   lColK[HS_MAX_LIGHTS * 4] = {};
+        float   lCone[HS_MAX_LIGHTS * 4] = {};
+
+        for (int i = 0; i < lightCount; ++i)
+        {
+            const HSBridgeLightV4 &L = g_lastStudioSnap.lights[i];
+            const int o = i * 4;
+            lMeta[o + 0] = (L.enabled != 0) ? 1 : 0;
+            lMeta[o + 1] = SafeInt(L.type, 0, 9);
+            lMeta[o + 2] = SafeInt(L.gobo, 0, 6);
+            lMeta[o + 3] = (L.castShadow >= 0) ? 1 : 0;
+
+            lPosI[o + 0] = SafeFloat(L.viewPos[0], -500.0f, 500.0f, 0.0f);
+            lPosI[o + 1] = SafeFloat(L.viewPos[1], -500.0f, 500.0f, 0.0f);
+            lPosI[o + 2] = SafeFloat(L.viewPos[2], -500.0f, 500.0f, 2.0f);
+            lPosI[o + 3] = SafeFloat(L.intensity, 0.0f, 50.0f, 0.0f);
+
+            lTgtS[o + 0] = SafeFloat(L.viewTarget[0], -500.0f, 500.0f, 0.0f);
+            lTgtS[o + 1] = SafeFloat(L.viewTarget[1], -500.0f, 500.0f, 0.0f);
+            lTgtS[o + 2] = SafeFloat(L.viewTarget[2], -500.0f, 500.0f, 2.0f);
+            lTgtS[o + 3] = SafeFloat(L.size, 0.01f, 10.0f, 1.0f);
+
+            lColK[o + 0] = SafeFloat(L.color[0], 0.0f, 1.0f, 1.0f);
+            lColK[o + 1] = SafeFloat(L.color[1], 0.0f, 1.0f, 1.0f);
+            lColK[o + 2] = SafeFloat(L.color[2], 0.0f, 1.0f, 1.0f);
+            lColK[o + 3] = SafeFloat(L.kelvin, 1500.0f, 15000.0f, 5000.0f);
+
+            lCone[o + 0] = SafeFloat(L.range, 0.2f, 200.0f, 12.0f);
+            lCone[o + 1] = SafeFloat(L.spotAngle, -360.0f, 360.0f, 35.0f);
+            lCone[o + 2] = SafeFloat(L.spotSoftness, 0.0f, 4.0f, 0.45f);
+            lCone[o + 3] = SafeFloat(L.shadowStrength, 0.0f, 1.0f, 0.90f);
+        }
+
+        if (g_su.lightMeta.handle != 0)    runtime->set_uniform_value_int  (g_su.lightMeta,    lMeta, HS_MAX_LIGHTS * 4);
+        if (g_su.lightPosInt.handle != 0)  runtime->set_uniform_value_float(g_su.lightPosInt,  lPosI, HS_MAX_LIGHTS * 4);
+        if (g_su.lightTgtSize.handle != 0) runtime->set_uniform_value_float(g_su.lightTgtSize, lTgtS, HS_MAX_LIGHTS * 4);
+        if (g_su.lightColKel.handle != 0)  runtime->set_uniform_value_float(g_su.lightColKel,  lColK, HS_MAX_LIGHTS * 4);
+        if (g_su.lightCone.handle != 0)    runtime->set_uniform_value_float(g_su.lightCone,    lCone, HS_MAX_LIGHTS * 4);
+    }
+}
+
 static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_view, resource_view)
 {
     CallbackGuard guard;
@@ -2209,6 +2801,7 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
     UpdateSsgiChannel(runtime, frameTick);
     UpdateGodRaysChannel(runtime, frameTick);
     UpdateVertPrevChannel(runtime, frameTick);
+    UpdateStageChannel(runtime, frameTick);
 }
 
 // ============================================================================
@@ -2237,6 +2830,8 @@ static void OnPresent(effect_runtime *runtime)
         ResolveGodRaysUniforms(runtime);
     if (!g_vu.resolved || (g_vu.technique.handle == 0 && (presentTick % 60u) == 56u))
         ResolveVertPrevUniforms(runtime);
+    if (!g_su.resolved || (g_su.technique.handle == 0 && (presentTick % 60u) == 58u))
+        ResolveStageUniforms(runtime);
 
     if (g_shmView == nullptr && (presentTick % 30u) == 1u)
         TryOpenSharedMemory();
@@ -2250,6 +2845,8 @@ static void OnPresent(effect_runtime *runtime)
         TryOpenGodRaysSharedMemory();
     if (g_vShmView == nullptr && (presentTick % 30u) == 29u)
         TryOpenVertPrevSharedMemory();
+    if (g_sShmView == nullptr && (presentTick % 30u) == 27u)
+        TryOpenStageSharedMemory();
 
     bool effectsOn = runtime->get_effects_state();
 
@@ -2486,31 +3083,33 @@ static void OnPresent(effect_runtime *runtime)
                 if (seqLow != 0u)
                 {
                     const bool forceFull = (rsnap.requestReloadSeq & 0x01000000u) != 0u;
-                    uint32_t targetMask = (rsnap.requestReloadSeq >> 16) & 0x3Fu;
+                    uint32_t targetMask = (rsnap.requestReloadSeq >> 16) & 0x7Fu;
                     if (targetMask == 0u)
-                        targetMask = 0x3Fu; // Default: all 6 Helesthetic core shaders
+                        targetMask = 0x7Fu; // Default: all 7 Helesthetic core shaders
 
-                    static constexpr const char *kCoreEffectNames[6] = {
+                    static constexpr const char *kCoreEffectNames[7] = {
                         "Helesthetic_StudioLight.fx",
                         "Helesthetic_ColorStudio.fx",
                         "Helesthetic_OpticsDOF.fx",
                         "Helesthetic_SSGI_Studio.fx",
                         "Helesthetic_GodRays.fx",
                         "Helesthetic_VerticalPreview.fx",
+                        "Helesthetic_Stage3D.fx",
                     };
-                    const bool coreLoaded[6] = {
+                    const bool coreLoaded[7] = {
                         g_u.technique.handle  != 0,
                         g_cu.technique.handle != 0,
                         g_ou.technique.handle != 0,
                         g_gu.technique.handle != 0,
                         g_ru.technique.handle != 0,
                         g_vu.technique.handle != 0,
+                        g_su.technique.handle != 0,
                     };
 
                     bool needFullReload = forceFull;
                     if (!needFullReload)
                     {
-                        for (int i = 0; i < 6; ++i)
+                        for (int i = 0; i < 7; ++i)
                         {
                             if ((targetMask & (1u << i)) != 0u && !coreLoaded[i])
                             {
@@ -2531,7 +3130,7 @@ static void OnPresent(effect_runtime *runtime)
                     else
                     {
                         // Smart Fast Reload: scoped per-effect preprocessor toggle preserves shader cache for all 100+ other shaders
-                        for (int i = 0; i < 6; ++i)
+                        for (int i = 0; i < 7; ++i)
                         {
                             if ((targetMask & (1u << i)) == 0u || !coreLoaded[i])
                                 continue;
@@ -2612,6 +3211,58 @@ static void OnPresent(effect_runtime *runtime)
         vst.hasUniforms     = (g_vu.active.handle != 0) ? 1u : 0u;
         vst.pad             = 0u;
         std::memcpy(g_vStatusView, &vst, sizeof(HVPBridgeStatusV1));
+    }
+
+    // --- Channel 7 (Stage & 3D Prop/SDF Engine) Status & 1-Click Auto-Enable ---
+    uint32_t stageShaderState = 0;
+    if (g_su.technique.handle != 0)
+        stageShaderState = runtime->get_technique_state(g_su.technique) ? 2u : 1u;
+
+    if (g_sShmView != nullptr)
+    {
+        HSStageDataV1 ssnap;
+        if (TryReadSeqlock(g_sShmView, ssnap) && ssnap.magic == HST_IPC_MAGIC && ssnap.version == HST_IPC_VERSION)
+        {
+            if (!g_sHasInitEnableReq)
+            {
+                g_sHasInitEnableReq = true;
+                g_sLastEnableReqSeq = ssnap.requestEnableSeq;
+            }
+            else if (ssnap.requestEnableSeq != g_sLastEnableReqSeq)
+            {
+                g_sLastEnableReqSeq = ssnap.requestEnableSeq;
+                if (ssnap.requestEnableSeq != 0)
+                {
+                    if (!effectsOn) { runtime->set_effects_state(true); effectsOn = true; }
+                    if (g_su.technique.handle != 0 && stageShaderState == 1u)
+                    {
+                        runtime->set_technique_state(g_su.technique, true);
+                        stageShaderState = 2u;
+                    }
+                    if (g_su.techniqueProps.handle != 0 && !runtime->get_technique_state(g_su.techniqueProps))
+                    {
+                        runtime->set_technique_state(g_su.techniqueProps, true);
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_sStatusView == nullptr && (presentTick % 30u) == 27u)
+        TryOpenStageStatusMemory();
+
+    if (g_sStatusView != nullptr)
+    {
+        HSStageStatusV1 sst;
+        sst.magic           = HST_STATUS_MAGIC;
+        sst.version         = HST_STATUS_VERSION;
+        sst.bridgeHeartbeat = ++g_sStatusHeartbeat;
+        sst.shaderState     = stageShaderState;
+        sst.effectsEnabled  = effectsOn ? 1u : 0u;
+        sst.bridgeVersion   = HS_BRIDGE_VERSION;
+        sst.hasUniforms     = (g_su.active.handle != 0) ? 1u : 0u;
+        sst.pad             = 0u;
+        std::memcpy(g_sStatusView, &sst, sizeof(HSStageStatusV1));
     }
 }
 
@@ -2716,12 +3367,14 @@ static void ShutdownBridgeInternal()
     g_hasLastSsgiSnap = false;
     g_hasLastGodRaysSnap = false;
     g_hasLastVertPrevSnap = false;
+    g_hasLastStageSnap = false;
     g_hasInitEnableReq = false;
     g_cHasInitEnableReq = false;
     g_oHasInitEnableReq = false;
     g_gHasInitEnableReq = false;
     g_rHasInitEnableReq = false;
     g_vHasInitEnableReq = false;
+    g_sHasInitEnableReq = false;
     g_hasInitReloadReq = false;
 
     CloseSharedMemory();
@@ -2737,6 +3390,9 @@ static void ShutdownBridgeInternal()
     CloseGodRaysStatusMemory();
     CloseVertPrevSharedMemory();
     CloseVertPrevStatusMemory();
+    CloseStageSharedMemory();
+    CloseStageTextSharedMemory();
+    CloseStageStatusMemory();
 }
 
 // Explicit exports used by Helesthetic Studio Dalamud plugin (safe outside Loader Lock)

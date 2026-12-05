@@ -18,6 +18,14 @@ public sealed class TransformWidget
     private Vector2 _dragTangent2D = Vector2.UnitX;
     private Vector2 _lastMouse = Vector2.Zero;
     private bool _numDragActive = false;
+    private Vector3 _dragStartEuler = Vector3.Zero;
+    private Quaternion _dragAccumQuat = Quaternion.Identity;
+    private Vector3 _numSnapAccumEuler = Vector3.Zero;
+    private bool _numSnapInitialized = false;
+
+    /// <summary>Toggleable 45-degree rotation snap (also temporarily active whenever Ctrl is held).</summary>
+    public bool Snap45Enabled { get; set; } = false;
+    public bool IsSnap45Active => Snap45Enabled || ImGui.GetIO().KeyCtrl;
 
     // Gentle 3D viewing tilt so Red (X), Green (Y), and Blue (Z) rings are all clearly visible & clickable even at (0,0,0)
     private static readonly Quaternion ViewTilt =
@@ -47,7 +55,9 @@ public sealed class TransformWidget
         Vector3 camRight,
         Vector3 camUp,
         Vector3 camForward,
-        string headerBadge)
+        string headerBadge,
+        bool hasCamera = true,
+        Vector3? aimDirWorld = null)
     {
         bool beginUndo = false;
         Vector3 posDelta = Vector3.Zero;
@@ -81,7 +91,7 @@ public sealed class TransformWidget
         Vector2 center = new(boxMin.X + availW * 0.5f, boxMin.Y + boxH * 0.5f + 3f);
         float sphereR = 44f;
 
-        // Top-right mini axis-lock selector pills: [Free] [X] [Y] [Z]
+        // Top-right mini pills: [45°]  [Free] [X] [Y] [Z]
         float pillH = 18f;
         float pillY = boxMin.Y + 5f;
         float px = boxMax.X - 6f;
@@ -116,11 +126,15 @@ public sealed class TransformWidget
             dl.AddText(pMin + (new Vector2(pw, pillH) - ts) * 0.5f, U32(activePill ? 1f : ac.X, activePill ? 1f : ac.Y, activePill ? 1f : ac.Z, activePill ? 1f : 0.88f), lockLabels[p]);
             px -= 3f;
         }
+
+        // 45° snap is controlled globally in Settings -> Interface & 3D Gizmo (or temporary Ctrl-hold)
         ImGui.SetCursorScreenPos(savedCursor);
 
-        // Compute visual ring rotation (object orientation * gentle camera tilt so all 3 axes are clearly visible!)
-        Quaternion objRot = EulerDegToQuat(newEuler);
-        Quaternion visRot = Quaternion.Normalize(ViewTilt * objRot);
+        // Project World X/Y/Z rings using the EXACT live GPose camera basis (camRight, camUp, -camForward)
+        // so the UI Trackball mirrors the Viewport 3D ImGuizmo rings 1:1 at every camera angle & roll!
+        Vector3 cR = NormalizeSafe(camRight, Vector3.UnitX);
+        Vector3 cU = NormalizeSafe(camUp, Vector3.UnitY);
+        Vector3 cF = NormalizeSafe(camForward, Vector3.UnitZ);
 
         // Hit-test mouse against front-hemisphere X/Y/Z rings when hovering sphere
         Vector2 curMouse = ImGui.GetMousePos();
@@ -135,7 +149,7 @@ public sealed class TransformWidget
                 float bestRingDist = 9.0f;
                 for (int ax = 0; ax < 3; ax++)
                 {
-                    if (HitTestSphereRing(curMouse, center, sphereR, visRot, ax, out float rDist, out Vector2 rTang) && rDist < bestRingDist)
+                    if (HitTestSphereRing(curMouse, center, sphereR, cR, cU, cF, hasCamera, ax, out float rDist, out Vector2 rTang) && rDist < bestRingDist)
                     {
                         bestRingDist = rDist;
                         hoveredAxis = ax;
@@ -149,7 +163,7 @@ public sealed class TransformWidget
         else if (!_sphereDragging && _lockedAxis >= 0)
         {
             // When an axis is explicitly locked, still compute tangent at closest point on that ring for natural drag direction
-            if (HitTestSphereRing(curMouse, center, sphereR, visRot, _lockedAxis, out _, out Vector2 rTang))
+            if (HitTestSphereRing(curMouse, center, sphereR, cR, cU, cF, hasCamera, _lockedAxis, out _, out Vector2 rTang))
                 hoveredTangent = rTang;
             else
                 hoveredTangent = _lockedAxis == 0 ? Vector2.UnitY : Vector2.UnitX;
@@ -175,6 +189,8 @@ public sealed class TransformWidget
                 _lastMouse = curMouse;
                 _dragAxis = _lockedAxis >= 0 ? _lockedAxis : hoveredAxis;
                 _dragTangent2D = hoveredTangent.LengthSquared() > 1e-4f ? Vector2.Normalize(hoveredTangent) : Vector2.UnitX;
+                _dragStartEuler = newEuler;
+                _dragAccumQuat = EulerDegToQuat(newEuler);
                 beginUndo = true;
             }
             else
@@ -200,27 +216,44 @@ public sealed class TransformWidget
                     }
                     else if (_dragAxis == 3)
                     {
-                        // Outer white rim: Z-roll around camera forward axis
+                        // Outer white rim: Z-roll around camera forward axis (matches ImGuizmo screen-roll ring!)
                         Vector2 prevRel = (curMouse - md) - center;
                         Vector2 curRel  = curMouse - center;
                         float angDelta = MathF.Atan2(curRel.Y, curRel.X) - MathF.Atan2(prevRel.Y, prevRel.X);
                         if (angDelta > MathF.PI) angDelta -= MathF.PI * 2f;
                         if (angDelta < -MathF.PI) angDelta += MathF.PI * 2f;
-                        dq = Quaternion.CreateFromAxisAngle(NormalizeSafe(camForward, Vector3.UnitZ), -angDelta);
+                        dq = Quaternion.CreateFromAxisAngle(cF, angDelta);
                     }
                     else
                     {
-                        // Free 3D Trackball orbit (Yaw + Pitch relative to camera view)
+                        // Free 3D Trackball orbit (Yaw + Pitch relative to live camera view, matches mouse drag direction)
                         float sens = 0.012f;
-                        Quaternion qYaw   = Quaternion.CreateFromAxisAngle(NormalizeSafe(camUp, Vector3.UnitY), md.X * sens);
-                        Quaternion qPitch = Quaternion.CreateFromAxisAngle(NormalizeSafe(camRight, Vector3.UnitX), -md.Y * sens);
+                        Quaternion qYaw   = Quaternion.CreateFromAxisAngle(cU, md.X * sens);
+                        Quaternion qPitch = Quaternion.CreateFromAxisAngle(cR, md.Y * sens);
                         dq = Quaternion.Normalize(qYaw * qPitch);
                     }
 
-                    rotDelta = dq;
-                    Quaternion updated = Quaternion.Normalize(dq * EulerDegToQuat(newEuler));
-                    newEuler = QuatToEulerDeg(updated);
-                    rotChanged = true;
+                    _dragAccumQuat = Quaternion.Normalize(dq * _dragAccumQuat);
+
+                    if (IsSnap45Active)
+                    {
+                        Vector3 rawEuler = QuatToEulerDeg(_dragAccumQuat);
+                        Vector3 snapped  = SnapChangedAxes45(_dragStartEuler, rawEuler);
+                        if ((snapped - newEuler).LengthSquared() > 1e-4f)
+                        {
+                            Quaternion prevQ   = EulerDegToQuat(newEuler);
+                            Quaternion targetQ = EulerDegToQuat(snapped);
+                            rotDelta = Quaternion.Normalize(targetQ * Quaternion.Inverse(prevQ));
+                            newEuler = snapped;
+                            rotChanged = true;
+                        }
+                    }
+                    else
+                    {
+                        rotDelta = dq;
+                        newEuler = QuatToEulerDeg(_dragAccumQuat);
+                        rotChanged = true;
+                    }
                 }
             }
         }
@@ -230,18 +263,30 @@ public sealed class TransformWidget
             _dragAxis = -1;
         }
 
-        // Recompute visual rotation after any drag edit
-        visRot = Quaternion.Normalize(ViewTilt * EulerDegToQuat(newEuler));
         int highlightAxis = _sphereDragging ? _dragAxis : (sphereHov ? hoveredAxis : _lockedAxis);
 
         // Draw dark shaded sphere body
         dl.AddCircleFilled(center, sphereR, U32(0.09f, 0.10f, 0.12f, 0.98f), 48);
         dl.AddCircleFilled(center - new Vector2(sphereR * 0.14f, sphereR * 0.14f), sphereR * 0.72f, U32(0.18f, 0.19f, 0.22f, 0.35f), 36);
 
-        // Draw X (Red), Y (Green), Z (Blue) 3D great-circle rings with crisp axis highlight!
-        DrawAxisRing(dl, center, sphereR, visRot, 0, new Vector3(0.95f, 0.22f, 0.22f), highlightAxis);
-        DrawAxisRing(dl, center, sphereR, visRot, 1, new Vector3(0.16f, 0.90f, 0.28f), highlightAxis);
-        DrawAxisRing(dl, center, sphereR, visRot, 2, new Vector3(0.24f, 0.50f, 1.00f), highlightAxis);
+        // Draw X (Red), Y (Green), Z (Blue) 3D great-circle rings matched 1:1 to Viewport ImGuizmo!
+        DrawAxisRing(dl, center, sphereR, cR, cU, cF, hasCamera, 0, new Vector3(0.95f, 0.22f, 0.22f), highlightAxis);
+        DrawAxisRing(dl, center, sphereR, cR, cU, cF, hasCamera, 1, new Vector3(0.16f, 0.90f, 0.28f), highlightAxis);
+        DrawAxisRing(dl, center, sphereR, cR, cU, cF, hasCamera, 2, new Vector3(0.24f, 0.50f, 1.00f), highlightAxis);
+
+        // Live light aim-direction needle (matches viewport light direction arrow!)
+        if (aimDirWorld.HasValue && aimDirWorld.Value.LengthSquared() > 1e-6f)
+        {
+            Vector3 aimWorld = Vector3.Normalize(aimDirWorld.Value);
+            if (rotChanged)
+                aimWorld = Vector3.Transform(aimWorld, rotDelta);
+            Vector3 pAim = WorldToCameraSpace(aimWorld, cR, cU, cF, hasCamera);
+            Vector2 tip = center + new Vector2(pAim.X, -pAim.Y) * (sphereR * 0.80f);
+            bool front = pAim.Z >= 0f;
+            dl.AddLine(center, tip, U32(1.00f, 0.84f, 0.38f, front ? 0.92f : 0.42f), front ? 2.2f : 1.4f);
+            dl.AddCircleFilled(tip, front ? 3.4f : 2.5f, U32(1.00f, 0.90f, 0.52f, front ? 1.00f : 0.50f), 14);
+            dl.AddCircleFilled(center, 2.4f, U32(1.00f, 0.84f, 0.38f, 0.95f), 12);
+        }
 
         // Crisp white outer trackball ring
         bool rimHi = highlightAxis == 3;
@@ -256,6 +301,8 @@ public sealed class TransformWidget
             3 => "Axis: View Roll",
             _ => "Free 3D Orbit",
         };
+        if (IsSnap45Active)
+            axisBadge += " • 45°";
         Vector4 axisBadgeCol = highlightAxis switch
         {
             0 => new(1.00f, 0.36f, 0.32f, 1f),
@@ -304,11 +351,12 @@ public sealed class TransformWidget
         Vector3 rEdit = newEuler;
         bool rBoxChanged = false;
         bool rResetClick = false;
-        rBoxChanged |= DrawColoredDragFloat("##rx", ref rEdit.X, 0.5f, -360f, 360f, "%.2f", inputW, redBdr, "Rotation X / Pitch (°)\nRight-Click to reset rotation.", ref beginUndo, ref _numDragActive, ref rResetClick);
+        bool rxCh = DrawColoredDragFloat("##rx", ref rEdit.X, 0.5f, -360f, 360f, "%.2f", inputW, redBdr, "Rotation X / Pitch (°)\nRight-Click to reset rotation.", ref beginUndo, ref _numDragActive, ref rResetClick);
         ImGui.SameLine(0, colGap);
-        rBoxChanged |= DrawColoredDragFloat("##ry", ref rEdit.Y, 0.5f, -360f, 360f, "%.2f", inputW, greenBdr, "Rotation Y / Yaw (°)\nRight-Click to reset rotation.", ref beginUndo, ref _numDragActive, ref rResetClick);
+        bool ryCh = DrawColoredDragFloat("##ry", ref rEdit.Y, 0.5f, -360f, 360f, "%.2f", inputW, greenBdr, "Rotation Y / Yaw (°)\nRight-Click to reset rotation.", ref beginUndo, ref _numDragActive, ref rResetClick);
         ImGui.SameLine(0, colGap);
-        rBoxChanged |= DrawColoredDragFloat("##rz", ref rEdit.Z, 0.5f, -360f, 360f, "%.2f", inputW, blueBdr, "Rotation Z / Roll (°)\nRight-Click to reset rotation.", ref beginUndo, ref _numDragActive, ref rResetClick);
+        bool rzCh = DrawColoredDragFloat("##rz", ref rEdit.Z, 0.5f, -360f, 360f, "%.2f", inputW, blueBdr, "Rotation Z / Roll (°)\nRight-Click to reset rotation.", ref beginUndo, ref _numDragActive, ref rResetClick);
+        rBoxChanged = rxCh || ryCh || rzCh;
         if (rResetClick)
         {
             beginUndo = true;
@@ -316,11 +364,32 @@ public sealed class TransformWidget
         }
         else if (rBoxChanged)
         {
-            Quaternion oldQ = EulerDegToQuat(eulerDeg);
-            Quaternion newQ = EulerDegToQuat(rEdit);
-            rotDelta = Quaternion.Normalize(newQ * Quaternion.Inverse(oldQ));
-            newEuler = rEdit;
-            rotChanged = true;
+            Vector3 targetEuler = rEdit;
+            if (IsSnap45Active && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            {
+                if (!_numSnapInitialized)
+                {
+                    _numSnapAccumEuler = newEuler;
+                    _numSnapInitialized = true;
+                }
+                if (rxCh) _numSnapAccumEuler.X += (rEdit.X - newEuler.X);
+                if (ryCh) _numSnapAccumEuler.Y += (rEdit.Y - newEuler.Y);
+                if (rzCh) _numSnapAccumEuler.Z += (rEdit.Z - newEuler.Z);
+
+                targetEuler = new Vector3(
+                    rxCh ? SnapAngle45(_numSnapAccumEuler.X) : newEuler.X,
+                    ryCh ? SnapAngle45(_numSnapAccumEuler.Y) : newEuler.Y,
+                    rzCh ? SnapAngle45(_numSnapAccumEuler.Z) : newEuler.Z);
+            }
+
+            if ((targetEuler - newEuler).LengthSquared() > 1e-6f)
+            {
+                Quaternion oldQ = EulerDegToQuat(newEuler);
+                Quaternion newQ = EulerDegToQuat(targetEuler);
+                rotDelta = Quaternion.Normalize(newQ * Quaternion.Inverse(oldQ));
+                newEuler = targetEuler;
+                rotChanged = true;
+            }
         }
 
         ImGui.SameLine(0, colGap);
@@ -359,7 +428,10 @@ public sealed class TransformWidget
             reqOp = 2;
 
         if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        {
             _numDragActive = false;
+            _numSnapInitialized = false;
+        }
 
         ImGui.PopID();
 
@@ -379,8 +451,22 @@ public sealed class TransformWidget
         };
     }
 
+    private static Vector3 WorldToCameraSpace(
+        Vector3 w, Vector3 camRight, Vector3 camUp, Vector3 camForward, bool hasCamera)
+    {
+        if (!hasCamera)
+            return Vector3.Transform(w, ViewTilt);
+        // Exact match to ImGuizmo's view matrix: +X = CamRight, +Y = CamUp, +Z = -CamForward (facing camera)
+        return new Vector3(
+            Vector3.Dot(w, camRight),
+            Vector3.Dot(w, camUp),
+            Vector3.Dot(w, -camForward));
+    }
+
     private static bool HitTestSphereRing(
-        Vector2 mouse, Vector2 center, float radius, Quaternion rot, int axis, out float bestDist, out Vector2 bestTangent)
+        Vector2 mouse, Vector2 center, float radius,
+        Vector3 camRight, Vector3 camUp, Vector3 camForward, bool hasCamera,
+        int axis, out float bestDist, out Vector2 bestTangent)
     {
         bestDist = 1e6f;
         bestTangent = Vector2.UnitX;
@@ -392,7 +478,7 @@ public sealed class TransformWidget
         {
             float a = (i / (float)segs) * MathF.PI * 2f;
             Vector3 local = RingPoint3D(axis, a);
-            Vector3 p = Vector3.Transform(local, rot);
+            Vector3 p = WorldToCameraSpace(local, camRight, camUp, camForward, hasCamera);
             if (i > 0 && (prev3.Z + p.Z) >= -0.15f)
             {
                 Vector2 s0 = center + new Vector2(prev3.X, -prev3.Y) * radius;
@@ -434,7 +520,9 @@ public sealed class TransformWidget
     }
 
     private static void DrawAxisRing(
-        ImDrawListPtr dl, Vector2 center, float radius, Quaternion rot, int axis, Vector3 rgb, int highlightAxis)
+        ImDrawListPtr dl, Vector2 center, float radius,
+        Vector3 camRight, Vector3 camUp, Vector3 camForward, bool hasCamera,
+        int axis, Vector3 rgb, int highlightAxis)
     {
         bool isHi   = highlightAxis == axis;
         bool dimOth = highlightAxis >= 0 && highlightAxis <= 2 && !isHi;
@@ -454,7 +542,7 @@ public sealed class TransformWidget
         for (int i = 0; i <= segs; i++)
         {
             float a = (i / (float)segs) * MathF.PI * 2f;
-            Vector3 p = Vector3.Transform(RingPoint3D(axis, a), rot);
+            Vector3 p = WorldToCameraSpace(RingPoint3D(axis, a), camRight, camUp, camForward, hasCamera);
             if (i > 0)
             {
                 Vector2 s0 = center + new Vector2(prev3.X, -prev3.Y) * radius;
@@ -517,12 +605,46 @@ public sealed class TransformWidget
     public static Vector3 QuatToEulerDeg(Quaternion q)
     {
         q = Quaternion.Normalize(q);
-        float sinp = 2f * (q.W * q.X - q.Y * q.Z);
-        float pitch = MathF.Abs(sinp) >= 1f ? MathF.CopySign(MathF.PI * 0.5f, sinp) : MathF.Asin(sinp);
-        float yaw   = MathF.Atan2(2f * (q.W * q.Y + q.Z * q.X), 1f - 2f * (q.X * q.X + q.Y * q.Y));
-        float roll  = MathF.Atan2(2f * (q.W * q.Z + q.X * q.Y), 1f - 2f * (q.X * q.X + q.Z * q.Z));
+        Matrix4x4 m = Matrix4x4.CreateFromQuaternion(q);
+        float sinp = Math.Clamp(-m.M32, -1f, 1f);
+        float pitch = MathF.Asin(sinp);
+        float yaw, roll;
+        if (MathF.Abs(sinp) < 0.9999f)
+        {
+            yaw  = MathF.Atan2(m.M31, m.M33);
+            roll = MathF.Atan2(m.M12, m.M22);
+        }
+        else
+        {
+            // Gimbal-lock safe extraction at ±90° pitch
+            roll = 0f;
+            yaw  = MathF.Atan2(-m.M13, m.M11);
+        }
         const float r2d = 180f / MathF.PI;
         return new Vector3(CleanZero(pitch * r2d), CleanZero(yaw * r2d), CleanZero(roll * r2d));
+    }
+
+    public static float SnapAngle45(float deg)
+    {
+        float snapped = MathF.Round(deg / 45f) * 45f;
+        // Normalize -180 to +180 cleanly and avoid -0.00
+        if (snapped <= -180f) snapped += 360f;
+        if (snapped > 180f) snapped -= 360f;
+        return CleanZero(snapped);
+    }
+
+    public static Vector3 SnapChangedAxes45(Vector3 startEuler, Vector3 rawEuler)
+    {
+        return new Vector3(
+            AngleDeltaDeg(startEuler.X, rawEuler.X) > 0.5f ? SnapAngle45(rawEuler.X) : startEuler.X,
+            AngleDeltaDeg(startEuler.Y, rawEuler.Y) > 0.5f ? SnapAngle45(rawEuler.Y) : startEuler.Y,
+            AngleDeltaDeg(startEuler.Z, rawEuler.Z) > 0.5f ? SnapAngle45(rawEuler.Z) : startEuler.Z);
+    }
+
+    private static float AngleDeltaDeg(float a, float b)
+    {
+        float d = MathF.Abs(b - a) % 360f;
+        return d > 180f ? 360f - d : d;
     }
 
     private static float CleanZero(float v) => MathF.Abs(v) < 0.005f ? 0f : v;

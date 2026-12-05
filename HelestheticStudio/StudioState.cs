@@ -235,6 +235,65 @@ public sealed class StudioState
         float uy = Vector3.Dot(desiredUWorld, v0);
         return MathF.Atan2(uy, ux) * (180f / MathF.PI);
     }
+
+    public static bool HasDirectionalOrientation(StudioLight l) => l.Type != 2;
+
+    /// <summary>
+    /// Computes the true 3D World-Space rotation quaternion of a light directly from its live
+    /// geometry (WorldPos -> WorldTarget, plus Plane Roll for Type 7, vertical bar axis for Tube,
+    /// and chord/bend plane for Spline). Identity (0,0,0 deg) corresponds to upright facing +Z
+    /// (or vertical +Y for Tube Light).
+    /// </summary>
+    public static Quaternion ComputeLightWorldRotation(StudioLight l)
+    {
+        if (l.Type == 2)
+            return Quaternion.Identity;
+
+        Vector3 r, u, f;
+
+        if (l.Type == 4 || l.Type == 9)
+        {
+            // Tube / Spiral Light: reference upright orientation (0,0,0) = vertical axis pointing +Y
+            Vector3 axis = l.WorldTarget - l.WorldPos;
+            u = axis.LengthSquared() > 1e-6f ? Vector3.Normalize(axis) : Vector3.UnitY;
+            Vector3 refFwd = MathF.Abs(u.Z) < 0.95f ? Vector3.UnitZ : Vector3.UnitX;
+            r = Vector3.Normalize(Vector3.Cross(u, refFwd));
+            f = Vector3.Cross(r, u);
+        }
+        else if (l.Type == 6)
+        {
+            // Spline Light: chord P0->P2 = +X, arch bend toward P1 = +Y, plane normal = +Z
+            Vector3 chord = l.WorldTarget - l.WorldPos;
+            r = chord.LengthSquared() > 1e-6f ? Vector3.Normalize(chord) : Vector3.UnitX;
+            Vector3 midOff = l.WorldMid - 0.5f * (l.WorldPos + l.WorldTarget);
+            Vector3 uRaw = midOff - r * Vector3.Dot(midOff, r);
+            if (uRaw.LengthSquared() < 1e-6f)
+            {
+                Vector3 refUp = MathF.Abs(r.Y) < 0.95f ? Vector3.UnitY : Vector3.UnitZ;
+                uRaw = refUp - r * Vector3.Dot(refUp, r);
+            }
+            u = Vector3.Normalize(uRaw);
+            f = Vector3.Normalize(Vector3.Cross(r, u));
+        }
+        else
+        {
+            // Plane (Type 7), Softbox (0), Spot (1), Sun (3), Ring (5), IES (8):
+            // +Z = aim direction (WorldPos -> WorldTarget), +X = right, +Y = up
+            Vector3 dir = l.WorldTarget - l.WorldPos;
+            f = dir.LengthSquared() > 1e-6f ? Vector3.Normalize(dir) : Vector3.UnitZ;
+            float rollDeg = (l.Type == 7) ? l.SpotAngle : 0f;
+            GetPlaneWorldBasis(l.WorldPos, l.WorldPos + f, rollDeg, out r, out u);
+        }
+
+        // Row-major rotation matrix matching System.Numerics.Matrix4x4 conventions (Row0=+X, Row1=+Y, Row2=+Z)
+        var rotMat = new Matrix4x4(
+            r.X, r.Y, r.Z, 0f,
+            u.X, u.Y, u.Z, 0f,
+            f.X, f.Y, f.Z, 0f,
+            0f,  0f,  0f,  1f);
+
+        return Quaternion.Normalize(Quaternion.CreateFromRotationMatrix(rotMat));
+    }
     public int SpawnAnchorMode { get; set; } = 0; // 0=Camera Focus, 1=Selected Target, 2=Local Player
 
     // Studio Environment & Darkroom
@@ -372,6 +431,7 @@ public sealed class StudioState
             6 => $"Spline Light {idx + 1}",
             7 => $"Plane Light {idx + 1}",
             8 => $"IES Light {idx + 1}",
+            9 => $"Spiral Neon {idx + 1}",
             _ => $"Studio Light {idx + 1}",
         };
 
@@ -385,9 +445,10 @@ public sealed class StudioState
             6 => 0.050f, // Spline tube radius
             7 => 1.25f,  // Plane width
             8 => 0.25f,  // IES emitter size
+            9 => 0.65f,  // Spiral radius
             _ => 0.45f,
         };
-        float defaultGlow = (lightType == 4 || lightType == 6) ? 0.85f : 0.0f;
+        float defaultGlow = (lightType == 4 || lightType == 6 || lightType == 9) ? 0.95f : 0.0f;
 
         if (lightType == 4)
         {
@@ -413,6 +474,13 @@ public sealed class StudioState
             targetPos = arcCtr + right * 1.05f - up * 0.35f;
             midPos    = arcCtr + up * 1.15f;
         }
+        else if (lightType == 9)
+        {
+            // Spawn a dramatic 3D Spiral / Helix Neon wrapping around the subject from knees to above head!
+            pos       = subjectChestWorld - up * 0.85f;
+            targetPos = subjectChestWorld + up * 1.15f;
+            midPos    = subjectChestWorld;
+        }
 
         var newLight = new StudioLight
         {
@@ -422,22 +490,23 @@ public sealed class StudioState
             Kelvin = lightType == 1 ? 4500f : 5200f,
             Tint = lightType == 4
                 ? ((idx % 2 == 0) ? new Vector3(1.00f, 0.74f, 0.34f) : new Vector3(0.32f, 0.92f, 0.96f))
-                : (lightType == 6 ? new Vector3(0.95f, 0.55f, 1.00f) : Vector3.One),
+                : (lightType == 6 ? new Vector3(0.95f, 0.55f, 1.00f)
+                : (lightType == 9 ? new Vector3(0.45f, 0.88f, 1.00f) : Vector3.One)),
             Intensity = lightType == 1 ? 2.4f : (lightType >= 4 ? 2.0f : 1.8f),
             WorldPos = pos,
             WorldTarget = targetPos,
             WorldMid = midPos,
             Size = defaultSize,
             Range = 12f,
-            SpotAngle = lightType == 7 ? 0f : 35f,
-            SpotSoftness = 0.45f,
+            SpotAngle = lightType == 7 ? 0f : (lightType == 9 ? 3.0f : 35f),
+            SpotSoftness = lightType == 9 ? 1.0f : 0.45f,
             Gobo = 0,
             CastShadow = Lights.Count(l => l.CastShadow) < 3,
             ShadowStrength = 0.95f,
-            ShadowSoftness = (lightType == 0 || (lightType >= 4 && lightType <= 7)) ? 1.20f : (lightType == 1 || lightType == 8 ? 0.35f : 0.25f),
-            WrapSoftness = (lightType == 0 || (lightType >= 4 && lightType <= 7)) ? 0.70f : 0.25f,
+            ShadowSoftness = (lightType == 0 || (lightType >= 4 && lightType <= 7) || lightType == 9) ? 1.20f : (lightType == 1 || lightType == 8 ? 0.35f : 0.25f),
+            WrapSoftness = (lightType == 0 || (lightType >= 4 && lightType <= 7) || lightType == 9) ? 0.70f : 0.25f,
             VisibleGlow = defaultGlow,
-            TubeThickness = 0.045f,
+            TubeThickness = lightType == 9 ? 0.035f : 0.045f,
             PlaneHeight = 0.85f,
             IesProfileId = "builtin:scallop",
         };

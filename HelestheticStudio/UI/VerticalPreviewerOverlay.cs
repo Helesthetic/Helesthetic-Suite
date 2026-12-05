@@ -224,7 +224,8 @@ public sealed class VerticalPreviewerOverlay
         if (vpSize.X < 64f || vpSize.Y < 64f)
             return;
 
-        float scale = Math.Clamp(cfg.VerticalPreviewScale, 0.45f, 1.0f);
+        // ImGui fallback is always 0-deg Crop Overlay (1:1 unscaled screen), so lock guide frame to full height/width
+        float scale = 1.0f;
         float targetAspect = GetAspectRatio(cfg);
         float screenAspect = vpSize.X / vpSize.Y;
 
@@ -445,13 +446,19 @@ public sealed class VerticalPreviewerOverlay
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("0% = clear sideways background like GShade default\n35% = subtle focus dim\n100% = solid black bars.");
 
-        float prevScale = cfg.VerticalPreviewScale * 100f;
+        int effRotForScale = ResolveEffectiveRotationMode(cfg, cam);
+        bool isCropOnly = effRotForScale == 0;
+        ImGui.BeginDisabled(isCropOnly);
+        float prevScale = (isCropOnly ? 1.0f : cfg.VerticalPreviewScale) * 100f;
         ImGui.SetNextItemWidth(itemW);
         if (ImGui.SliderFloat("Preview Scale##vp_sc", ref prevScale, 50f, 100f, "%.0f%%"))
         {
             cfg.VerticalPreviewScale = Math.Clamp(prevScale / 100f, 0.50f, 1.0f);
             dirty = true;
         }
+        ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && isCropOnly)
+            ImGui.SetTooltip("0° Crop Only mode always locks guide frame to 100% full screen.\nPreview Scale applies when rotated (+90° CW / -90° CCW).");
 
         float offsetX = cfg.VerticalPreviewOffsetX;
         ImGui.SetNextItemWidth(itemW);

@@ -141,7 +141,8 @@ public sealed unsafe class SsgiBridgeIpc : IDisposable
         float camMotionDelta,
         float darkroomSceneDimming,
         bool darkroomActive,
-        uint enableReqSeq)
+        uint enableReqSeq,
+        float depthScale = 0.1f)
     {
         if (_accessor == null) return;
 
@@ -218,7 +219,7 @@ public sealed unsafe class SsgiBridgeIpc : IDisposable
         data.Fade0[0] = s.HighlightProtection;
         data.Fade0[1] = s.FadeOutStart;
         data.Fade0[2] = s.FadeOutEnd;
-        data.Fade0[3] = 0f;
+        data.Fade0[3] = float.IsFinite(depthScale) ? Math.Clamp(depthScale, 0.001f, 50f) : 0.1f;
 
         data.ModesInt[0] = slices;
         data.ModesInt[1] = steps;

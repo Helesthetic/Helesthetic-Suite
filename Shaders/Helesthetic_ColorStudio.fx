@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_ColorStudio.fx  (v1.0.0)
-//  @version 1.0.0
+//  Helesthetic_ColorStudio.fx  (v1.0.1)
+//  @version 1.0.1
 //  Pure Plugin-Driven Universal Camera ISP & 32-Bit Color Grading Engine
 //  for FFXIV — 100% Controlled by HelestheticColor Dalamud Plugin (/hcolor)
 //  via HelestheticStudioBridge.addon64 v1.3.0+ (Channel 2: HelestheticColorIPC_v1)
@@ -195,11 +195,21 @@ namespace HelestheticColorStudio
         return lerp(HCB_CurveLUT[i0], HCB_CurveLUT[i0 + 1], fracT);
     }
 
+    float GetResolutionScale()
+    {
+        return clamp(float(BUFFER_HEIGHT) / 1080.0, 1.0, 4.0);
+    }
+
+    float IGN(float2 p)
+    {
+        return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+    }
+
     // Triangular Interleaved Gradient Noise (IGN) for 8-bit anti-banding
     float3 ApplyTriangularDither(float3 color, float2 vposXY)
     {
-        float n1 = frac(52.9829189 * frac(dot(vposXY, float2(0.06711056, 0.00583715))));
-        float n2 = frac(52.9829189 * frac(dot(vposXY + float2(17.0, 59.0), float2(0.06711056, 0.00583715))));
+        float n1 = IGN(vposXY);
+        float n2 = IGN(vposXY + float2(17.0, 59.0));
         float tri = (n1 + n2 - 1.0) / 255.0;
         return saturate(color + tri);
     }
@@ -213,7 +223,7 @@ namespace HelestheticColorStudio
         if (strength <= 0.001)
             return linColor;
 
-        float2 px = ReShade::PixelSize * 1.55;
+        float2 px = ReShade::PixelSize * 1.55 * GetResolutionScale();
         float2 dpx = px * 0.70710678;
 
         float3 blur = (
@@ -234,7 +244,7 @@ namespace HelestheticColorStudio
     }
 
     // 12-Tap Dual-Ring Golden-Angle Optical Halation (Sony Cinema / Analog Film)
-    float3 SampleOpticalHalation(float2 uv, float threshold, float radius, float3 tint)
+    float3 SampleOpticalHalation(float2 uv, float2 vposXY, float threshold, float radius, float3 tint)
     {
         static const float2 dirs[12] = {
             float2( 1.0000,  0.0000), float2(-0.7374,  0.6755),
@@ -245,7 +255,10 @@ namespace HelestheticColorStudio
             float2( 0.4226, -0.9063), float2( 0.2756,  0.9613)
         };
 
-        float2 px = ReShade::PixelSize;
+        float2 px = ReShade::PixelSize * GetResolutionScale();
+        float  ang = IGN(vposXY) * 6.2831853;
+        float  sa = sin(ang);
+        float  ca = cos(ang);
         float3 accum = float3(0.0, 0.0, 0.0);
         float wSum = 0.0;
 
@@ -254,7 +267,8 @@ namespace HelestheticColorStudio
         {
             float ringDist = (i < 6) ? (3.5 * radius) : (8.5 * radius);
             float w = (i < 6) ? 1.35 : 0.65;
-            float2 sUV = saturate(uv + dirs[i] * px * ringDist);
+            float2 dRot = float2(dirs[i].x * ca - dirs[i].y * sa, dirs[i].x * sa + dirs[i].y * ca);
+            float2 sUV = saturate(uv + dRot * px * ringDist);
             float3 sLin = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(sUV, 0.0, 0.0)).rgb);
             float sLum = Luma(sLin);
             float mask = smoothstep(threshold, min(threshold + 0.25, 1.05), sLum);
@@ -553,12 +567,15 @@ namespace HelestheticColorStudio
             return float4(0.0, 0.0, 0.0, 1.0);
 
         float centerL = GetPerceptualL(tex2Dlod(ReShade::BackBuffer, float4(uv, 0.0, 0.0)).rgb);
+        float centerD = ReShade::GetLinearizedDepth(uv);
+        float invD    = rcp(centerD + 0.002);
         float radius = clamp(HCB_Prim2.z, 0.5, 4.0);
         float edgeProt = saturate(HCB_Prim2.w);
-        float2 stepUV = float2(ReShade::PixelSize.x * 2.0 * radius, 0.0);
+        float2 stepUV = float2(ReShade::PixelSize.x * 2.0 * radius * GetResolutionScale(), 0.0);
 
         static const float gauss[5] = { 0.227027, 0.194595, 0.121622, 0.054054, 0.016216 };
-        float edgeSigma = lerp(0.5, 18.0, edgeProt * edgeProt);
+        float edgeSigma  = lerp(0.5, 18.0, edgeProt * edgeProt);
+        float depthSigma = edgeProt * 22.0;
 
         float sum = centerL * gauss[0];
         float wSum = gauss[0];
@@ -566,11 +583,16 @@ namespace HelestheticColorStudio
         [unroll]
         for (int i = 1; i < 5; i++)
         {
-            float lPos = GetPerceptualL(tex2Dlod(ReShade::BackBuffer, float4(uv + stepUV * i, 0.0, 0.0)).rgb);
-            float lNeg = GetPerceptualL(tex2Dlod(ReShade::BackBuffer, float4(uv - stepUV * i, 0.0, 0.0)).rgb);
+            float2 uvP = uv + stepUV * i;
+            float2 uvN = uv - stepUV * i;
+            float lPos = GetPerceptualL(tex2Dlod(ReShade::BackBuffer, float4(uvP, 0.0, 0.0)).rgb);
+            float lNeg = GetPerceptualL(tex2Dlod(ReShade::BackBuffer, float4(uvN, 0.0, 0.0)).rgb);
 
-            float wPos = gauss[i] * exp(-abs(lPos - centerL) * edgeSigma);
-            float wNeg = gauss[i] * exp(-abs(lNeg - centerL) * edgeSigma);
+            float wdPos = exp(-abs(ReShade::GetLinearizedDepth(uvP) - centerD) * invD * depthSigma);
+            float wdNeg = exp(-abs(ReShade::GetLinearizedDepth(uvN) - centerD) * invD * depthSigma);
+
+            float wPos = gauss[i] * exp(-abs(lPos - centerL) * edgeSigma) * wdPos;
+            float wNeg = gauss[i] * exp(-abs(lNeg - centerL) * edgeSigma) * wdNeg;
 
             sum  += lPos * wPos + lNeg * wNeg;
             wSum += wPos + wNeg;
@@ -587,13 +609,16 @@ namespace HelestheticColorStudio
         float2 centerSample = tex2Dlod(sClarityH, float4(uv, 0.0, 0.0)).rg;
         float centerBlur = centerSample.r;
         float centerL    = centerSample.g;
+        float centerD    = ReShade::GetLinearizedDepth(uv);
+        float invD       = rcp(centerD + 0.002);
 
         float radius = clamp(HCB_Prim2.z, 0.5, 4.0);
         float edgeProt = saturate(HCB_Prim2.w);
-        float2 stepUV = float2(0.0, ReShade::PixelSize.y * 2.0 * radius);
+        float2 stepUV = float2(0.0, ReShade::PixelSize.y * 2.0 * radius * GetResolutionScale());
 
         static const float gauss[5] = { 0.227027, 0.194595, 0.121622, 0.054054, 0.016216 };
-        float edgeSigma = lerp(0.5, 18.0, edgeProt * edgeProt);
+        float edgeSigma  = lerp(0.5, 18.0, edgeProt * edgeProt);
+        float depthSigma = edgeProt * 22.0;
 
         float sum = centerBlur * gauss[0];
         float wSum = gauss[0];
@@ -601,11 +626,16 @@ namespace HelestheticColorStudio
         [unroll]
         for (int i = 1; i < 5; i++)
         {
-            float2 sPos = tex2Dlod(sClarityH, float4(uv + stepUV * i, 0.0, 0.0)).rg;
-            float2 sNeg = tex2Dlod(sClarityH, float4(uv - stepUV * i, 0.0, 0.0)).rg;
+            float2 uvP = uv + stepUV * i;
+            float2 uvN = uv - stepUV * i;
+            float2 sPos = tex2Dlod(sClarityH, float4(uvP, 0.0, 0.0)).rg;
+            float2 sNeg = tex2Dlod(sClarityH, float4(uvN, 0.0, 0.0)).rg;
 
-            float wPos = gauss[i] * exp(-abs(sPos.g - centerL) * edgeSigma);
-            float wNeg = gauss[i] * exp(-abs(sNeg.g - centerL) * edgeSigma);
+            float wdPos = exp(-abs(ReShade::GetLinearizedDepth(uvP) - centerD) * invD * depthSigma);
+            float wdNeg = exp(-abs(ReShade::GetLinearizedDepth(uvN) - centerD) * invD * depthSigma);
+
+            float wPos = gauss[i] * exp(-abs(sPos.g - centerL) * edgeSigma) * wdPos;
+            float wNeg = gauss[i] * exp(-abs(sNeg.g - centerL) * edgeSigma) * wdNeg;
 
             sum  += sPos.r * wPos + sNeg.r * wNeg;
             wSum += wPos + wNeg;
@@ -661,7 +691,7 @@ namespace HelestheticColorStudio
         if (halStrength > 0.001)
         {
             float3 halTint = float3(HCB_CamHal0.z, HCB_CamHal0.w, HCB_CamHal1.w);
-            float3 hal = SampleOpticalHalation(uv, HCB_CamHal0.x, max(HCB_CamHal0.y, 0.25), halTint);
+            float3 hal = SampleOpticalHalation(uv, pos.xy, HCB_CamHal0.x, max(HCB_CamHal0.y, 0.25), halTint);
             c += hal * halStrength * 0.68;
         }
 
@@ -741,6 +771,22 @@ namespace HelestheticColorStudio
         }
 
         // --------------------------------------------------------------------
+        //  STAGE 3B: TRUE HDR FILMIC TONEMAP (Runs in Linear HDR before SDR clamp)
+        // --------------------------------------------------------------------
+        int   tonemapMode  = HCB_FinishInt.y;
+        float tonemapBlend = saturate(HCB_Finish0.x);
+
+        if (tonemapMode > 0 && tonemapBlend > 1e-4)
+        {
+            float3 tm = c;
+            if (tonemapMode == 1)      tm = TonemapAgX(c);
+            else if (tonemapMode == 2) tm = TonemapACES(c);
+            else if (tonemapMode == 3) tm = TonemapNeutral(c);
+            else                       tm = TonemapSoftPrint(c);
+            c = max(lerp(c, tm, tonemapBlend), 0.0);
+        }
+
+        // --------------------------------------------------------------------
         //  STAGE 4: EDGE-AWARE CLARITY + OKLAB VIBRANCE/SAT + 6-BAND USER HSL
         // --------------------------------------------------------------------
         float vibrance   = HCB_WheelGamma.w;
@@ -765,7 +811,7 @@ namespace HelestheticColorStudio
             if (abs(vibrance) > 1e-4)
             {
                 float satHeadroom = 1.0 - saturate(chroma * 4.5);
-                float hueAngle = atan2(lab.z, lab.y);
+                float hueAngle = (chroma > 1e-5) ? atan2(lab.z, lab.y) : 0.0;
                 float skinMask = exp(-pow((hueAngle - 0.82) / 0.45, 2.0));
                 float vibWeight = satHeadroom * (1.0 - skinMask * 0.55);
                 satMult *= (1.0 + vibrance * 0.85 * vibWeight);
@@ -801,14 +847,18 @@ namespace HelestheticColorStudio
         // --------------------------------------------------------------------
         float3 srgbCur = LinearToSRGB(saturate(c));
 
-        if (curveMode == 1 || curveMode == 2)
+        // Guard against uninitialized all-zero HCB_CurveLUT on initial startup/reload frame
+        bool curveLutReady = (HCB_CurveLUT[HCS_CURVE_STEPS - 1].a + HCB_CurveLUT[HCS_CURVE_STEPS - 1].r +
+                              HCB_CurveLUT[HCS_CURVE_STEPS / 2].a + HCB_CurveLUT[HCS_CURVE_STEPS / 2].r) > 1e-4;
+
+        if (curveLutReady && (curveMode == 1 || curveMode == 2))
         {
             srgbCur.r = SampleCurve65(srgbCur.r).r;
             srgbCur.g = SampleCurve65(srgbCur.g).g;
             srgbCur.b = SampleCurve65(srgbCur.b).b;
         }
 
-        if (curveMode == 0 || curveMode == 2)
+        if (curveLutReady && (curveMode == 0 || curveMode == 2))
         {
             if (masterBlendMode == 0)
             {
@@ -843,22 +893,8 @@ namespace HelestheticColorStudio
         }
 
         // --------------------------------------------------------------------
-        //  STAGE 6: FILMIC TONEMAP + SOFT LIGHT POP + MASTER BLEND + DITHER
+        //  STAGE 6: SOFT LIGHT POP + MASTER BLEND + DITHER
         // --------------------------------------------------------------------
-        int   tonemapMode  = HCB_FinishInt.y;
-        float tonemapBlend = saturate(HCB_Finish0.x);
-
-        if (tonemapMode > 0 && tonemapBlend > 1e-4)
-        {
-            float3 linTM = SRGBToLinear(srgbCur);
-            float3 tm = linTM;
-            if (tonemapMode == 1)      tm = TonemapAgX(linTM);
-            else if (tonemapMode == 2) tm = TonemapACES(linTM);
-            else if (tonemapMode == 3) tm = TonemapNeutral(linTM);
-            else                       tm = TonemapSoftPrint(linTM);
-            srgbCur = LinearToSRGB(lerp(linTM, tm, tonemapBlend));
-        }
-
         float slOpacity = HCB_Finish0.y;
         if (slOpacity > 1e-4)
         {
@@ -894,7 +930,7 @@ namespace HelestheticColorStudio
 //  TECHNIQUE
 // ============================================================================
 technique Helesthetic_ColorStudio <
-    ui_label = "Helesthetic Color Studio v1.0 (Plugin-Driven)";
+    ui_label = "Helesthetic Color Studio v1.0.1 (Plugin-Driven)";
     ui_tooltip = "100% Plugin-Driven Universal Camera ISP & 32-bit Color Grading Engine controlled via /hcolor (HelestheticColor Dalamud Plugin + HelestheticStudioBridge v1.3.0+). Zero-cost passthrough when disabled.";
 >
 {

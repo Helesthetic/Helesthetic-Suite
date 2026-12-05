@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_VerticalPreview.fx  (v1.0.0)
-//  @version 1.0.0
+//  Helesthetic_VerticalPreview.fx  (v1.0.1)
+//  @version 1.0.1
 //  Live 90-Degree Rotated Vertical Previewer & Composition Guide for FFXIV GPose
 //  100% Controlled by Helesthetic Studio Dalamud Plugin (/hstudio)
 //  via HelestheticStudioBridge.addon64 v1.3.3+ (Channel 6: HVP_*)
@@ -63,17 +63,19 @@ namespace HelestheticVerticalPreview
         const float previewScale = clamp(HVP_Params1.y, 0.45, 1.0);
 
         float frameAspect = (reqAspect > 0.05) ? clamp(reqAspect, 0.25, 3.0) : rotNativeAspect;
+        // In 0-deg Crop Only mode the image is unscaled 1:1, so lock guide frame to full screen height/width
+        float effScale = (rotMode == 0) ? 1.0 : previewScale;
 
         float frameW_uv, frameH_uv;
         if (frameAspect < screenAspect)
         {
-            frameH_uv = previewScale;
-            frameW_uv = min(previewScale, (frameH_uv * frameAspect) / max(screenAspect, 1e-4));
+            frameH_uv = effScale;
+            frameW_uv = min(effScale, (frameH_uv * frameAspect) / max(screenAspect, 1e-4));
         }
         else
         {
-            frameW_uv = previewScale;
-            frameH_uv = min(previewScale, (frameW_uv * screenAspect) / max(frameAspect, 1e-4));
+            frameW_uv = effScale;
+            frameH_uv = min(effScale, (frameW_uv * screenAspect) / max(frameAspect, 1e-4));
         }
 
         float freeX = max(0.0, 1.0 - frameW_uv);
@@ -98,16 +100,18 @@ namespace HelestheticVerticalPreview
                 float lv = (uv.y - fy0) / max(frameH_uv, 1e-5);
 
                 // Preserve true 1:1 square pixels when cropping a rotated portrait (e.g. 4:5 or 2:3 from 9:16)
+                float uSpan = 1.0;
+                float vSpan = 1.0;
                 float ru = lu;
                 float rv = lv;
                 if (frameAspect > rotNativeAspect + 1e-4)
                 {
-                    float vSpan = rotNativeAspect / frameAspect;
+                    vSpan = rotNativeAspect / frameAspect;
                     rv = 0.5 + (lv - 0.5) * vSpan;
                 }
                 else if (frameAspect < rotNativeAspect - 1e-4)
                 {
-                    float uSpan = frameAspect / rotNativeAspect;
+                    uSpan = frameAspect / rotNativeAspect;
                     ru = 0.5 + (lu - 0.5) * uSpan;
                 }
 
@@ -117,7 +121,17 @@ namespace HelestheticVerticalPreview
                     ? float2(rv, 1.0 - ru)
                     : float2(1.0 - rv, ru);
 
-                color = tex2Dlod(ReShade::BackBuffer, float4(saturate(srcUV), 0.0, 0.0)).rgb;
+                // 4-tap 2x2 Rotated Grid Supersampling (RGSS) scaled to exact downscale pixel footprint
+                // eliminates hair/detail aliasing & shimmering in rotated vertical preview!
+                float2 footUV = float2(
+                    vSpan / max(frameH_uv * screenH, 1.0),
+                    uSpan / max(frameW_uv * screenW, 1.0)
+                );
+                float3 s0 = tex2Dlod(ReShade::BackBuffer, float4(saturate(srcUV + float2( 0.125, -0.375) * footUV), 0.0, 0.0)).rgb;
+                float3 s1 = tex2Dlod(ReShade::BackBuffer, float4(saturate(srcUV + float2(-0.125,  0.375) * footUV), 0.0, 0.0)).rgb;
+                float3 s2 = tex2Dlod(ReShade::BackBuffer, float4(saturate(srcUV + float2( 0.375,  0.125) * footUV), 0.0, 0.0)).rgb;
+                float3 s3 = tex2Dlod(ReShade::BackBuffer, float4(saturate(srcUV + float2(-0.375, -0.125) * footUV), 0.0, 0.0)).rgb;
+                color = (s0 + s1 + s2 + s3) * 0.25;
             }
         }
         else

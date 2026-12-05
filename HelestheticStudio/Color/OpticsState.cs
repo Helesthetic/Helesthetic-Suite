@@ -62,8 +62,8 @@ public sealed class OpticsDofSettings
         AutoFocusRadius    = ClampFinite(AutoFocusRadius, 0.001f, 0.15f, 0.010f);
         FocusSpeed         = ClampFinite(FocusSpeed, 0.5f, 30.0f, 7.0f);
         ManualFocusMeters  = ClampFinite(ManualFocusMeters, 0.15f, 200.0f, 3.0f);
-        Samples            = Math.Clamp(Samples, 16, 128);
-        Blades             = Math.Clamp(Blades, 3, 15);
+        Samples            = Math.Clamp(Samples, 16, 192);
+        Blades             = Math.Clamp(Blades, 0, 12);
         BladeRotation      = ClampFinite(BladeRotation, -180.0f, 180.0f, 0.0f);
         BladeCurvature     = ClampFinite(BladeCurvature, 0.0f, 1.0f, 0.35f);
         AnamorphicRatio    = ClampFinite(AnamorphicRatio, 0.5f, 2.5f, 1.00f);

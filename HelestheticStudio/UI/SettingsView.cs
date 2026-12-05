@@ -519,6 +519,15 @@ public sealed class SettingsView
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Keeps your viewport clean while grading in Camera & Color or browsing the Hub.");
 
+            bool snap45 = cfg.SnapRotation45;
+            if (ImGui.Checkbox("Snap 3D Rotation to 45° increments (Lighting & Stage 3D)", ref snap45))
+            {
+                cfg.SnapRotation45 = snap45;
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Applies 45° rotation snapping globally to 3D ImGuizmo, Trackball, and numeric Rotation inputs across Lighting & GI and Stage & 3D.\n(Holding Ctrl always enables temporary 45° snap even when OFF.)");
+
             ImGui.Unindent(6f);
             ImGui.Spacing();
         }

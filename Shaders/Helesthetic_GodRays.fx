@@ -1,6 +1,6 @@
 /*
-    Helesthetic_GodRays.fx (v1.2.0) - Screen-space God Ray / Light Shaft shader for ReShade / Helesthetic Studio
-    @version 1.2.0
+    Helesthetic_GodRays.fx (v1.2.1) - Screen-space God Ray / Light Shaft shader for ReShade / Helesthetic Studio
+    @version 1.2.1
     Dual-Mode Architecture:
       - HGR_Active == 0: 100% Standalone ReShade UI mode (all ReShade sliders work independently)
       - HGR_Active == 1: Driven live by Helesthetic Studio Plugin via Bridge Channel 5 (3D Light / World tracking)
@@ -220,6 +220,7 @@ float  EffDepthSoftness()       { return (HGR_Active == 1) ? HGR_Thresh0.w  : De
 float  EffForegroundOcclusion() { return (HGR_Active == 1) ? HGR_Depth0.x   : ForegroundOcclusion; }
 float  EffOcclusionRange()      { return (HGR_Active == 1) ? HGR_Depth0.y   : OcclusionRange; }
 float  EffBilateralSharpness()  { return (HGR_Active == 1) ? HGR_Depth0.z   : BilateralSharpness; }
+float  EffLightDepth()          { return (HGR_Active == 1) ? HGR_Depth0.w   : 0.0; }
 int    EffDebugView()           { return (HGR_Active == 1) ? HGR_FlagsInt.y : DebugView; }
 bool   EffShowLightPos()        { return (HGR_Active == 1) ? (((uint)max(HGR_FlagsInt.z, 0) & 1u)  != 0u) : ShowLightPos; }
 bool   EffUseJitter()           { return (HGR_Active == 1) ? (((uint)max(HGR_FlagsInt.z, 0) & 2u)  != 0u) : UseJitter; }
@@ -264,7 +265,7 @@ sampler GR_Rays
 {
     Texture = GR_RaysTex;
     AddressU = CLAMP; AddressV = CLAMP;
-    MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = LINEAR;
+    MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
 };
 
 // ---------------------------------------------------------------- Helper Functions
@@ -529,36 +530,57 @@ float4 PS_RadialBlur2(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targe
     return float4(SanitizeColor(sum * atten), 1.0);
 }
 
-// Depth-aware bilateral upsample (when UseDepth is active) or gentle 5-tap denoise filter
-float3 SampleRaysUpsampled(float2 uv, float centerDepth, bool useDepth, float bilateralSharpness)
+// 4-tap Joint-Bilateral Upsample using relative depth difference (falls back to clean bilinear when depth off)
+float3 SampleRaysUpsampled(float2 uv, float centerDepth, bool useDepthEdge, float bilateralSharpness)
 {
-    float2 offset = ReShade::PixelSize * 1.5;
-    float3 c0 = tex2Dlod(GR_Rays, float4(uv, 0.0, 0.0)).rgb;
-    float3 c1 = tex2Dlod(GR_Rays, float4(uv + float2( offset.x,  0.0), 0.0, 0.0)).rgb;
-    float3 c2 = tex2Dlod(GR_Rays, float4(uv + float2(-offset.x,  0.0), 0.0, 0.0)).rgb;
-    float3 c3 = tex2Dlod(GR_Rays, float4(uv + float2( 0.0,  offset.y), 0.0, 0.0)).rgb;
-    float3 c4 = tex2Dlod(GR_Rays, float4(uv + float2( 0.0, -offset.y), 0.0, 0.0)).rgb;
+    float2 halfRes = float2(BUFFER_WIDTH / 2, BUFFER_HEIGHT / 2);
+    float2 invHalf = rcp(halfRes);
+    float2 fCoord  = uv * halfRes - 0.5;
+    float2 baseIdx = floor(fCoord);
+    float2 fracUV  = saturate(fCoord - baseIdx);
 
-    if (useDepth && bilateralSharpness > 0.0)
+    float2 uv00 = (baseIdx + float2(0.5, 0.5)) * invHalf;
+    float2 uv10 = (baseIdx + float2(1.5, 0.5)) * invHalf;
+    float2 uv01 = (baseIdx + float2(0.5, 1.5)) * invHalf;
+    float2 uv11 = (baseIdx + float2(1.5, 1.5)) * invHalf;
+
+    float3 c00 = tex2Dlod(GR_Rays, float4(uv00, 0.0, 0.0)).rgb;
+    float3 c10 = tex2Dlod(GR_Rays, float4(uv10, 0.0, 0.0)).rgb;
+    float3 c01 = tex2Dlod(GR_Rays, float4(uv01, 0.0, 0.0)).rgb;
+    float3 c11 = tex2Dlod(GR_Rays, float4(uv11, 0.0, 0.0)).rgb;
+
+    float f00 = (1.0 - fracUV.x) * (1.0 - fracUV.y);
+    float f10 = fracUV.x         * (1.0 - fracUV.y);
+    float f01 = (1.0 - fracUV.x) * fracUV.y;
+    float f11 = fracUV.x         * fracUV.y;
+
+    if (useDepthEdge && bilateralSharpness > 0.0)
     {
-        float d1 = ReShade::GetLinearizedDepth(uv + float2( offset.x,  0.0));
-        float d2 = ReShade::GetLinearizedDepth(uv + float2(-offset.x,  0.0));
-        float d3 = ReShade::GetLinearizedDepth(uv + float2( 0.0,  offset.y));
-        float d4 = ReShade::GetLinearizedDepth(uv + float2( 0.0, -offset.y));
+        float invD = rcp(centerDepth + 0.001);
+        float d00 = abs(centerDepth - ReShade::GetLinearizedDepth(uv00)) * invD;
+        float d10 = abs(centerDepth - ReShade::GetLinearizedDepth(uv10)) * invD;
+        float d01 = abs(centerDepth - ReShade::GetLinearizedDepth(uv01)) * invD;
+        float d11 = abs(centerDepth - ReShade::GetLinearizedDepth(uv11)) * invD;
 
-        float w0 = 0.4;
-        float w1 = 0.15 * exp(-abs(centerDepth - d1) * bilateralSharpness);
-        float w2 = 0.15 * exp(-abs(centerDepth - d2) * bilateralSharpness);
-        float w3 = 0.15 * exp(-abs(centerDepth - d3) * bilateralSharpness);
-        float w4 = 0.15 * exp(-abs(centerDepth - d4) * bilateralSharpness);
+        float w00 = f00 * exp(-d00 * bilateralSharpness);
+        float w10 = f10 * exp(-d10 * bilateralSharpness);
+        float w01 = f01 * exp(-d01 * bilateralSharpness);
+        float w11 = f11 * exp(-d11 * bilateralSharpness);
 
-        float wSum = max(0.0001, w0 + w1 + w2 + w3 + w4);
-        return (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / wSum;
+        float wSum = w00 + w10 + w01 + w11;
+        if (wSum < 1e-4)
+        {
+            float3 bestC = c00;
+            float  bestD = d00;
+            if (d10 < bestD) { bestD = d10; bestC = c10; }
+            if (d01 < bestD) { bestD = d01; bestC = c01; }
+            if (d11 < bestD) { bestC = c11; }
+            return bestC;
+        }
+        return (c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / wSum;
     }
-    else
-    {
-        return c0 * 0.4 + (c1 + c2 + c3 + c4) * 0.15;
-    }
+
+    return c00 * f00 + c10 * f10 + c01 * f01 + c11 * f11;
 }
 
 float4 PS_Combine(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
@@ -585,8 +607,11 @@ float4 PS_Combine(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
         return float4(DrawCrosshair(saturate(brightMask), uv), 1.0);
     }
 
-    bool useDepth = EffUseDepth();
-    float centerDepth = useDepth ? ReShade::GetLinearizedDepth(uv) : 1.0;
+    bool  useDepth    = EffUseDepth();
+    float lightDepth  = EffLightDepth();
+    bool  has3DDepth  = (lightDepth > 0.0001 && lightDepth < 0.999);
+    bool  useDepthUp  = useDepth || has3DDepth;
+    float centerDepth = useDepthUp ? ReShade::GetLinearizedDepth(uv) : 1.0;
 
     // Color gradient: neutral near light core/incoming edge, RayTint further along shafts
     float dist = EffDirectionalMode()
@@ -596,14 +621,25 @@ float4 PS_Combine(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     float3 tint = linearWorkflow ? ToLinear(rawTint) : rawTint;
     float3 gradTint = lerp(float3(1.0, 1.0, 1.0), tint, lerp(1.0, saturate(dist * 1.5), EffCoreGradient()));
 
-    float3 rays = SanitizeColor(SampleRaysUpsampled(uv, centerDepth, useDepth, EffBilateralSharpness()) * gradTint * effIntensity);
+    float3 rays = SanitizeColor(SampleRaysUpsampled(uv, centerDepth, useDepthUp, EffBilateralSharpness()) * gradTint * effIntensity);
 
-    // Configurable foreground depth occlusion
+    // Foreground depth occlusion:
+    // - When a 3D light/gizmo depth is provided, occlude surfaces strictly in front of the 3D source (even indoors!)
+    // - Otherwise, fall back to Sky-mode OcclusionRange when UseDepth is enabled.
     float fgOcclusion = EffForegroundOcclusion();
-    if (useDepth && fgOcclusion > 0.0)
+    if (fgOcclusion > 0.0)
     {
-        float fgMask = smoothstep(0.0, max(0.001, EffOcclusionRange()), centerDepth);
-        rays *= lerp(1.0, fgMask, fgOcclusion);
+        if (has3DDepth)
+        {
+            float margin = max(lightDepth * 0.12, 0.002);
+            float fgMask = smoothstep(lightDepth - margin, lightDepth + margin * 0.25, centerDepth);
+            rays *= lerp(1.0, fgMask, fgOcclusion);
+        }
+        else if (useDepth)
+        {
+            float fgMask = smoothstep(0.0, max(0.001, EffOcclusionRange()), centerDepth);
+            rays *= lerp(1.0, fgMask, fgOcclusion);
+        }
     }
 
     // Debug View 2: Rays Only

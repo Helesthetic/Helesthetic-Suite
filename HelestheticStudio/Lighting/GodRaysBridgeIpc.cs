@@ -152,7 +152,8 @@ public sealed unsafe class GodRaysBridgeIpc : IDisposable
         Vector2 effectiveUVOrDir,
         float effectiveIntensity,
         uint enableReqSeq,
-        uint reloadReqSeq = 0)
+        uint reloadReqSeq = 0,
+        float lightDepth = 0f)
     {
         if (_accessor == null) return;
 
@@ -200,7 +201,7 @@ public sealed unsafe class GodRaysBridgeIpc : IDisposable
         data.Depth0[0] = s.ForegroundOcclusion;
         data.Depth0[1] = s.OcclusionRange;
         data.Depth0[2] = s.BilateralSharpness;
-        data.Depth0[3] = 0f;
+        data.Depth0[3] = float.IsFinite(lightDepth) ? Math.Clamp(lightDepth, 0f, 1f) : 0f;
 
         data.FlagsInt[0] = Math.Clamp(s.Samples, 16, 128);
         data.FlagsInt[1] = Math.Clamp(state.DebugView, 0, 2);

@@ -12,6 +12,7 @@ public static class StudioTheme
     // Workspace Soft Accents
     public static readonly Vector4 AccentHub      = new(0.64f, 0.74f, 1.00f, 1f); // Soft Periwinkle
     public static readonly Vector4 AccentLighting = new(1.00f, 0.78f, 0.30f, 1f); // Warm Luminous Amber
+    public static readonly Vector4 AccentStage    = new(0.24f, 0.84f, 1.00f, 1f); // Electric Studio Cyan
     public static readonly Vector4 AccentColor    = new(0.28f, 0.92f, 0.64f, 1f); // Luminous Studio Mint
     public static readonly Vector4 AccentSettings = new(0.40f, 0.86f, 1.00f, 1f); // Frosted Sky Cyan
 
@@ -27,6 +28,7 @@ public static class StudioTheme
         1 => AccentLighting,
         2 => AccentColor,
         3 => AccentSettings,
+        4 => AccentStage,
         _ => AccentHub,
     };
 

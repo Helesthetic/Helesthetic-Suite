@@ -101,9 +101,9 @@ public sealed class ColorView
         return StudioIconButtons.ToggleVisualState.Active;
     }
 
-    public void DrawWorkspace(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool, float effectiveFocalMm)
+    public void DrawWorkspace(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool, float effectiveFocalMm, Action<Vector2>? drawPopoutTool = null)
     {
-        DrawStickyHeader(drawUnifiedStatusBar, drawVerticalPreviewTool, effectiveFocalMm);
+        DrawStickyHeader(drawUnifiedStatusBar, drawVerticalPreviewTool, effectiveFocalMm, drawPopoutTool);
 
         int prevTab = _activeTab;
         _activeTab = StudioIconButtons.DrawStudioTabBar(_activeTab);
@@ -127,7 +127,7 @@ public sealed class ColorView
         ImGui.EndChild();
     }
 
-    private void DrawStickyHeader(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool, float effectiveFocalMm)
+    private void DrawStickyHeader(Action drawUnifiedStatusBar, Action<Vector2> drawVerticalPreviewTool, float effectiveFocalMm, Action<Vector2>? drawPopoutTool)
     {
         Vector2 iconSize = new(40f, 34f);
         float rowStartY = ImGui.GetCursorPosY();
@@ -254,12 +254,19 @@ public sealed class ColorView
         }
 
         ImGui.SameLine(0, 8);
-        float rightGroupW = toolSize.X * 2f + 4f;
-        float vpX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - rightGroupW);
-        ImGui.SetCursorPos(new Vector2(vpX, row2Y));
+        int rightBtnCount = drawPopoutTool != null ? 3 : 2;
+        float rightGroupW = toolSize.X * rightBtnCount + 4f * (rightBtnCount - 1);
+        float curRightX = MathF.Max(ImGui.GetCursorPosX(), rightEdgeX - rightGroupW);
+        if (drawPopoutTool != null)
+        {
+            ImGui.SetCursorPos(new Vector2(curRightX, row2Y));
+            drawPopoutTool(toolSize);
+            curRightX += toolSize.X + 4f;
+        }
+        ImGui.SetCursorPos(new Vector2(curRightX, row2Y));
         drawVerticalPreviewTool(toolSize);
 
-        float resetX = vpX + toolSize.X + 4f;
+        float resetX = curRightX + toolSize.X + 4f;
         ImGui.SetCursorPos(new Vector2(resetX, row2Y));
         if (StudioIconButtons.DrawToolResetButton("##tb_reset", toolSize,
             "Reset All Color Grading & Optics to Neutral\n(Undoable via Undo button)"))
@@ -587,7 +594,9 @@ public sealed class ColorView
         if (ImGui.CollapsingHeader("Quality & Focus Diagnostics"))
         {
             int smp = opt.Samples;
-            if (SliderIntWithUndo("Bokeh Samples", ref smp, 24, 128)) opt.Samples = smp;
+            if (SliderIntWithUndo("Bokeh Samples", ref smp, 24, 192)) opt.Samples = smp;
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("56-96: Balanced daily GPose preview.\n128-192: Ultra-smooth large bokeh for final screenshots (higher GPU cost).");
             bool jit = opt.UseJitter;
             if (ImGui.Checkbox("IGN Spiral Jitter", ref jit)) opt.UseJitter = jit;
             ImGui.SameLine();

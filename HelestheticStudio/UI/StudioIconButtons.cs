@@ -94,6 +94,75 @@ public static class StudioIconButtons
         return clicked;
     }
 
+    public static bool DrawStageToggleButton(string id, ToggleVisualState state, Vector2 size, string tooltip)
+    {
+        Vector2 origin = ImGui.GetCursorScreenPos();
+        Vector2 maxPos = origin + size;
+
+        bool clicked = ImGui.InvisibleButton(id, size);
+        bool hovered = ImGui.IsItemHovered();
+        bool held    = ImGui.IsItemActive();
+
+        var dl = ImGui.GetWindowDrawList();
+        DrawButtonFrame(dl, origin, maxPos, state, hovered, held,
+            activeBorder: new Vector4(0.26f, 0.86f, 1.00f, 0.95f),
+            activeFill:   new Vector4(0.09f, 0.21f, 0.26f, 1.00f));
+
+        Vector2 c = (origin + maxPos) * 0.5f;
+        float unit = MathF.Min(size.X, size.Y);
+        float s = unit * 0.30f;
+
+        uint stroke, softFill, accentCore;
+        if (state == ToggleVisualState.Active)
+        {
+            stroke     = U32(0.32f, 0.92f, 1.00f, 1.00f);
+            softFill   = U32(0.24f, 0.84f, 1.00f, 0.26f);
+            accentCore = U32(0.75f, 0.98f, 1.00f, 0.95f);
+            // Soft cyan stage glow
+            dl.AddCircleFilled(c, s * 1.15f, U32(0.22f, 0.84f, 1.00f, 0.14f), 20);
+        }
+        else if (state == ToggleVisualState.Standby)
+        {
+            stroke     = U32(1.00f, 0.78f, 0.32f, 0.86f);
+            softFill   = U32(1.00f, 0.78f, 0.32f, 0.16f);
+            accentCore = U32(1.00f, 0.84f, 0.45f, 0.80f);
+        }
+        else
+        {
+            float alpha = hovered ? 0.84f : 0.58f;
+            stroke     = U32(0.74f, 0.78f, 0.84f, alpha);
+            softFill   = U32(0.62f, 0.66f, 0.72f, alpha * 0.24f);
+            accentCore = U32(0.78f, 0.82f, 0.88f, alpha * 0.85f);
+        }
+
+        // Vector 3D Cyclorama Stage Floor + Curved Back Wall + Isometric Prop Diamond
+        Vector2 fl = c + new Vector2(-s * 1.05f,  s * 0.78f);
+        Vector2 fr = c + new Vector2( s * 1.05f,  s * 0.78f);
+        Vector2 bl = c + new Vector2(-s * 0.72f,  s * 0.10f);
+        Vector2 br = c + new Vector2( s * 0.72f,  s * 0.10f);
+        Vector2 tl = c + new Vector2(-s * 0.72f, -s * 0.82f);
+        Vector2 tr = c + new Vector2( s * 0.72f, -s * 0.82f);
+
+        dl.AddQuadFilled(bl, br, fr, fl, softFill);
+        dl.AddQuad(tl, tr, br, bl, stroke, 1.35f);
+        dl.AddLine(bl, fl, stroke, 1.35f);
+        dl.AddLine(br, fr, stroke, 1.35f);
+        dl.AddLine(fl, fr, stroke, 1.50f);
+
+        // Centered floating 3D isometric prop diamond
+        Vector2 dTop = c + new Vector2( 0f, -s * 0.50f);
+        Vector2 dRgt = c + new Vector2( s * 0.38f, -s * 0.22f);
+        Vector2 dBot = c + new Vector2( 0f,  s * 0.06f);
+        Vector2 dLft = c + new Vector2(-s * 0.38f, -s * 0.22f);
+        dl.AddQuadFilled(dTop, dRgt, dBot, dLft, softFill);
+        dl.AddQuad(dTop, dRgt, dBot, dLft, accentCore, 1.15f);
+
+        if (hovered && !string.IsNullOrEmpty(tooltip))
+            ImGui.SetTooltip(tooltip);
+
+        return clicked;
+    }
+
     public static bool DrawCameraDofButton(string id, ToggleVisualState state, Vector2 size, string tooltip)
     {
         Vector2 origin = ImGui.GetCursorScreenPos();
@@ -257,14 +326,15 @@ public static class StudioIconButtons
             "Presets & Starter Looks",
         ];
 
+        Vector4 colorAccent = new(0.28f, 0.92f, 0.62f, 1f); // Uniform Camera & Color Mint Green
         Vector4[] accents =
         [
-            new(1.00f, 0.82f, 0.30f, 1f), // 0 Camera ISP (Gold)
-            new(0.28f, 0.88f, 1.00f, 1f), // 1 Lens & DoF (Cyan)
-            new(1.00f, 0.72f, 0.34f, 1f), // 2 Tone & Finish (Warm Sun)
-            new(0.95f, 0.45f, 0.85f, 1f), // 3 Wheels & HSL (Chroma)
-            new(0.68f, 0.72f, 1.00f, 1f), // 4 Curves (Periwinkle)
-            new(0.32f, 0.92f, 0.62f, 1f), // 5 Presets (Mint)
+            colorAccent,
+            colorAccent,
+            colorAccent,
+            colorAccent,
+            colorAccent,
+            colorAccent,
         ];
 
         var dl = ImGui.GetWindowDrawList();
@@ -801,6 +871,39 @@ public static class StudioIconButtons
         return clicked;
     }
 
+    public static bool DrawToolPopoutButton(string id, bool isPoppedOut, Vector2 size, string tooltip)
+    {
+        var accent = isPoppedOut ? new Vector4(0.32f, 0.92f, 0.64f, 1f) : new Vector4(0.38f, 0.84f, 1.00f, 1f);
+        bool clicked = DrawToolButtonBase(id, size, isPoppedOut, true, false, accent, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+
+        // Outer window frame
+        Vector2 bMin = c + new Vector2(-5.8f, -4.8f);
+        Vector2 bMax = c + new Vector2( 4.6f,  5.2f);
+        dl.AddRect(bMin, bMax, col, 1.5f, ImDrawFlags.None, 1.35f);
+
+        if (!isPoppedOut)
+        {
+            // Pop-Out arrow (up-right)
+            Vector2 a0 = c + new Vector2(-0.8f,  0.8f);
+            Vector2 a1 = c + new Vector2( 6.0f, -6.0f);
+            dl.AddLine(a0, a1, col, 1.65f);
+            dl.AddLine(a1, a1 + new Vector2(-4.0f, 0.0f), col, 1.65f);
+            dl.AddLine(a1, a1 + new Vector2( 0.0f, 4.0f), col, 1.65f);
+        }
+        else
+        {
+            // Dock-Back arrow (down-left into window)
+            Vector2 a0 = c + new Vector2( 6.0f, -6.0f);
+            Vector2 a1 = c + new Vector2(-0.8f,  0.8f);
+            dl.AddLine(a0, a1, col, 1.65f);
+            dl.AddLine(a1, a1 + new Vector2( 4.0f,  0.0f), col, 1.65f);
+            dl.AddLine(a1, a1 + new Vector2( 0.0f, -4.0f), col, 1.65f);
+        }
+
+        return clicked;
+    }
+
     public static bool DrawToolVerticalPreviewButton(string id, bool active, Vector2 size, string tooltip, out bool rightClicked)
     {
         var accent = new Vector4(0.32f, 0.92f, 0.68f, 1f);
@@ -832,31 +935,52 @@ public static class StudioIconButtons
     // ========================================================================
     //  STUDIO v2.0 — PERSISTENT WORKSPACE SWITCHER (HUB | LIGHTING | COLOR | SETTINGS)
     // ========================================================================
-    public static int DrawWorkspaceSwitcher(int activeMode, bool lightingLive, bool colorLive)
+    public static int DrawWorkspaceSwitcher(int activeMode, bool lightingLive, bool colorLive, bool stageLive = false)
     {
         float availW = ImGui.GetContentRegionAvail().X;
-        const float gap = 5f;
+        const float gap = 4f;
         const float h = 28f;
-        float hubW = 64f;
-        float gearW = 34f;
-        float modW = MathF.Max(105f, MathF.Floor((availW - hubW - gearW - gap * 3f) * 0.5f));
+        float hubW = 32f;  // Icon-only Home button (symmetric with Settings Gear!)
+        float gearW = 32f;
+        float remW = MathF.Max(220f, availW - hubW - gearW - gap * 4f);
+
+        // Proportional width allocation based on actual text + icon + live dot widths
+        // so all 3 module tabs have balanced breathing room and never clip.
+        const string lightLabel = "Lighting & GI";
+        const string stageLabel = "Stage & 3D";
+        const string colorLabel = "Camera & Color";
+
+        float wLightRaw = ImGui.CalcTextSize(lightLabel).X + 34f + (lightingLive ? 9f : 0f);
+        float wStageRaw = ImGui.CalcTextSize(stageLabel).X + 34f + (stageLive    ? 9f : 0f);
+        float wColorRaw = ImGui.CalcTextSize(colorLabel).X + 34f + (colorLive    ? 9f : 0f);
+        float sumRaw = MathF.Max(1f, wLightRaw + wStageRaw + wColorRaw);
+
+        float wLight = MathF.Floor(remW * (wLightRaw / sumRaw));
+        float wStage = MathF.Floor(remW * (wStageRaw / sumRaw));
+        float wColor = MathF.Max(70f, remW - wLight - wStage);
 
         var dl = ImGui.GetWindowDrawList();
 
-        // 0: Hub
-        if (DrawSwitcherPill("##ws_hub", "Hub", new Vector2(hubW, h), activeMode == 0,
-            new Vector4(0.72f, 0.78f, 0.96f, 1f), false, 0, dl))
+        // 0: Hub (Icon-only Home button)
+        if (DrawSwitcherHomeButton("##ws_hub", new Vector2(hubW, h), activeMode == 0,
+            new Vector4(0.72f, 0.78f, 0.96f, 1f), dl))
             activeMode = 0;
 
         ImGui.SameLine(0, gap);
         // 1: Lighting & GI
-        if (DrawSwitcherPill("##ws_light", "Lighting & GI", new Vector2(modW, h), activeMode == 1,
+        if (DrawSwitcherPill("##ws_light", lightLabel, new Vector2(wLight, h), activeMode == 1,
             new Vector4(1.00f, 0.78f, 0.28f, 1f), lightingLive, 1, dl))
             activeMode = 1;
 
         ImGui.SameLine(0, gap);
+        // 4: Stage & 3D (Modular 3D Prop / Cyclorama / SDF Engine)
+        if (DrawSwitcherPill("##ws_stage", stageLabel, new Vector2(wStage, h), activeMode == 4,
+            new Vector4(0.24f, 0.84f, 1.00f, 1f), stageLive, 3, dl))
+            activeMode = 4;
+
+        ImGui.SameLine(0, gap);
         // 2: Camera & Color
-        if (DrawSwitcherPill("##ws_color", "Camera & Color", new Vector2(modW, h), activeMode == 2,
+        if (DrawSwitcherPill("##ws_color", colorLabel, new Vector2(wColor, h), activeMode == 2,
             new Vector4(0.28f, 0.92f, 0.62f, 1f), colorLive, 2, dl))
             activeMode = 2;
 
@@ -867,6 +991,46 @@ public static class StudioIconButtons
             activeMode = 3;
 
         return activeMode;
+    }
+
+    private static bool DrawSwitcherHomeButton(
+        string id, Vector2 size, bool active, Vector4 accent, ImDrawListPtr dl)
+    {
+        size = new Vector2(MathF.Max(28f, size.X), MathF.Max(22f, size.Y));
+        Vector2 origin = ImGui.GetCursorScreenPos();
+        Vector2 maxPos = origin + size;
+
+        bool clicked = ImGui.InvisibleButton(id, size);
+        bool hov = ImGui.IsItemHovered();
+        bool held = ImGui.IsItemActive();
+
+        StudioTheme.DrawGlassCardBackground(dl, origin, maxPos, accent, 6f, active, hov, held);
+
+        if (active)
+        {
+            dl.AddRectFilled(
+                new Vector2(origin.X + 3f, maxPos.Y - 3.4f),
+                new Vector2(maxPos.X - 3f, maxPos.Y),
+                ImGui.ColorConvertFloat4ToU32(new Vector4(accent.X, accent.Y, accent.Z, 0.28f)), 2f);
+            dl.AddRectFilled(
+                new Vector2(origin.X + 4f, maxPos.Y - 2.4f),
+                new Vector2(maxPos.X - 4f, maxPos.Y),
+                ImGui.ColorConvertFloat4ToU32(accent), 1.5f);
+        }
+
+        Vector4 fg = active ? accent : (hov ? new Vector4(0.92f, 0.94f, 0.98f, 1f) : new Vector4(0.72f, 0.75f, 0.82f, 0.94f));
+        uint uFg = ImGui.ColorConvertFloat4ToU32(fg);
+
+        Vector2 ic = new(origin.X + size.X * 0.5f, origin.Y + size.Y * 0.5f - (active ? 0.5f : 0f));
+        // Clean centered vector House icon
+        dl.AddLine(new Vector2(ic.X - 6.0f, ic.Y - 0.2f), new Vector2(ic.X, ic.Y - 5.8f), uFg, 1.6f);
+        dl.AddLine(new Vector2(ic.X, ic.Y - 5.8f), new Vector2(ic.X + 6.0f, ic.Y - 0.2f), uFg, 1.6f);
+        dl.AddRect(new Vector2(ic.X - 4.4f, ic.Y - 0.4f), new Vector2(ic.X + 4.4f, ic.Y + 5.2f), uFg, 1f, ImDrawFlags.None, 1.45f);
+
+        if (hov)
+            ImGui.SetTooltip("Studio Hub\nQuick Module Launcher, Full Scene Presets, User Guide & Patch Notes.");
+
+        return clicked;
     }
 
     private static bool DrawSwitcherGearButton(
@@ -943,43 +1107,64 @@ public static class StudioIconButtons
         uint uFg = ImGui.ColorConvertFloat4ToU32(fg);
 
         Vector2 textSize = ImGui.CalcTextSize(label);
-        float iconW = 14f;
-        float contentW = iconW + 6f + textSize.X + (liveDot ? 10f : 0f);
-        float startX = origin.X + MathF.Max(6f, (size.X - contentW) * 0.5f);
+        float iconW = 13f;
+        float iconGap = 5f;
+        float contentW = iconW + iconGap + textSize.X + (liveDot ? 9f : 0f);
+        float startX = origin.X + MathF.Max(5f, (size.X - contentW) * 0.5f);
         float cy = origin.Y + size.Y * 0.5f - (active ? 0.5f : 0f);
-        Vector2 ic = new(startX + 6.5f, cy);
+        Vector2 ic = new(startX + 6.0f, cy);
 
-        if (iconKind == 0) // House icon
+        dl.PushClipRect(origin + new Vector2(2f, 0f), maxPos - new Vector2(2f, 0f), true);
+
+        if (iconKind == 0) // House icon (Hub)
         {
-            dl.AddLine(new Vector2(ic.X - 5.5f, ic.Y - 0.5f), new Vector2(ic.X, ic.Y - 5.5f), uFg, 1.45f);
-            dl.AddLine(new Vector2(ic.X, ic.Y - 5.5f), new Vector2(ic.X + 5.5f, ic.Y - 0.5f), uFg, 1.45f);
-            dl.AddRect(new Vector2(ic.X - 4.0f, ic.Y - 0.5f), new Vector2(ic.X + 4.0f, ic.Y + 5.0f), uFg, 1f, ImDrawFlags.None, 1.3f);
+            dl.AddLine(new Vector2(ic.X - 5.2f, ic.Y - 0.5f), new Vector2(ic.X, ic.Y - 5.2f), uFg, 1.45f);
+            dl.AddLine(new Vector2(ic.X, ic.Y - 5.2f), new Vector2(ic.X + 5.2f, ic.Y - 0.5f), uFg, 1.45f);
+            dl.AddRect(new Vector2(ic.X - 3.8f, ic.Y - 0.5f), new Vector2(ic.X + 3.8f, ic.Y + 4.8f), uFg, 1f, ImDrawFlags.None, 1.3f);
         }
-        else if (iconKind == 1) // Sun / Light icon
+        else if (iconKind == 1) // Sun / Light icon (Lighting & GI)
         {
             dl.AddCircleFilled(ic, 2.8f, uFg, 12);
             for (int k = 0; k < 6; k++)
             {
                 float a = (k / 6f) * MathF.PI * 2f;
                 Vector2 dir = new(MathF.Cos(a), MathF.Sin(a));
-                dl.AddLine(ic + dir * 4.2f, ic + dir * 6.2f, uFg, 1.25f);
+                dl.AddLine(ic + dir * 4.2f, ic + dir * 6.0f, uFg, 1.25f);
             }
         }
-        else // Mini RGB triangle discs
+        else if (iconKind == 3) // Isometric 3D Stage Cube icon (Stage & 3D)
         {
-            dl.AddCircleFilled(ic + new Vector2(0f, -2.5f), 2.5f, active ? U32(1f, 0.30f, 0.34f, 0.92f) : uFg, 12);
-            dl.AddCircleFilled(ic + new Vector2(-2.4f, 2.0f), 2.5f, active ? U32(0.22f, 0.92f, 0.45f, 0.90f) : uFg, 12);
-            dl.AddCircleFilled(ic + new Vector2(2.4f, 2.0f), 2.5f, active ? U32(0.28f, 0.62f, 1f, 0.90f) : uFg, 12);
+            Vector2 top = ic + new Vector2(0f, -5.4f);
+            Vector2 rgt = ic + new Vector2(4.8f, -2.6f);
+            Vector2 lft = ic + new Vector2(-4.8f, -2.6f);
+            Vector2 mid = ic + new Vector2(0f, 0.2f);
+            Vector2 bR  = ic + new Vector2(4.8f, 2.8f);
+            Vector2 bL  = ic + new Vector2(-4.8f, 2.8f);
+            Vector2 bot = ic + new Vector2(0f, 5.4f);
+            dl.AddQuad(top, rgt, mid, lft, uFg, 1.25f);
+            dl.AddLine(lft, bL, uFg, 1.25f);
+            dl.AddLine(rgt, bR, uFg, 1.25f);
+            dl.AddLine(mid, bot, uFg, 1.25f);
+            dl.AddLine(bL, bot, uFg, 1.25f);
+            dl.AddLine(bR, bot, uFg, 1.25f);
+        }
+        else // Mini RGB triangle discs (Camera & Color)
+        {
+            dl.AddCircleFilled(ic + new Vector2(0f, -2.5f), 2.4f, active ? U32(1f, 0.30f, 0.34f, 0.92f) : uFg, 12);
+            dl.AddCircleFilled(ic + new Vector2(-2.3f, 2.0f), 2.4f, active ? U32(0.22f, 0.92f, 0.45f, 0.90f) : uFg, 12);
+            dl.AddCircleFilled(ic + new Vector2(2.3f, 2.0f), 2.4f, active ? U32(0.28f, 0.62f, 1f, 0.90f) : uFg, 12);
         }
 
-        dl.AddText(new Vector2(startX + iconW + 5f, cy - textSize.Y * 0.5f), uFg, label);
+        dl.AddText(new Vector2(startX + iconW + iconGap, cy - textSize.Y * 0.5f), uFg, label);
 
         if (liveDot)
         {
-            Vector2 dot = new(startX + iconW + 5f + textSize.X + 6f, cy);
-            dl.AddCircleFilled(dot, 3.6f, U32(0.25f, 0.95f, 0.55f, 0.28f), 12);
-            dl.AddCircleFilled(dot, 2.2f, U32(0.25f, 0.95f, 0.55f, 1.00f), 12);
+            Vector2 dot = new(startX + iconW + iconGap + textSize.X + 5.5f, cy);
+            dl.AddCircleFilled(dot, 3.4f, U32(0.25f, 0.95f, 0.55f, 0.28f), 12);
+            dl.AddCircleFilled(dot, 2.1f, U32(0.25f, 0.95f, 0.55f, 1.00f), 12);
         }
+
+        dl.PopClipRect();
 
         return clicked;
     }
@@ -990,7 +1175,7 @@ public static class StudioIconButtons
     public static bool DrawHubModuleCard(
         string id,
         Vector2 size,
-        int emblemKind, // 0 = Lighting & GI, 1 = Camera & Color
+        int emblemKind, // 0 = Lighting & GI, 1 = Camera & Color, 2 = Stage & 3D
         string title,
         string subtitle,
         string line1,
@@ -998,7 +1183,7 @@ public static class StudioIconButtons
         bool anyLive,
         Vector4 accent)
     {
-        size = new Vector2(MathF.Max(160f, size.X), MathF.Max(170f, size.Y));
+        size = new Vector2(MathF.Max(135f, size.X), MathF.Max(148f, size.Y));
         Vector2 origin = ImGui.GetCursorScreenPos();
         Vector2 maxPos = origin + size;
 
@@ -1045,7 +1230,7 @@ public static class StudioIconButtons
                 dl.AddLine(ec + dir * 18f, ec + dir * 23f, gold, 1.6f);
             }
         }
-        else // RGB Prism Discs + Camera Aperture Ring
+        else if (emblemKind == 1) // RGB Prism Discs + Camera Aperture Ring
         {
             float spread = 7.5f, cr = 8.5f;
             Vector2 pR = ec + new Vector2(0f, -spread * 0.95f);
@@ -1059,6 +1244,31 @@ public static class StudioIconButtons
             dl.AddCircle(pB, cr, U32(0.68f, 0.85f, 1.00f, 0.95f), 24, 1.3f);
             dl.AddCircleFilled(ec + new Vector2(0f, 1.2f), 3.2f, U32(1f, 1f, 1f, 0.72f), 16);
         }
+        else // emblemKind == 2: 3D Virtual Stage / Cyclorama Cove + 3D Prop Cube
+        {
+            uint cyan     = U32(0.28f, 0.88f, 1.00f, hov ? 1.00f : 0.92f);
+            uint cyanSoft = U32(0.28f, 0.88f, 1.00f, 0.22f);
+            // Cyclorama perspective stage floor & curved back wall silhouette
+            Vector2 fl = ec + new Vector2(-18f,  12f);
+            Vector2 fr = ec + new Vector2( 18f,  12f);
+            Vector2 bl = ec + new Vector2(-12f,   1f);
+            Vector2 br = ec + new Vector2( 12f,   1f);
+            Vector2 tl = ec + new Vector2(-12f, -15f);
+            Vector2 tr = ec + new Vector2( 12f, -15f);
+            dl.AddQuadFilled(bl, br, fr, fl, cyanSoft);
+            dl.AddQuad(tl, tr, br, bl, cyan, 1.6f);
+            dl.AddLine(bl, fl, cyan, 1.6f);
+            dl.AddLine(br, fr, cyan, 1.6f);
+            dl.AddLine(fl, fr, cyan, 1.8f);
+            // Center 3D isometric prop diamond hovering on stage
+            Vector2 top = ec + new Vector2( 0f, -9f);
+            Vector2 rgt = ec + new Vector2( 7f, -4f);
+            Vector2 bot = ec + new Vector2( 0f,  1f);
+            Vector2 lft = ec + new Vector2(-7f, -4f);
+            dl.AddQuadFilled(top, rgt, bot, lft, U32(0.65f, 0.95f, 1.00f, 0.35f));
+            dl.AddQuad(top, rgt, bot, lft, U32(0.85f, 0.98f, 1.00f, 0.98f), 1.4f);
+            dl.AddLine(bot, ec + new Vector2(0f, 7f), U32(0.85f, 0.98f, 1.00f, 0.80f), 1.3f);
+        }
 
         // Centered typography
         uint titleCol = ImGui.ColorConvertFloat4ToU32(hov ? accent : new Vector4(0.95f, 0.96f, 0.99f, 1f));
@@ -1071,10 +1281,13 @@ public static class StudioIconButtons
             dl.AddText(new Vector2(origin.X + MathF.Max(8f, (size.X - tw) * 0.5f), y), col, text);
         }
 
-        DrawCenteredText(origin.Y + 86f, titleCol, title);
-        DrawCenteredText(origin.Y + 106f, subCol, subtitle);
-        DrawCenteredText(origin.Y + 128f, dimCol, line1);
-        DrawCenteredText(origin.Y + 144f, dimCol, line2);
+        bool hasDetails = !string.IsNullOrEmpty(line1) || !string.IsNullOrEmpty(line2);
+        DrawCenteredText(origin.Y + (hasDetails ? 86f : 88f), titleCol, title);
+        DrawCenteredText(origin.Y + (hasDetails ? 106f : 109f), subCol, subtitle);
+        if (!string.IsNullOrEmpty(line1))
+            DrawCenteredText(origin.Y + 128f, dimCol, line1);
+        if (!string.IsNullOrEmpty(line2))
+            DrawCenteredText(origin.Y + 144f, dimCol, line2);
 
         // Footer CTA pill
         string cta = hov ? "Open Workspace  ->" : "Click to Open";
@@ -1272,14 +1485,15 @@ public static class StudioIconButtons
             "Lighting, SSGI & GodRays Presets",
         ];
 
+        Vector4 lightAccent = new(1.00f, 0.78f, 0.28f, 1f); // Uniform Lighting & GI Amber Gold
         Vector4[] accents =
         [
-            new(1.00f, 0.80f, 0.28f, 1f), // 0 Studio Lights (Gold)
-            new(0.98f, 0.58f, 0.45f, 1f), // 1 Darkroom & Material (Warm Skin)
-            new(0.68f, 0.72f, 1.00f, 1f), // 2 Contact Shadows (Periwinkle)
-            new(0.30f, 0.94f, 0.62f, 1f), // 3 SSGI & AO (Mint Green)
-            new(1.00f, 0.84f, 0.42f, 1f), // 4 GodRays (Warm Sunbeam)
-            new(0.32f, 0.86f, 0.98f, 1f), // 5 Presets (Cyan)
+            lightAccent,
+            lightAccent,
+            lightAccent,
+            lightAccent,
+            lightAccent,
+            lightAccent,
         ];
 
         var dl = ImGui.GetWindowDrawList();
@@ -1613,6 +1827,28 @@ public static class StudioIconButtons
         return clicked;
     }
 
+    public static bool DrawSpawnSpiralLightButton(string id, bool enabled, Vector2 size, string tooltip)
+    {
+        bool clicked = DrawToolButtonBase(id, size, false, enabled, false, new(0.82f, 0.48f, 1.00f, 1f), tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+        // Compact 3D helix wave silhouette
+        const int segs = 14;
+        Vector2 prev = Vector2.Zero;
+        for (int i = 0; i <= segs; i++)
+        {
+            float t = i / (float)segs;
+            float ang = t * MathF.PI * 4.5f;
+            float px = c.X - 1.5f + MathF.Sin(ang) * 4.2f;
+            float py = c.Y + 6.2f - t * 12.4f;
+            var cur = new Vector2(px, py);
+            if (i > 0)
+                dl.AddLine(prev, cur, col, 1.45f);
+            prev = cur;
+        }
+        DrawMiniPlus(dl, c + new Vector2(7.0f, -5.5f), col);
+        return clicked;
+    }
+
     // 3D Gizmo Operation Button: 0 = Move (Translate), 1 = Rotate, 2 = Scale
     public static bool DrawGizmoOpButton(string id, int opKind, bool active, Vector2 size, string tooltip)
     {
@@ -1696,6 +1932,39 @@ public static class StudioIconButtons
             dl.AddCircleFilled(p1, 2.2f, col, 10);
             dl.AddCircleFilled(p2, 2.0f, col, 10);
         }
+        return clicked;
+    }
+
+    // 3D Gizmo Orientation Toggle: World (Globe) vs Local (Tilted Local Axes)
+    public static bool DrawGizmoSpaceButton(string id, bool isLocal, Vector2 size, string tooltip)
+    {
+        Vector4 accent = isLocal ? new(1.00f, 0.78f, 0.28f, 1f) : new(0.32f, 0.88f, 1.00f, 1f);
+        bool clicked = DrawToolButtonBase(id, size, isLocal, true, false, accent, tooltip, out var c, out uint col, out _);
+        var dl = ImGui.GetWindowDrawList();
+
+        string lbl = isLocal ? "Local" : "World";
+        Vector2 ts = ImGui.CalcTextSize(lbl);
+        float totalW = 13f + 4f + ts.X;
+        float startX = c.X - totalW * 0.5f;
+        Vector2 ic = new(startX + 6.0f, c.Y);
+
+        if (!isLocal) // World Globe icon
+        {
+            dl.AddCircle(ic, 5.2f, col, 16, 1.25f);
+            dl.AddLine(ic - new Vector2(5.2f, 0f), ic + new Vector2(5.2f, 0f), col, 1.0f);
+            dl.AddLine(ic - new Vector2(0f, 5.2f), ic + new Vector2(0f, 5.2f), col, 1.0f);
+            dl.AddCircle(ic, 2.7f, col, 12, 0.95f);
+        }
+        else // Local Tilted 3D Axes icon
+        {
+            Vector2 o = ic + new Vector2(-2.2f, 2.2f);
+            dl.AddLine(o, o + new Vector2(6.5f, -1.6f), col, 1.4f);  // Local X
+            dl.AddLine(o, o + new Vector2(-1.4f, -6.5f), col, 1.4f); // Local Y
+            dl.AddLine(o, o + new Vector2(4.2f, 3.6f), col, 1.25f);  // Local Z
+            dl.AddCircleFilled(o, 1.8f, col, 10);
+        }
+
+        dl.AddText(new Vector2(startX + 16f, c.Y - ts.Y * 0.5f), col, lbl);
         return clicked;
     }
 
@@ -1961,11 +2230,12 @@ public static class StudioIconButtons
     public static int DrawHubSubTabs(int activeSubTab)
     {
         string[] labels = ["Full Scene Presets", "User Guide", "Patch Notes"];
+        Vector4 hubAccent = new(0.72f, 0.78f, 0.96f, 1f); // Uniform Studio Hub Lavender
         Vector4[] accents =
         [
-            new(0.32f, 0.92f, 0.62f, 1f), // Mint
-            new(0.32f, 0.84f, 1.00f, 1f), // Cyan
-            new(1.00f, 0.78f, 0.30f, 1f), // Gold
+            hubAccent,
+            hubAccent,
+            hubAccent,
         ];
 
         float availW = ImGui.GetContentRegionAvail().X;
