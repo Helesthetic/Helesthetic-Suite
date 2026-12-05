@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_OpticsDOF.fx  (v1.0.1)
-//  @version 1.0.1
+//  Helesthetic_OpticsDOF.fx  (v1.1.0)
+//  @version 1.1.0
 //  Pure Plugin-Driven Physically-Based Camera Optics & Depth of Field Renderer
 //  for FFXIV — 100% Controlled by HelestheticColor Dalamud Plugin (/hcolor)
 //  via HelestheticStudioBridge.addon64 v1.4.0+ (Channel 3: HelestheticOpticsIPC_v1)
@@ -132,6 +132,19 @@ namespace HelestheticOpticsDOF
         MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
     };
 
+    // Engine v2.0 Phase 1: Full-Res Linear RGBA32F Optical Stack Accumulator (0% cost when idle)
+    texture StackAccumTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA32F; };
+    sampler sStackAccum   { Texture = StackAccumTex; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+
+    texture StackPrevTex  { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA32F; };
+    sampler sStackPrev    { Texture = StackPrevTex; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+
+    texture StackEpochPrevTex { Width = 1; Height = 1; Format = R32F; };
+    sampler sStackEpochPrev   { Texture = StackEpochPrevTex; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
+
+    uint GetStackMode()  { return uint(HDB_BokehInt.w) & 3u; }
+    uint GetStackEpoch() { return (uint(HDB_BokehInt.w) >> 4u) & 16777215u; }
+
     static const float3 LUMA_W      = float3(0.2126, 0.7152, 0.0722);
     static const float  TWO_PI      = 6.28318531;
     static const float  GOLDEN_ANG  = 2.39996323;
@@ -253,7 +266,7 @@ namespace HelestheticOpticsDOF
     // ========================================================================
     float4 PS_CoC(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HDB_Active != 1)
+        if (HDB_Active != 1 || GetStackMode() != 0u)
             discard;
 
         float focalLength = clamp(HDB_Lens0.x, 12.0, 300.0);
@@ -281,7 +294,7 @@ namespace HelestheticOpticsDOF
     // ========================================================================
     float4 PS_Prefilter(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HDB_Active != 1)
+        if (HDB_Active != 1 || GetStackMode() != 0u)
             discard;
 
         float2 ht = ReShade::PixelSize * 0.5;
@@ -320,7 +333,7 @@ namespace HelestheticOpticsDOF
     // ========================================================================
     float4 PS_DilateFgH(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HDB_Active != 1)
+        if (HDB_Active != 1 || GetStackMode() != 0u)
             discard;
 
         float maxBlur = clamp(HDB_Lens1.y, 4.0, 80.0);
@@ -339,7 +352,7 @@ namespace HelestheticOpticsDOF
 
     float4 PS_DilateFgV(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HDB_Active != 1)
+        if (HDB_Active != 1 || GetStackMode() != 0u)
             discard;
 
         float maxBlur = clamp(HDB_Lens1.y, 4.0, 80.0);
@@ -361,7 +374,7 @@ namespace HelestheticOpticsDOF
     // ========================================================================
     float4 PS_BokehGather(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HDB_Active != 1)
+        if (HDB_Active != 1 || GetStackMode() != 0u)
             discard;
 
         float4 center    = tex2Dlod(sHalfColor, float4(uv, 0, 0));
@@ -488,7 +501,7 @@ namespace HelestheticOpticsDOF
     // ========================================================================
     float4 PS_PostFilter(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HDB_Active != 1)
+        if (HDB_Active != 1 || GetStackMode() != 0u)
             discard;
 
         float4 center = tex2Dlod(sHalfBokeh, float4(uv, 0, 0));
@@ -572,6 +585,41 @@ namespace HelestheticOpticsDOF
         return (b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11) / wSum;
     }
 
+    // Engine v2.0 Phase 1: Linear RGBA32F Multi-Frame Optical Stack Passes
+    float4 PS_StackAccum(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        uint sm = GetStackMode();
+        if (HDB_Active != 1 || sm == 0u)
+            discard;
+
+        if (sm == 2u) // Hold finalized optical stack cleanly on screen
+            return tex2Dlod(sStackPrev, float4(uv, 0, 0));
+
+        float3 frameLin  = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb);
+        float  prevEpoch = tex2Dlod(sStackEpochPrev, float4(0.5, 0.5, 0, 0)).x;
+        float  curEpoch  = float(GetStackEpoch());
+        if (abs(prevEpoch - curEpoch) > 0.5)
+            return float4(frameLin, 1.0);
+
+        float4 prev = tex2Dlod(sStackPrev, float4(uv, 0, 0));
+        return float4(prev.rgb + frameLin, prev.a + 1.0);
+    }
+
+    float4 PS_StackCopy(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        if (HDB_Active != 1 || GetStackMode() == 0u)
+            discard;
+        return tex2Dlod(sStackAccum, float4(uv, 0, 0));
+    }
+
+    float4 PS_StackEpochCopy(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+    {
+        uint sm = GetStackMode();
+        if (HDB_Active != 1 || sm == 0u)
+            return float4(0.0, 0.0, 0.0, 1.0);
+        return float4(float(GetStackEpoch()), 0.0, 0.0, 1.0);
+    }
+
     float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
         float3 sharpSRGB = tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb;
@@ -579,6 +627,16 @@ namespace HelestheticOpticsDOF
         // Zero-cost passthrough outside GPose or when DoF is disabled in /hcolor
         if (HDB_Active != 1)
             return float4(sharpSRGB, 1.0);
+
+        // Engine v2.0 Phase 1: True physical optical bokeh output during Accumulate / Hold
+        uint sm = GetStackMode();
+        if (sm == 1u || sm == 2u)
+        {
+            float4 acc = tex2Dlod(sStackAccum, float4(uv, 0, 0));
+            if (acc.a >= 0.5)
+                return float4(LinearToSRGB(acc.rgb / acc.a), 1.0);
+            return float4(sharpSRGB, 1.0);
+        }
 
         float fullCoC = tex2Dlod(sFullCoC, float4(uv, 0, 0)).x;
         float cR      = abs(fullCoC);
@@ -645,8 +703,8 @@ namespace HelestheticOpticsDOF
 //  TECHNIQUE
 // ============================================================================
 technique Helesthetic_OpticsDOF <
-    ui_label = "Helesthetic Optics DOF v1.0.1 (Plugin-Driven)";
-    ui_tooltip = "100% Plugin-Driven Camera Optics Depth of Field controlled via /hcolor (HelestheticColor + HelestheticStudioBridge v1.4.0+). Features Camera Sensor Sync, Live FOV Focal Length, 3D Target Eye-AF, and zero-cost passthrough outside GPose.";
+    ui_label = "Helesthetic Optics DOF v1.1.0 (Plugin-Driven + Optical Stack)";
+    ui_tooltip = "100% Plugin-Driven Camera Optics Depth of Field & GPose Stacked Optical Bokeh controlled via /hcolor (HelestheticStudioBridge v1.6.5+). Features Camera Sensor Sync, Live FOV Focal Length, 3D Target Eye-AF, and zero-cost passthrough outside GPose.";
 >
 {
     pass Focus
@@ -696,6 +754,24 @@ technique Helesthetic_OpticsDOF <
         VertexShader = PostProcessVS;
         PixelShader  = HelestheticOpticsDOF::PS_PostFilter;
         RenderTarget = HelestheticOpticsDOF::HalfSmoothTex;
+    }
+    pass StackAccum
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_StackAccum;
+        RenderTarget = HelestheticOpticsDOF::StackAccumTex;
+    }
+    pass StackCopy
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_StackCopy;
+        RenderTarget = HelestheticOpticsDOF::StackPrevTex;
+    }
+    pass StackEpochCopy
+    {
+        VertexShader = PostProcessVS;
+        PixelShader  = HelestheticOpticsDOF::PS_StackEpochCopy;
+        RenderTarget = HelestheticOpticsDOF::StackEpochPrevTex;
     }
     pass Composite
     {

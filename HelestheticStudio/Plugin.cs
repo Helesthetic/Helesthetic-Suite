@@ -1,9 +1,11 @@
 using System.Diagnostics;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game;
 using Dalamud.Game.Command;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using HelestheticStudio.Optics;
 using HelestheticStudio.UI;
 
 namespace HelestheticStudio;
@@ -40,6 +42,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly VerticalPreviewBridgeIpc? _vertPrevIpc;
     private readonly StageBridgeIpc? _stageIpc;
     private readonly EngineV2BridgeIpc? _engineV2Ipc;
+    private readonly StackedDofController? _stackedDof;
     private readonly IesProfileManager? _iesManager;
     private readonly EmbeddedBridgeLoader? _bridgeLoader;
     private readonly ShaderInstaller? _shaderInstaller;
@@ -123,6 +126,8 @@ public sealed class Plugin : IDalamudPlugin
         IClientState clientState,
         IChatGui chatGui,
         IKeyState keyState,
+        ISigScanner sigScanner,
+        IGameInteropProvider gameInterop,
         IPluginLog pluginLog)
     {
         _pluginInterface = pluginInterface;
@@ -155,6 +160,7 @@ public sealed class Plugin : IDalamudPlugin
             _vertPrevIpc = new VerticalPreviewBridgeIpc();
             _stageIpc = new StageBridgeIpc();
             _engineV2Ipc = new EngineV2BridgeIpc(_configRoot);
+            _stackedDof = new StackedDofController(sigScanner, gameInterop, pluginLog);
             _iesManager = new IesProfileManager(Path.Combine(_configRoot, "IESProfiles"));
 
             // Auto-load bundled ReShade bridge from plugin folder (shadow-copied to pluginConfigs\...\bridge_cache\)
@@ -169,7 +175,7 @@ public sealed class Plugin : IDalamudPlugin
 
             _lightingView = new LightingView(_studioState, _ssgiState, _godRaysState, _cam, _clientState, _targetManager, _objectTable, _lightPresetDir, _iesManager, keyState);
             _stageView    = new StageView(_stageState, _studioState, _cam, _clientState, _targetManager, _objectTable, keyState, _stageIpc?.TextBaker);
-            _colorView    = new ColorView(_colorState, _cameraCatalog, _cam, _clientState, _colorPresetDir);
+            _colorView    = new ColorView(_colorState, _cameraCatalog, _cam, _clientState, _colorPresetDir, _stackedDof);
 
             ApplyConfigOnStartup();
             RegisterCommands();
@@ -395,6 +401,7 @@ public sealed class Plugin : IDalamudPlugin
 
         SafeDispose(_bridgeLoader);
         SafeDispose(_iesManager);
+        SafeDispose(_stackedDof);
         SafeDispose(_engineV2Ipc);
         SafeDispose(_stageIpc);
         SafeDispose(_vertPrevIpc);
@@ -534,7 +541,9 @@ public sealed class Plugin : IDalamudPlugin
             ? _cam.TrackedScreenUV
             : new Vector2(opt.FocusPointX, opt.FocusPointY);
 
-        _opticsIpc.Publish(opt, dofActive, _lastEffectiveFocalMm, _lastEffectiveFocusUV, _colorState.DoFDebugMode, _opticsEnableReqSeq);
+        uint stackMode = _stackedDof?.Update(inGpose, dofActive, opt, _lastEffectiveFocalMm, _cam) ?? 0u;
+        uint stackEpoch = _stackedDof?.Epoch ?? 0u;
+        _opticsIpc.Publish(opt, dofActive, _lastEffectiveFocalMm, _lastEffectiveFocusUV, _colorState.DoFDebugMode, _opticsEnableReqSeq, stackMode, stackEpoch);
 
         // --- Channel 4: SSGI Studio (Live-FOV & Motion-Aware GI + AO) ---
         float liveFov = _cam.HasCamera ? _cam.FovDeg : _ssgiState.Settings.ManualFovDeg;

@@ -82,7 +82,9 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         float effectiveFocalMm,
         Vector2 effectiveFocusUV,
         int debugMode,
-        uint requestEnableSeq)
+        uint requestEnableSeq,
+        uint stackMode = 0u,
+        uint stackEpoch = 0u)
     {
         if (_view == null) return;
         uint oddSeq = _sequence + 1u;
@@ -97,6 +99,7 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         data.RequestEnableSeq = requestEnableSeq;
 
         bool useAutoFocus = opt.FocusMode != 2;
+        int packedStack = unchecked((int)((stackMode & 3u) | ((stackEpoch & 0xFFFFFFu) << 4)));
 
         Set4F(data.Lens0, effectiveFocalMm, opt.FNumber, opt.SensorWidth, opt.FarMeters);
         Set4F(data.Lens1, opt.BlurScale, opt.MaxBlur, opt.ManualFocusMeters, opt.FocusSpeed);
@@ -104,7 +107,7 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         Set4I(data.FocusInt, useAutoFocus ? 1 : 0, opt.AutoFocusMetering, debugMode, opt.Samples);
         Set4F(data.Bokeh0, opt.BladeRotation, opt.BladeCurvature, opt.AnamorphicRatio, opt.HighlightBoost);
         Set4F(data.Bokeh1, opt.HighlightThreshold, opt.EdgeBright, opt.CatEye, opt.ChromaticAberration);
-        Set4I(data.BokehInt, opt.Blades, opt.UseJitter ? 1 : 0, opt.EnablePostFilter ? 1 : 0, 0);
+        Set4I(data.BokehInt, opt.Blades, opt.UseJitter ? 1 : 0, opt.EnablePostFilter ? 1 : 0, packedStack);
 
         try
         {

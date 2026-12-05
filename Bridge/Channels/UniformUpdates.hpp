@@ -779,7 +779,7 @@ static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
         SafeFloat(snap.focus0[0], 0.0f, 1.0f, 0.5f),
         SafeFloat(snap.focus0[1], 0.0f, 1.0f, 0.45f),
         SafeFloat(snap.focus0[2], 0.001f, 0.25f, 0.01f),
-        0.0f);
+        SafeFloat(snap.focus0[3], 0.0f, 1.0f, 0.0f));
     SetInt4  (runtime, g_ou.focusInt,
         SafeInt(snap.focusInt[0], 0, 1),
         SafeInt(snap.focusInt[1], 0, 2),
@@ -799,7 +799,7 @@ static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
         SafeInt(snap.bokehInt[0], 0, 12),
         SafeInt(snap.bokehInt[1], 0, 1),
         SafeInt(snap.bokehInt[2], 0, 1),
-        0);
+        snap.bokehInt[3]);
 }
 
 // ============================================================================

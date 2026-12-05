@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin.Services;
+using HelestheticStudio.Optics;
 using HelestheticStudio.UI;
 using Newtonsoft.Json;
 
@@ -15,6 +16,7 @@ public sealed class ColorView
     private readonly IClientState _clientState;
     private readonly CurveEditorWidget _curveEditor = new();
     private readonly string _presetDir;
+    private readonly StackedDofController? _stackedDof;
 
     private int _activeTab = 0; // 0=Camera, 1=Lens/DoF, 2=Tone, 3=Wheels/HSL, 4=Curves, 5=Presets
     private int _activeCurveChannel = 0;
@@ -77,13 +79,15 @@ public sealed class ColorView
         CameraCatalog cameraCatalog,
         SharedCameraTracker cam,
         IClientState clientState,
-        string presetDir)
+        string presetDir,
+        StackedDofController? stackedDof = null)
     {
         _state = state;
         _cameraCatalog = cameraCatalog;
         _cam = cam;
         _clientState = clientState;
         _presetDir = presetDir;
+        _stackedDof = stackedDof;
         RefreshPresetList();
     }
 
@@ -459,6 +463,60 @@ public sealed class ColorView
 
         ImGui.Separator();
         ImGui.PushItemWidth(Math.Max(180f, ImGui.GetContentRegionAvail().X * 0.56f));
+
+        if (_stackedDof != null && ImGui.CollapsingHeader("GPose Optical Stack (True Physical Bokeh — 0% Hair Halo)", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            bool inGpose = _clientState.IsGPosing;
+            bool isBusy = _stackedDof.Phase != OpticalStackPhase.Idle;
+
+            int fIdx = _stackedDof.SelectedFramesIndex;
+            if (isBusy) ImGui.BeginDisabled();
+            if (ImGui.Combo("Stack Samples", ref fIdx, "32 Frames (Fast)\064 Frames (Balanced)\0128 Frames (Ultra Smooth)\0256 Frames (Cinema Still)\0"))
+                _stackedDof.SelectedFramesIndex = Math.Clamp(fIdx, 0, StackedDofController.FrameCountPresets.Length - 1);
+            if (isBusy) ImGui.EndDisabled();
+
+            if (!isBusy)
+            {
+                bool canStart = inGpose && _state.DoFEnabled;
+                if (!canStart) ImGui.BeginDisabled();
+                ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.52f, 0.42f, 0.92f));
+                ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.22f, 0.66f, 0.54f, 1.00f));
+                if (ImGui.Button("Capture Optical Stack (Freeze Pose First)"))
+                    _stackedDof.RequestCapture();
+                ImGui.PopStyleColor(2);
+                if (!canStart) ImGui.EndDisabled();
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                    ImGui.SetTooltip("Steps the GPose camera microscopically across your physical lens aperture and accumulates frames in linear RGBA32F.\nProduces 100% real optical bokeh with ZERO hair/transparency haloing.\nRequires: GPose active, Lens DoF ON, and pose/motion frozen.");
+            }
+            else
+            {
+                ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.66f, 0.22f, 0.22f, 0.95f));
+                ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.80f, 0.28f, 0.28f, 1.00f));
+                if (ImGui.Button(_stackedDof.Phase == OpticalStackPhase.Hold ? "Clear Held Stack (Resume Live)" : "Cancel Optical Stack"))
+                    _stackedDof.StopAndClear("Cleared.");
+                ImGui.PopStyleColor(2);
+            }
+
+            if (_stackedDof.Phase is OpticalStackPhase.WarmUp or OpticalStackPhase.Run or OpticalStackPhase.Tail)
+            {
+                ImGui.ProgressBar(_stackedDof.Progress01, new Vector2(-1f, 0f),
+                    $"{_stackedDof.CapturedFrames} / {_stackedDof.TargetFrames} frames");
+            }
+
+            if (!string.IsNullOrEmpty(_stackedDof.StatusMessage))
+            {
+                Vector4 msgCol = _stackedDof.Phase == OpticalStackPhase.Hold
+                    ? new Vector4(0.32f, 0.96f, 0.62f, 1f)
+                    : (_stackedDof.Phase == OpticalStackPhase.Idle
+                        ? new Vector4(1.00f, 0.78f, 0.30f, 1f)
+                        : new Vector4(0.45f, 0.88f, 1.00f, 1f));
+                ImGui.PushStyleColor(ImGuiCol.Text, msgCol);
+                ImGui.TextWrapped(_stackedDof.StatusMessage);
+                ImGui.PopStyleColor();
+            }
+
+            ImGui.TextDisabled($"Camera Hook: {_stackedDof.HookStatus}");
+        }
 
         if (ImGui.CollapsingHeader("Focus & 3D Target Eye-AF", ImGuiTreeNodeFlags.DefaultOpen))
         {
