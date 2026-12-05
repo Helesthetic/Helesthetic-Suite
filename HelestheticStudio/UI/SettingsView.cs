@@ -61,7 +61,8 @@ public sealed class SettingsView
         string configRoot,
         string scenePresetDir,
         string lightPresetDir,
-        string colorPresetDir)
+        string colorPresetDir,
+        EngineV2BridgeIpc? engineV2Ipc = null)
     {
         if (!_shaderTargetInit)
         {
@@ -659,6 +660,78 @@ public sealed class SettingsView
             {
                 enableAllShaders();
                 _toast = "Sent 1-Click Enable signal to all 5 Bridge channels.";
+            }
+
+            if (engineV2Ipc != null)
+            {
+                ImGui.Spacing();
+                ImGui.Separator();
+                ImGui.Spacing();
+                ImGui.TextColored(hdrCyan, "Engine v2.0 (Native Pre-UI & Diagnostics):");
+
+                bool preUi = cfg.EnableNativePreUi;
+                if (ImGui.Checkbox("Enable Native Pre-UI Rendering (No FFKeepUI / REST Needed)", ref preUi))
+                {
+                    cfg.EnableNativePreUi = preUi;
+                    dirty = true;
+                    _toast = preUi
+                        ? "Native Pre-UI enabled — disable FFKeepUI/FFRestoreUI in ReShade for clean UI."
+                        : "Native Pre-UI disabled — returned to standard v1.x Present mode.";
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Executes all ReShade effects cleanly BEFORE FFXIV draws nameplates and 2D HUD.\nEliminates the need for FFKeepUI / FFRestoreUI or REST, with automatic safe fallback on title/loading screens.");
+
+                ImGui.Bullet();
+                ImGui.TextUnformatted("Ch 8 EngineV2:");
+                ImGui.SameLine(0, 5);
+                if (engineV2Ipc.IsBridgeAlive)
+                {
+                    ImGui.TextColored(colGreen, $"READY ({engineV2Ipc.SwapchainWidth}x{engineV2Ipc.SwapchainHeight} {EngineV2BridgeIpc.FormatDxgiName(engineV2Ipc.SwapchainFormat)})");
+                }
+                else
+                {
+                    ImGui.TextColored(colAmber, "Waiting for Bridge v1.6.1+ (Restart FFXIV after update)");
+                }
+
+                ImGui.Bullet();
+                ImGui.TextUnformatted("Pre-UI Engine:");
+                ImGui.SameLine(0, 5);
+                Vector4 preUiCol = engineV2Ipc.PreUiState switch
+                {
+                    EngineV2FeatureState.Active               => colGreen,
+                    EngineV2FeatureState.ActiveKeepUiConflict => colAmber,
+                    EngineV2FeatureState.FallbackV1           => colRed,
+                    _                                         => new Vector4(0.75f, 0.80f, 0.88f, 1f),
+                };
+                ImGui.TextColored(preUiCol, EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.PreUiState));
+
+                if (engineV2Ipc.PreUiState == EngineV2FeatureState.ActiveKeepUiConflict)
+                {
+                    ImGui.PushStyleColor(ImGuiCol.Text, colAmber);
+                    ImGui.TextWrapped("Tip: Native Pre-UI is active! Turn off FFKeepUI & FFRestoreUI in ReShade's Home tab so they don't copy/overwrite your UI unnecessarily.");
+                    ImGui.PopStyleColor();
+                }
+
+                ImGui.BulletText($"Upcoming: G-Buffer [{EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.GBufferState)}] | Pre-Tonemap [{EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.PreTonemapState)}]");
+
+                bool canCapture = engineV2Ipc.IsBridgeAlive && !engineV2Ipc.IsCapturePending;
+                if (!canCapture) ImGui.BeginDisabled();
+                if (ImGui.Button(engineV2Ipc.IsCapturePending ? "Capturing Next Frame..." : "Capture 1-Frame FFXIV Render Pass Map"))
+                {
+                    _toast = engineV2Ipc.RequestFramePassCapture();
+                }
+                if (!canCapture) ImGui.EndDisabled();
+
+                ImGui.SameLine(0, 6);
+                if (ImGui.Button("Open Diagnostics Folder"))
+                    OpenFolder(engineV2Ipc.DiagnosticsDir);
+
+                if (!string.IsNullOrEmpty(engineV2Ipc.LastCaptureSummary))
+                {
+                    ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.65f, 0.90f, 1.00f, 1.0f));
+                    ImGui.TextWrapped(engineV2Ipc.LastCaptureSummary);
+                    ImGui.PopStyleColor();
+                }
             }
 
             ImGui.Spacing();

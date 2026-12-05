@@ -70,6 +70,9 @@ public sealed class StudioConfig : IPluginConfiguration
     public bool VerticalPreviewKeyCtrl { get; set; } = false;
     public bool VerticalPreviewKeyAlt { get; set; } = false;
 
+    // --- 6. Engine v2.0 Features ---
+    public bool EnableNativePreUi { get; set; } = false; // Renders ReShade before FFXIV Nameplates & HUD (replaces FFKeepUI)
+
     public void ResetToDefaults()
     {
         AutoOpenInGpose = false;
@@ -114,5 +117,7 @@ public sealed class StudioConfig : IPluginConfiguration
         VerticalPreviewKeyShift = true;
         VerticalPreviewKeyCtrl = false;
         VerticalPreviewKeyAlt = false;
+
+        EnableNativePreUi = false;
     }
 }

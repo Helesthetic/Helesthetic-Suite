@@ -39,6 +39,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly GodRaysBridgeIpc? _godRaysIpc;
     private readonly VerticalPreviewBridgeIpc? _vertPrevIpc;
     private readonly StageBridgeIpc? _stageIpc;
+    private readonly EngineV2BridgeIpc? _engineV2Ipc;
     private readonly IesProfileManager? _iesManager;
     private readonly EmbeddedBridgeLoader? _bridgeLoader;
     private readonly ShaderInstaller? _shaderInstaller;
@@ -153,6 +154,7 @@ public sealed class Plugin : IDalamudPlugin
             _godRaysIpc = new GodRaysBridgeIpc();
             _vertPrevIpc = new VerticalPreviewBridgeIpc();
             _stageIpc = new StageBridgeIpc();
+            _engineV2Ipc = new EngineV2BridgeIpc(_configRoot);
             _iesManager = new IesProfileManager(Path.Combine(_configRoot, "IESProfiles"));
 
             // Auto-load bundled ReShade bridge from plugin folder (shadow-copied to pluginConfigs\...\bridge_cache\)
@@ -393,6 +395,7 @@ public sealed class Plugin : IDalamudPlugin
 
         SafeDispose(_bridgeLoader);
         SafeDispose(_iesManager);
+        SafeDispose(_engineV2Ipc);
         SafeDispose(_stageIpc);
         SafeDispose(_vertPrevIpc);
         SafeDispose(_godRaysIpc);
@@ -460,6 +463,7 @@ public sealed class Plugin : IDalamudPlugin
         _godRaysStatus  = _godRaysIpc.PollStatus();
         _vertPrevStatus = _vertPrevIpc?.PollStatus() ?? ShaderConnectionStatus.BridgeNotInstalled;
         _stageStatus    = _stageIpc?.PollStatus() ?? ShaderConnectionStatus.BridgeNotInstalled;
+        _engineV2Ipc?.PollStatus();
 
         // Detect completion of a 1-Click ReShade/GShade reload triggered from the plugin
         if (_reshadeReloadPending)
@@ -575,6 +579,22 @@ public sealed class Plugin : IDalamudPlugin
             Vector3 subjFeet = _stageView.GetSubjectFeetWorld();
             float multiActorDepth = _stageView.GetMultiActorMaxViewDepth(subjFeet);
             _stageIpc.WriteFrame(_stageState, _studioState, _cam, subjFeet, inGpose, _studioState.PhotoModeHideGizmos, multiActorDepth);
+        }
+
+        // --- Channel 8: Engine v2.0 Telemetry & 1-Frame Render Pass Logger ---
+        if (_engineV2Ipc != null)
+        {
+            uint activeMask = 0u;
+            if (_studioState.BridgeActive) activeMask |= (1u << 0);
+            if (_colorState.GradingEnabled && (!_colorState.RestrictToGposeOnly || inGpose)) activeMask |= (1u << 1);
+            if (_colorState.DoFEnabled && (!_colorState.DoFGposeOnly || inGpose)) activeMask |= (1u << 2);
+            if (_ssgiState.Enabled && (!_ssgiState.GposeOnly || inGpose)) activeMask |= (1u << 3);
+            if (_godRaysState.Enabled && (!_godRaysState.GposeOnly || inGpose)) activeMask |= (1u << 4);
+            if (vertPrevActive) activeMask |= (1u << 5);
+            if (_stageState.Enabled) activeMask |= (1u << 6);
+            uint featureFlags = 0u;
+            if (_config.EnableNativePreUi) featureFlags |= EngineV2BridgeIpc.FeatureFlagPreUi;
+            _engineV2Ipc.PublishConfig(featureFlags, activeMask);
         }
     }
 
@@ -1077,7 +1097,8 @@ public sealed class Plugin : IDalamudPlugin
                                 _configRoot,
                                 _scenePresetDir,
                                 _lightPresetDir,
-                                _colorPresetDir);
+                                _colorPresetDir,
+                                _engineV2Ipc);
                             break;
                     }
                 }
@@ -1766,10 +1787,11 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     private uint GetActiveBridgeVersion() =>
-        Math.Max(Math.Max(_lightIpc?.BridgeVersion ?? 0u, _colorIpc?.BridgeVersion ?? 0u),
-                 Math.Max(Math.Max(_opticsIpc?.BridgeVersion ?? 0u, _ssgiIpc?.BridgeVersion ?? 0u),
-                          Math.Max(_stageIpc?.BridgeVersion ?? 0u,
-                                   Math.Max(_godRaysIpc?.BridgeVersion ?? 0u, _vertPrevIpc?.BridgeVersion ?? 0u))));
+        Math.Max(
+            Math.Max(Math.Max(_lightIpc?.BridgeVersion ?? 0u, _colorIpc?.BridgeVersion ?? 0u),
+                     Math.Max(_opticsIpc?.BridgeVersion ?? 0u, _ssgiIpc?.BridgeVersion ?? 0u)),
+            Math.Max(Math.Max(_stageIpc?.BridgeVersion ?? 0u, _engineV2Ipc?.BridgeVersion ?? 0u),
+                     Math.Max(_godRaysIpc?.BridgeVersion ?? 0u, _vertPrevIpc?.BridgeVersion ?? 0u)));
 
     private string TriggerReshadeReload(bool forceFull = false)
     {
