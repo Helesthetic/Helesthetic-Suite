@@ -157,10 +157,15 @@ static bool EnsureGBufferCopySlotLocked(device *dev, uint32_t idx, resource srcR
     if (matches)
         return true;
 
-    // Recreate copy destination matching exact source dimensions/format/mips for valid D3D11 CopyResource
+    // Recreate copy destination matching exact source dimensions/format/mips for valid D3D11 CopyResource.
+    // CRITICAL 4K/8K Hotsampling Safety: Always unbind old SRVs from ReShade BEFORE destroying them
+    // so an OOM failure at 8K can never leave ReShade holding a dangling SRV handle!
+    if (g_gbBindingsLive && g_gbRuntime != nullptr)
+        UnbindGBufferFromRuntimeLocked(g_gbRuntime);
     if (slot.srv.handle != 0) { dev->destroy_resource_view(slot.srv); slot.srv = { 0 }; }
     if (slot.tex.handle != 0) { dev->destroy_resource(slot.tex);      slot.tex = { 0 }; }
     slot.width = 0; slot.height = 0; slot.levels = 0; slot.fmt = format::unknown;
+    g_gbBindingsDirty = true;
 
     resource_desc dstDesc = {};
     dstDesc.type                    = resource_type::texture_2d;

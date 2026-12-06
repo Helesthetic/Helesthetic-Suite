@@ -69,11 +69,17 @@ public sealed class StudioConfig : IPluginConfiguration
     public bool VerticalPreviewKeyShift { get; set; } = true;
     public bool VerticalPreviewKeyCtrl { get; set; } = false;
     public bool VerticalPreviewKeyAlt { get; set; } = false;
+    public bool VerticalPreviewAutoCrop { get; set; } = false;          // Opt-in lossless Auto-Rotate & Auto-Crop saved screenshots
+    public bool VerticalPreviewAutoCropOverwrite { get; set; } = false; // false = safe Cropped\ subfolder, true = atomic overwrite
+    public string VerticalPreviewScreenshotDir { get; set; } = string.Empty; // Empty = auto-detect from ReShade.ini / GShade.ini
 
     // --- 6. Engine v2.0 Features ---
     public bool EnableNativePreUi { get; set; } = false; // Renders ReShade before FFXIV Nameplates & HUD (replaces FFKeepUI)
     public bool EnableGBufferCapture { get; set; } = false; // Captures FFXIV G-Buffer RT0..RT2 (Phase 3A)
     public bool GBufferUseSecondaryMrt { get; set; } = false; // false = Primary MRT (#1), true = Secondary MRT (#2)
+    public bool EnablePreTonemapHdr { get; set; } = false; // Captures FFXIV Linear HDR Float RT (Phase 4 HS_HDR_SCENE)
+    public bool HdrUsePostVfxCapture { get; set; } = false; // false = Scene HDR w/ Depth, true = Last Scene-Res Float RT
+    public bool AutoRestackOnUpscale { get; set; } = false; // Auto-triggers 4K/8K Optical Stack when XIVWindowResizer upscales in GPose
 
     public void ResetToDefaults()
     {

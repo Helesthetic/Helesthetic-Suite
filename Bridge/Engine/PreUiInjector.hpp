@@ -387,13 +387,27 @@ static uint32_t FinalizePreUiOnPresent(effect_runtime *runtime, bool wantPreUi, 
         return g_puiReportedState;
     }
 
-    // Refresh swapchain backbuffer handle table for the next frame
+    // Refresh swapchain backbuffer handle table for the next frame; invalidate cached RTVs immediately
+    // if DXGI ResizeBuffers (e.g. XIVWindowResizer 1080p <-> 4K/8K) replaced any backbuffer handle!
     if (runtime != nullptr)
     {
         const uint32_t bbCount = runtime->get_back_buffer_count();
-        g_puiBackbufferCount = (bbCount < HSE2_PUI_MAX_CACHED_VIEWS) ? bbCount : HSE2_PUI_MAX_CACHED_VIEWS;
-        for (uint32_t i = 0; i < g_puiBackbufferCount; ++i)
-            g_puiBackbuffers[i] = runtime->get_back_buffer(i).handle;
+        const uint32_t newCount = (bbCount < HSE2_PUI_MAX_CACHED_VIEWS) ? bbCount : HSE2_PUI_MAX_CACHED_VIEWS;
+        bool handlesChanged = (newCount != g_puiBackbufferCount);
+        for (uint32_t i = 0; i < newCount; ++i)
+        {
+            const uint64_t h = runtime->get_back_buffer(i).handle;
+            if (g_puiBackbuffers[i] != h)
+                handlesChanged = true;
+            g_puiBackbuffers[i] = h;
+        }
+        g_puiBackbufferCount = newCount;
+
+        if (handlesChanged)
+        {
+            std::lock_guard<std::mutex> lock(g_puiRuntimeMutex);
+            DestroyPreUiCachedViewsLocked();
+        }
 
         if ((presentTick % 30u) == 0u)
             g_puiKeepUiConflict = DetectKeepUiTechniqueEnabled(runtime);

@@ -204,8 +204,9 @@ static bool OnEngineV2Draw(command_list *, uint32_t, uint32_t, uint32_t, uint32_
 
     const bool puiOn = g_puiEnabled.load(std::memory_order_relaxed);
     const bool gbOn  = g_gbEnabled.load(std::memory_order_relaxed);
+    const bool hdrOn = g_hdrEnabled.load(std::memory_order_relaxed);
     const bool capOn = (g_e2CaptureState.load(std::memory_order_relaxed) == 1);
-    if (!puiOn && !gbOn && !capOn)
+    if (!puiOn && !gbOn && !hdrOn && !capOn)
         return false;
 
     CallbackGuard guard;
@@ -213,6 +214,8 @@ static bool OnEngineV2Draw(command_list *, uint32_t, uint32_t, uint32_t, uint32_
 
     if (gbOn)
         NotifyGBufferDraw();
+    if (hdrOn)
+        NotifyHdrDraw();
     if (puiOn)
         NotifyPreUiDraw();
 
@@ -238,8 +241,9 @@ static bool OnEngineV2DrawIndexed(command_list *, uint32_t, uint32_t, uint32_t, 
 
     const bool puiOn = g_puiEnabled.load(std::memory_order_relaxed);
     const bool gbOn  = g_gbEnabled.load(std::memory_order_relaxed);
+    const bool hdrOn = g_hdrEnabled.load(std::memory_order_relaxed);
     const bool capOn = (g_e2CaptureState.load(std::memory_order_relaxed) == 1);
-    if (!puiOn && !gbOn && !capOn)
+    if (!puiOn && !gbOn && !hdrOn && !capOn)
         return false;
 
     CallbackGuard guard;
@@ -247,6 +251,8 @@ static bool OnEngineV2DrawIndexed(command_list *, uint32_t, uint32_t, uint32_t, 
 
     if (gbOn)
         NotifyGBufferDraw();
+    if (hdrOn)
+        NotifyHdrDraw();
     if (puiOn)
         NotifyPreUiDraw();
 
@@ -273,8 +279,9 @@ static void OnEngineV2BindRenderTargets(
 
     const bool puiOn = g_puiEnabled.load(std::memory_order_relaxed);
     const bool gbOn  = g_gbEnabled.load(std::memory_order_relaxed);
+    const bool hdrOn = g_hdrEnabled.load(std::memory_order_relaxed);
     const bool capOn = (g_e2CaptureState.load(std::memory_order_relaxed) == 1);
-    if (!puiOn && !gbOn && !capOn)
+    if (!puiOn && !gbOn && !hdrOn && !capOn)
         return;
 
     CallbackGuard guard;
@@ -282,6 +289,8 @@ static void OnEngineV2BindRenderTargets(
 
     if (gbOn)
         ProcessGBufferBindRenderTargets(cmd_list, count, rtvs, dsv);
+    if (hdrOn)
+        ProcessHdrBindRenderTargets(cmd_list, count, rtvs, dsv);
     if (puiOn)
         ProcessPreUiBindRenderTargets(cmd_list, count, rtvs, dsv);
 
@@ -436,8 +445,19 @@ static void UpdateEngineV2OnPresent(effect_runtime *runtime, uint32_t presentTic
     const bool wantPreUi     = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_PRE_UI) != 0u);
     const bool wantGBuffer   = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_GBUFFER) != 0u);
     const bool useSecMrt     = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_GBUFFER_SECONDARY) != 0u);
-    const uint32_t preUiState   = FinalizePreUiOnPresent(runtime, wantPreUi, presentTick);
-    const uint32_t gBufferState = FinalizeGBufferOnPresent(runtime, wantGBuffer, useSecMrt);
+    const bool wantHdr       = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_PRE_TONEMAP) != 0u);
+    const bool hdrPostVfx    = hasValidCfg && ((cfg.featureFlags & HSE2_FEAT_HDR_POST_VFX) != 0u);
+    int32_t    hdrInspector  = 0;
+    if (hasValidCfg)
+    {
+        if ((cfg.featureFlags & HSE2_FEAT_HDR_INSPECT_RAW) != 0u)
+            hdrInspector = 2;
+        else if ((cfg.featureFlags & HSE2_FEAT_HDR_INSPECT_HEAT) != 0u)
+            hdrInspector = 1;
+    }
+    const uint32_t preUiState      = FinalizePreUiOnPresent(runtime, wantPreUi, presentTick);
+    const uint32_t gBufferState    = FinalizeGBufferOnPresent(runtime, wantGBuffer, useSecMrt);
+    const uint32_t preTonemapState = FinalizeHdrOnPresent(runtime, wantHdr, hdrPostVfx, hdrInspector, g_e2SwpWidth, g_e2SwpHeight);
 
     // 2. If a 1-frame capture was recording during this frame, finalize and publish it now!
     bool justFinishedCapture = false;
@@ -462,7 +482,7 @@ static void UpdateEngineV2OnPresent(effect_runtime *runtime, uint32_t presentTic
         g_e2StView->bridgeVersion         = HS_BRIDGE_VERSION;
         g_e2StView->preUiState            = preUiState;
         g_e2StView->gBufferState          = gBufferState;
-        g_e2StView->preTonemapState       = HSE2_STATE_STANDBY_V1;
+        g_e2StView->preTonemapState       = preTonemapState;
         g_e2StView->motionVecState        = HSE2_STATE_STANDBY_V1;
         g_e2StView->swapchainWidth        = g_e2SwpWidth;
         g_e2StView->swapchainHeight       = g_e2SwpHeight;
@@ -488,7 +508,7 @@ static void UpdateEngineV2OnPresent(effect_runtime *runtime, uint32_t presentTic
         g_e2StView->bridgeVersion   = HS_BRIDGE_VERSION;
         g_e2StView->preUiState      = preUiState;
         g_e2StView->gBufferState    = gBufferState;
-        g_e2StView->preTonemapState = HSE2_STATE_STANDBY_V1;
+        g_e2StView->preTonemapState = preTonemapState;
         g_e2StView->motionVecState  = HSE2_STATE_STANDBY_V1;
         g_e2StView->swapchainWidth  = g_e2SwpWidth;
         g_e2StView->swapchainHeight = g_e2SwpHeight;

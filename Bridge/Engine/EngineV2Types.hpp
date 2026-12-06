@@ -22,6 +22,9 @@ static constexpr uint32_t HSE2_FEAT_GBUFFER           = (1u << 1);
 static constexpr uint32_t HSE2_FEAT_PRE_TONEMAP       = (1u << 2);
 static constexpr uint32_t HSE2_FEAT_MOTION_VECTORS    = (1u << 3);
 static constexpr uint32_t HSE2_FEAT_GBUFFER_SECONDARY = (1u << 4); // 0 = Primary MRT (#29), 1 = Secondary MRT (#68)
+static constexpr uint32_t HSE2_FEAT_HDR_POST_VFX      = (1u << 5); // 0 = Scene HDR w/ Depth, 1 = Last Scene-Res Float RT
+static constexpr uint32_t HSE2_FEAT_HDR_INSPECT_HEAT  = (1u << 6); // Live HDR >1.0 Heatmap Inspector in ColorStudio
+static constexpr uint32_t HSE2_FEAT_HDR_INSPECT_RAW   = (1u << 7); // Live Raw Linear HDR Preview in ColorStudio
 
 // Feature availability states reported per v2.0 subsystem (PatchWatch contract)
 enum HSE2FeatureState : uint32_t

@@ -83,6 +83,9 @@ public sealed unsafe class EngineV2BridgeIpc : IDisposable
     public const uint FeatureFlagPreTonemap       = 1u << 2;
     public const uint FeatureFlagMotionVectors    = 1u << 3;
     public const uint FeatureFlagGBufferSecondary = 1u << 4;
+    public const uint FeatureFlagHdrPostVfx       = 1u << 5;
+    public const uint FeatureFlagHdrInspectHeat   = 1u << 6;
+    public const uint FeatureFlagHdrInspectRaw    = 1u << 7;
 
     private const uint PassFlagHasDsv        = 1u << 0;
     private const uint PassFlagIsSwapchainRt = 1u << 1;
@@ -117,6 +120,7 @@ public sealed unsafe class EngineV2BridgeIpc : IDisposable
     public uint SwapchainWidth { get; private set; }
     public uint SwapchainHeight { get; private set; }
     public uint SwapchainFormat { get; private set; }
+    public int HdrInspectorMode { get; set; } = 0; // Runtime-only (0=Off, 1=HDR Heatmap, 2=Raw Linear HDR)
 
     public bool IsCapturePending => _capturePending;
     public string DiagnosticsDir => _diagnosticsDir;

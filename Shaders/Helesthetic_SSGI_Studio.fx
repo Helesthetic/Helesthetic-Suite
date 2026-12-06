@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_SSGI_Studio.fx  (v1.2.2)
-//  @version 1.2.2
+//  Helesthetic_SSGI_Studio.fx  (v1.2.3)
+//  @version 1.2.3
 //  Bridge-Driven Horizon-Based SSGI & AO for Helesthetic Studio v2.0
 //
 //  Driven via Unified Quad-Channel Bridge v1.5.0+ (Channel 4: HSG_*):
@@ -589,7 +589,7 @@ namespace HelestheticSSGIStudio
         if (denoiseRadius <= 0.01)
             return center;
 
-        float effRadius = denoiseRadius;
+        float effRadius = denoiseRadius * clamp(float(BUFFER_HEIGHT) / 1080.0, 1.0, 4.0);
         if (HSG_ModesInt.z != 0 && HSG_Denoise0.x > 0.001)
         {
             float confidence = tex2Dlod(sMetaTemp, float4(uv, 0, 0)).b;

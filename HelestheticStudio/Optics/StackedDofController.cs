@@ -83,6 +83,7 @@ public sealed unsafe class StackedDofController : IDisposable
     public OpticalStackPhase Phase { get; private set; } = OpticalStackPhase.Idle;
     public int SelectedFramesIndex { get; set; } = 1; // Default: 64 frames (~2 sec at 30fps)
     public int TargetFrames { get; private set; } = 64;
+    public bool AutoRestackOnUpscale { get; set; } = false; // Auto-triggers Optical Stack on 4K/8K XIVWindowResizer upscale
     public uint Epoch { get; private set; } = (uint)(Environment.TickCount64 & 0xFFFF) + 1u;
     public float LockedFocusMeters { get; private set; } = 2.5f;
     public double ApertureDiameterMm { get; private set; }
@@ -102,6 +103,8 @@ public sealed unsafe class StackedDofController : IDisposable
     private bool _havePrevPose;
     private Vector3 _prevPos, _prevLook;
     private float _prevFov;
+    private uint _lastSwpW, _lastSwpH;
+    private int _resizeRestackCountdown;
 
     public StackedDofController(ISigScanner sigScanner, IGameInteropProvider interop, IPluginLog log)
     {
@@ -118,6 +121,7 @@ public sealed unsafe class StackedDofController : IDisposable
     public void StopAndClear(string reason = "")
     {
         _takeRequested = false;
+        _resizeRestackCountdown = 0;
         _activePlan = null;
         Phase = OpticalStackPhase.Idle;
         StatusMessage = reason;
@@ -169,16 +173,33 @@ public sealed unsafe class StackedDofController : IDisposable
         bool dofEnabled,
         OpticsDofSettings opt,
         float effectiveFocalMm,
-        SharedCameraTracker cam)
+        SharedCameraTracker cam,
+        uint swpWidth = 0u,
+        uint swpHeight = 0u)
     {
         if (_disposed)
             return 0u;
+
+        // Track live swapchain dimensions (XIVWindowResizer 1080p <-> 4K/8K hotsampling)
+        bool resizedThisTick = false;
+        bool upscaledThisTick = false;
+        if (swpWidth > 0u && swpHeight > 0u)
+        {
+            if (_lastSwpW > 0u && _lastSwpH > 0u && (swpWidth != _lastSwpW || swpHeight != _lastSwpH))
+            {
+                resizedThisTick = true;
+                upscaledThisTick = ((ulong)swpWidth * swpHeight) > ((ulong)_lastSwpW * _lastSwpH);
+            }
+            _lastSwpW = swpWidth;
+            _lastSwpH = swpHeight;
+        }
 
         if (!inGpose || !dofEnabled)
         {
             if (Phase != OpticalStackPhase.Idle)
                 StopAndClear(inGpose ? "Cleared (Lens DoF turned off)." : "Cleared (exited GPose).");
             _takeRequested = false;
+            _resizeRestackCountdown = 0;
             _havePrevPose = false;
             return 0u;
         }
@@ -203,6 +224,36 @@ public sealed unsafe class StackedDofController : IDisposable
         else
         {
             _havePrevPose = false;
+        }
+
+        if (resizedThisTick)
+        {
+            bool wasActiveOrHeld = Phase != OpticalStackPhase.Idle;
+            if (upscaledThisTick && (AutoRestackOnUpscale || wasActiveOrHeld))
+            {
+                StopAndClear($"Upscale detected ({swpWidth}x{swpHeight}) — waiting for ReShade resize, then auto-stacking...");
+                _resizeRestackCountdown = 15;
+            }
+            else if (wasActiveOrHeld)
+            {
+                StopAndClear($"Resized to {swpWidth}x{swpHeight} — cleared stack & resumed live preview.");
+            }
+            else
+            {
+                _resizeRestackCountdown = 0;
+            }
+        }
+        else if (_resizeRestackCountdown > 0)
+        {
+            if (cameraMoved)
+            {
+                _resizeRestackCountdown = 0;
+                StatusMessage = "Auto-stack cancelled (camera moved during resize settle).";
+            }
+            else if (--_resizeRestackCountdown == 0)
+            {
+                _takeRequested = true;
+            }
         }
 
         var fw = Framework.Instance();
@@ -248,6 +299,19 @@ public sealed unsafe class StackedDofController : IDisposable
                     float focusM = ResolveFocusDistanceMeters(opt, cam);
                     double radiusM = ApertureSampler.ComputeApertureRadiusMeters(effectiveFocalMm, opt.FNumber, opt.BlurScale);
 
+                    // Portrait Auto-Blur mode: compute physical aperture radius directly from MaxBlur
+                    // so wide-angle / stopped-down settings (e.g. 25mm f/6.9) still produce full creamy
+                    // background bokeh in Optical Stack while Keep-Subject-Sharp protects the character!
+                    bool portraitBoost = opt.PortraitAutoBlur;
+                    if (portraitBoost)
+                    {
+                        double fovYRad = cam.HasCamera
+                            ? Math.Clamp((double)cam.FovDeg, 5.0, 120.0) * (Math.PI / 180.0)
+                            : Math.Clamp((double)fov, 0.08, 2.2);
+                        double portraitRadiusM = focusM * (Math.Clamp((double)opt.MaxBlur, 4.0, 80.0) / 540.0) * Math.Tan(fovYRad * 0.5) * 1.15;
+                        radiusM = Math.Clamp(Math.Max(radiusM, portraitRadiusM), 0.005, 0.25);
+                    }
+
                     LockedFocusMeters = focusM;
                     ApertureDiameterMm = radiusM * 2000.0;
                     unchecked { Epoch = (Epoch + 1u) & 0xFFFFFFu; }
@@ -267,7 +331,8 @@ public sealed unsafe class StackedDofController : IDisposable
                         RenewedFrame = frameCounter,
                     };
                     Phase = OpticalStackPhase.WarmUp;
-                    StatusMessage = $"Warming up optical stack (Focus {focusM:F2}m, Ø{ApertureDiameterMm:F1}mm)...";
+                    string modeNote = portraitBoost ? "Portrait Auto-Blur, " : string.Empty;
+                    StatusMessage = $"Warming up optical stack ({modeNote}Focus {focusM:F2}m, Ø{ApertureDiameterMm:F1}mm)...";
                 }
                 else if (++_waitTicks > 300)
                 {

@@ -748,7 +748,56 @@ public sealed class SettingsView
                 };
                 ImGui.TextColored(gbCol, EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.GBufferState));
 
-                ImGui.BulletText($"Upcoming: Pre-Tonemap [{EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.PreTonemapState)}]");
+                ImGui.Spacing();
+                bool hdrCap = cfg.EnablePreTonemapHdr;
+                if (ImGui.Checkbox("Enable Native Pre-Tonemap HDR (True HDR Bokeh & Highlight Recovery)", ref hdrCap))
+                {
+                    cfg.EnablePreTonemapHdr = hdrCap;
+                    if (!hdrCap) engineV2Ipc.HdrInspectorMode = 0;
+                    dirty = true;
+                    _toast = hdrCap
+                        ? "Native Pre-Tonemap HDR enabled — OpticsDOF & ColorStudio now receive true >1.0 linear HDR headroom!"
+                        : "Native Pre-Tonemap HDR disabled — returned to v1.x SDR path (0 VRAM overhead).";
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Captures FFXIV's linear floating-point HDR scene buffer (HS_HDR_SCENE) BEFORE FFXIV's SDR tonemapper clips >1.0 highlights.\nUnlocks glowing physical HDR bokeh orbs in OpticsDOF (Stacked & Real-Time), true Highlight Recovery & HDR Halation in ColorStudio, while keeping StudioLight/SSGI 100% preserved.");
+
+                if (cfg.EnablePreTonemapHdr)
+                {
+                    ImGui.Indent(16f);
+                    int hdrSrc = cfg.HdrUsePostVfxCapture ? 1 : 0;
+                    ImGui.SetNextItemWidth(285f);
+                    if (ImGui.Combo("HDR Capture Point", ref hdrSrc, "Scene HDR w/ Depth (Cleanest Pre-Bloom)\0Last Scene-Res Float RT (Post-VFX)\0"))
+                    {
+                        cfg.HdrUsePostVfxCapture = (hdrSrc == 1);
+                        dirty = true;
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Scene HDR w/ Depth: captures right after opaque lighting, sky, water & VFX finish (strictly rejects 1/2-res bloom).\nLast Scene-Res Float RT: also includes any full-res post-VFX float combine pass before tonemapping.");
+
+                    int insp = engineV2Ipc.HdrInspectorMode;
+                    ImGui.SetNextItemWidth(285f);
+                    if (ImGui.Combo("Live HDR Inspector", ref insp, "Off (Normal Render)\0HDR Heatmap (>1.0 Cyan / >2.0 Gold / >4.0 Magenta)\0Raw Linear HDR Preview (AgX)\0"))
+                    {
+                        engineV2Ipc.HdrInspectorMode = insp;
+                    }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Visualizes live >1.0 linear HDR headroom inside Helesthetic_ColorStudio.fx (resets automatically on restart).");
+                    ImGui.Unindent(16f);
+                }
+
+                ImGui.Bullet();
+                ImGui.TextUnformatted("Pre-Tonemap HDR:");
+                ImGui.SameLine(0, 5);
+                Vector4 hdrCol = engineV2Ipc.PreTonemapState switch
+                {
+                    EngineV2FeatureState.Active     => colGreen,
+                    EngineV2FeatureState.FallbackV1 => colRed,
+                    _                               => new Vector4(0.75f, 0.80f, 0.88f, 1f),
+                };
+                ImGui.TextColored(hdrCol, EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.PreTonemapState));
+
+                ImGui.BulletText($"Upcoming: Motion Vectors [{EngineV2BridgeIpc.FormatFeatureState(engineV2Ipc.MotionVecState)}]");
 
                 bool canCapture = engineV2Ipc.IsBridgeAlive && !engineV2Ipc.IsCapturePending;
                 if (!canCapture) ImGui.BeginDisabled();

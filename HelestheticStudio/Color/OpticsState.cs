@@ -40,6 +40,13 @@ public sealed class OpticsDofSettings
     public float CatEye { get; set; } = 0.22f;
     public float ChromaticAberration { get; set; } = 0.08f;
 
+    // Portrait Auto-Blur (Smartphone-style Subject Keep-Sharp + Max Background Blur)
+    public bool PortraitAutoBlur { get; set; } = false;
+    public float PortraitSubjectZone { get; set; } = 0.75f;  // Meters around focus depth kept 100% sharp (0.15..5.0)
+    public float PortraitBgFalloff { get; set; } = 0.65f;    // Smooth transition ramp behind subject to full MaxBlur (0.10..4.0)
+    public bool PortraitBlurForeground { get; set; } = false; // false = keep foreground sharp too, true = blur near foreground
+    public bool PortraitApplyToStack { get; set; } = true;    // Keep interior subject sharp during Stacked Optical DoF Hold
+
     public OpticsDofSettings Clone() => (OpticsDofSettings)MemberwiseClone();
 
     public void Sanitize()
@@ -72,6 +79,8 @@ public sealed class OpticsDofSettings
         EdgeBright         = ClampFinite(EdgeBright, 0.0f, 1.0f, 0.14f);
         CatEye             = ClampFinite(CatEye, 0.0f, 1.0f, 0.22f);
         ChromaticAberration = ClampFinite(ChromaticAberration, 0.0f, 1.0f, 0.08f);
+        PortraitSubjectZone = ClampFinite(PortraitSubjectZone, 0.15f, 5.0f, 0.75f);
+        PortraitBgFalloff   = ClampFinite(PortraitBgFalloff, 0.10f, 4.0f, 0.65f);
     }
 
     public string SensorFormatLabel => SensorWidth switch

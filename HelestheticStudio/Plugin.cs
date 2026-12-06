@@ -207,6 +207,8 @@ public sealed class Plugin : IDalamudPlugin
         _colorState.RestrictToGposeOnly = _config.DefaultColorGposeOnly;
         _studioState.SpawnAnchorMode = Math.Clamp(_config.DefaultSpawnAnchorMode, 0, 2);
         _colorState.AutoSyncLensWithCamera = _config.DefaultAutoSyncLens;
+        if (_stackedDof != null)
+            _stackedDof.AutoRestackOnUpscale = _config.AutoRestackOnUpscale;
         PersistModuleStatesIfChanged();
     }
 
@@ -222,6 +224,8 @@ public sealed class Plugin : IDalamudPlugin
 
         _studioState.SpawnAnchorMode = Math.Clamp(_config.DefaultSpawnAnchorMode, 0, 2);
         _colorState.AutoSyncLensWithCamera = _config.DefaultAutoSyncLens;
+        if (_stackedDof != null)
+            _stackedDof.AutoRestackOnUpscale = _config.AutoRestackOnUpscale;
 
         if (_config.RememberModuleStates)
         {
@@ -382,6 +386,7 @@ public sealed class Plugin : IDalamudPlugin
         }
         _registeredCommands.Clear();
 
+        SafeDispose(_verticalPreviewer);
         SafeDispose(_bridgeLoader);
         SafeDispose(_iesManager);
         SafeDispose(_stackedDof);
@@ -521,7 +526,15 @@ public sealed class Plugin : IDalamudPlugin
             ? _cam.TrackedScreenUV
             : new Vector2(opt.FocusPointX, opt.FocusPointY);
 
-        uint stackMode = _stackedDof?.Update(inGpose, dofActive, opt, _lastEffectiveFocalMm, _cam) ?? 0u;
+        if (_stackedDof != null && _config.AutoRestackOnUpscale != _stackedDof.AutoRestackOnUpscale)
+        {
+            _config.AutoRestackOnUpscale = _stackedDof.AutoRestackOnUpscale;
+            SaveConfig();
+        }
+
+        uint swpW = _engineV2Ipc?.SwapchainWidth ?? 0u;
+        uint swpH = _engineV2Ipc?.SwapchainHeight ?? 0u;
+        uint stackMode = _stackedDof?.Update(inGpose, dofActive, opt, _lastEffectiveFocalMm, _cam, swpW, swpH) ?? 0u;
         uint stackEpoch = _stackedDof?.Epoch ?? 0u;
         _opticsIpc.Publish(opt, dofActive, _lastEffectiveFocalMm, _lastEffectiveFocusUV, _colorState.DoFDebugMode, _opticsEnableReqSeq, stackMode, stackEpoch);
 
@@ -561,6 +574,7 @@ public sealed class Plugin : IDalamudPlugin
                 _config.VerticalPreviewGuideScope,
                 _vertPrevEnableReqSeq);
         }
+        _verticalPreviewer.SyncAutoCropper(_config, _cam, inGpose);
 
         // --- Channel 8: Engine v2.0 Telemetry & 1-Frame Render Pass Logger ---
         if (_engineV2Ipc != null)
@@ -576,6 +590,20 @@ public sealed class Plugin : IDalamudPlugin
             if (_config.EnableNativePreUi) featureFlags |= EngineV2BridgeIpc.FeatureFlagPreUi;
             if (_config.EnableGBufferCapture) featureFlags |= EngineV2BridgeIpc.FeatureFlagGBuffer;
             if (_config.GBufferUseSecondaryMrt) featureFlags |= EngineV2BridgeIpc.FeatureFlagGBufferSecondary;
+            if (_config.EnablePreTonemapHdr)
+            {
+                featureFlags |= EngineV2BridgeIpc.FeatureFlagPreTonemap;
+                if (_config.HdrUsePostVfxCapture)
+                    featureFlags |= EngineV2BridgeIpc.FeatureFlagHdrPostVfx;
+                if (_engineV2Ipc.HdrInspectorMode == 1)
+                    featureFlags |= EngineV2BridgeIpc.FeatureFlagHdrInspectHeat;
+                else if (_engineV2Ipc.HdrInspectorMode == 2)
+                    featureFlags |= EngineV2BridgeIpc.FeatureFlagHdrInspectRaw;
+            }
+            else
+            {
+                _engineV2Ipc.HdrInspectorMode = 0;
+            }
             _engineV2Ipc.PublishConfig(featureFlags, activeMask, _cam);
         }
     }
@@ -1554,6 +1582,15 @@ public sealed class Plugin : IDalamudPlugin
         uint ver = GetActiveBridgeVersion();
 
         StudioTheme.DrawVersionPill($"v{ver / 10000}.{(ver / 100) % 100}.{ver % 100}", StudioTheme.StatusGreen, "Embedded ReShade Bridge connected");
+        if (_engineV2Ipc != null && _engineV2Ipc.IsBridgeAlive && _engineV2Ipc.SwapchainHeight > 1200u)
+        {
+            uint sh = _engineV2Ipc.SwapchainHeight;
+            uint sw = _engineV2Ipc.SwapchainWidth;
+            string resTag = sh >= 4000u ? "8K" : (sh >= 2800u ? "5K" : (sh >= 2000u ? "4K" : $"{sh}p"));
+            ImGui.SameLine(0, 4);
+            StudioTheme.DrawVersionPill(resTag, new Vector4(0.32f, 0.88f, 1.00f, 1f),
+                $"Live Hotsample Resolution: {sw}x{sh}\n4K/8K resolution-independent DoF, SSGI & Color scaling active.");
+        }
         if (_bridgeLoader.HasLegacyManualBridge)
         {
             ImGui.SameLine(0, 5);

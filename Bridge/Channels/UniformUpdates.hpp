@@ -106,6 +106,8 @@ static void ResolveColorUniforms(effect_runtime *runtime)
     g_cu.userHSL        = runtime->find_uniform_variable(FX, "HCB_UserHSL");
     const uint64_t prevCurveHandle = g_cu.curveLUT.handle;
     g_cu.curveLUT       = runtime->find_uniform_variable(FX, "HCB_CurveLUT");
+    g_cu.hasHdrScene    = runtime->find_uniform_variable(FX, "HCB_HasHdrScene");
+    g_cu.hdrInspector   = runtime->find_uniform_variable(FX, "HCB_HdrInspector");
 
     if (!g_cu.resolved || g_cu.curveLUT.handle != prevCurveHandle)
         g_cCurveDirty = true;
@@ -134,9 +136,11 @@ static void ResolveOpticsUniforms(effect_runtime *runtime)
     g_ou.lens1    = runtime->find_uniform_variable(FX, "HDB_Lens1");
     g_ou.focus0   = runtime->find_uniform_variable(FX, "HDB_Focus0");
     g_ou.focusInt = runtime->find_uniform_variable(FX, "HDB_FocusInt");
-    g_ou.bokeh0   = runtime->find_uniform_variable(FX, "HDB_Bokeh0");
-    g_ou.bokeh1   = runtime->find_uniform_variable(FX, "HDB_Bokeh1");
-    g_ou.bokehInt = runtime->find_uniform_variable(FX, "HDB_BokehInt");
+    g_ou.bokeh0      = runtime->find_uniform_variable(FX, "HDB_Bokeh0");
+    g_ou.bokeh1      = runtime->find_uniform_variable(FX, "HDB_Bokeh1");
+    g_ou.bokehInt    = runtime->find_uniform_variable(FX, "HDB_BokehInt");
+    g_ou.portrait0   = runtime->find_uniform_variable(FX, "HDB_Portrait0");
+    g_ou.hasHdrScene = runtime->find_uniform_variable(FX, "HDB_HasHdrScene");
 
     g_ou.resolved = true;
 }
@@ -749,6 +753,15 @@ static void UpdateOpticsChannel(effect_runtime *runtime, uint32_t frameTick)
         SafeInt(snap.bokehInt[1], 0, 1),
         SafeInt(snap.bokehInt[2], 0, 1),
         snap.bokehInt[3]);
+
+    // Portrait Auto-Blur (zero-ABI-break packed in focus0[3] + _pad0)
+    const float subjZoneM  = SafeFloat(snap.focus0[3], 0.0f, 10.0f, 0.0f);
+    const uint32_t pFlags  = snap._pad0;
+    const uint32_t fallMm  = pFlags & 0xFFFFu;
+    const float bgFalloffM = (fallMm >= 50u && fallMm <= 10000u) ? (static_cast<float>(fallMm) * 0.001f) : 0.65f;
+    const float blurFg     = ((pFlags & (1u << 16)) != 0u) ? 1.0f : 0.0f;
+    const float applyStack = ((pFlags & (1u << 17)) != 0u) ? 1.0f : 0.0f;
+    SetFloat4(runtime, g_ou.portrait0, subjZoneM, bgFalloffM, blurFg, applyStack);
 }
 
 // ============================================================================

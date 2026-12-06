@@ -11,7 +11,7 @@ namespace HelestheticStudio.UI;
 /// Fallback path: When the GPU shader is not loaded or ReShade is OFF, draws a clean ImGui crop/guide overlay
 /// that auto-hides on Photo Mode or GShade/ReShade KeyScreenshot hotkey (e.g. Shift + Numpad +).
 /// </summary>
-public sealed class VerticalPreviewerOverlay
+public sealed class VerticalPreviewerOverlay : IDisposable
 {
     private const int VkShift   = 0x10;
     private const int VkControl = 0x11;
@@ -81,10 +81,33 @@ public sealed class VerticalPreviewerOverlay
     private long _hiddenUntilMs = 0;
     private bool _isRecordingKey = false;
     private long _recordTimeoutMs = 0;
+    private readonly ScreenshotAutoCropper _autoCropper;
 
     public VerticalPreviewerOverlay(string reshadeBasePath)
     {
         DetectScreenshotKey(reshadeBasePath);
+        _autoCropper = new ScreenshotAutoCropper(reshadeBasePath);
+    }
+
+    public void SyncAutoCropper(StudioConfig cfg, SharedCameraTracker cam, bool inGpose)
+    {
+        bool active = cfg.VerticalPreviewEnabled && (!cfg.VerticalPreviewGposeOnly || inGpose);
+        bool shouldWatch = active && cfg.VerticalPreviewAutoCrop;
+        int effRot = ResolveEffectiveRotationMode(cfg, cam);
+        float targetAr = ComputeShaderTargetAspect(cfg, effRot);
+        string watchDir = _autoCropper.ResolveEffectiveWatchDir(cfg);
+        _autoCropper.SyncState(
+            shouldWatch,
+            watchDir,
+            cfg.VerticalPreviewAutoCropOverwrite,
+            effRot,
+            targetAr,
+            cfg.VerticalPreviewOffsetX);
+    }
+
+    public void Dispose()
+    {
+        _autoCropper.Dispose();
     }
 
     public int ResolveEffectiveRotationMode(StudioConfig cfg, SharedCameraTracker cam)
@@ -490,6 +513,73 @@ public sealed class VerticalPreviewerOverlay
                 cfg.VerticalPreviewGuideOpacity = Math.Clamp(guideOp / 100f, 0.05f, 1f);
                 dirty = true;
             }
+        }
+
+        // --- Lossless Auto-Rotate & Auto-Crop Saved Screenshots ---
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        bool autoCrop = cfg.VerticalPreviewAutoCrop;
+        if (ImGui.Checkbox("Auto-Rotate & Auto-Crop Screenshots (Lossless PNG)##vp_ac", ref autoCrop))
+        {
+            cfg.VerticalPreviewAutoCrop = autoCrop;
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Watches your ReShade / GShade screenshot folder while Vertical Previewer is active.\nAutomatically rotates (+90°/-90°) and crops saved screenshots pixel-exact to your selected Aspect Ratio!");
+
+        if (cfg.VerticalPreviewAutoCrop)
+        {
+            ImGui.Indent(8f);
+            int outMode = cfg.VerticalPreviewAutoCropOverwrite ? 1 : 0;
+            ImGui.SetNextItemWidth(itemW);
+            if (ImGui.Combo("Output Mode##vp_ac_mode", ref outMode,
+                "Save to Cropped\\ Subfolder (Keep Original)\0Overwrite Original In-Place (Atomic PNG)\0"))
+            {
+                cfg.VerticalPreviewAutoCropOverwrite = (outMode == 1);
+                dirty = true;
+            }
+
+            string curDir = cfg.VerticalPreviewScreenshotDir;
+            string effectiveDir = _autoCropper.ResolveEffectiveWatchDir(cfg);
+            string dirEdit = string.IsNullOrEmpty(curDir) ? effectiveDir : curDir;
+            ImGui.SetNextItemWidth(itemW);
+            if (ImGui.InputText("Screenshot Folder##vp_ac_dir", ref dirEdit, 260))
+            {
+                cfg.VerticalPreviewScreenshotDir = dirEdit.Trim();
+                dirty = true;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"Folder watched for new ReShade/FFXIV screenshots.\nAuto-detected: {_autoCropper.DetectedSource}");
+
+            if (ImGui.SmallButton("Re-Detect##vp_ac_redet"))
+            {
+                _autoCropper.DetectScreenshotDir(reshadeBasePath);
+                cfg.VerticalPreviewScreenshotDir = string.Empty;
+                dirty = true;
+            }
+            ImGui.SameLine(0, 6);
+            string openTarget = !string.IsNullOrEmpty(_autoCropper.LastOutputDir)
+                ? _autoCropper.LastOutputDir
+                : (cfg.VerticalPreviewAutoCropOverwrite ? effectiveDir : (string.IsNullOrEmpty(effectiveDir) ? string.Empty : Path.Combine(effectiveDir, "Cropped")));
+            if (ImGui.SmallButton("Open Output Folder##vp_ac_open") && !string.IsNullOrEmpty(openTarget))
+                SafeShellHelper.TryOpenDirectory(openTarget, createIfMissing: true, out _);
+
+            if (_autoCropper.IsWatching)
+                ImGui.TextColored(colG, $"● Armed — Watching ({_autoCropper.ProcessedCount} saved)");
+            else if (string.IsNullOrEmpty(effectiveDir) || !Directory.Exists(effectiveDir))
+                ImGui.TextColored(colA, "● Folder not found — enter your ReShade screenshot path above.");
+            else
+                ImGui.TextDisabled("● Standby (enable Vertical Previewer in GPose to arm)");
+
+            if (!string.IsNullOrEmpty(_autoCropper.LastStatus))
+            {
+                ImGui.PushStyleColor(ImGuiCol.Text, _autoCropper.LastStatusIsError ? colA : colC);
+                ImGui.TextWrapped(_autoCropper.LastStatus);
+                ImGui.PopStyleColor();
+            }
+            ImGui.Unindent(8f);
         }
 
         // Fallback ImGui Screenshot Hotkey settings (only needed when GPU shader isn't active)

@@ -101,9 +101,17 @@ public sealed unsafe class OpticsBridgeIpc : IDisposable
         bool useAutoFocus = opt.FocusMode != 2;
         int packedStack = unchecked((int)((stackMode & 3u) | ((stackEpoch & 0xFFFFFFu) << 4)));
 
+        // Portrait Auto-Blur zero-ABI-break packing (Focus0[3] + Pad0)
+        float portraitZoneM = opt.PortraitAutoBlur ? Math.Clamp(opt.PortraitSubjectZone, 0.15f, 5.0f) : 0f;
+        uint falloffMm = (uint)Math.Clamp((int)MathF.Round(opt.PortraitBgFalloff * 1000f), 100, 4000);
+        uint portraitFlags = falloffMm
+                           | (opt.PortraitBlurForeground ? (1u << 16) : 0u)
+                           | (opt.PortraitApplyToStack   ? (1u << 17) : 0u);
+        data.Pad0 = portraitFlags;
+
         Set4F(data.Lens0, effectiveFocalMm, opt.FNumber, opt.SensorWidth, opt.FarMeters);
         Set4F(data.Lens1, opt.BlurScale, opt.MaxBlur, opt.ManualFocusMeters, opt.FocusSpeed);
-        Set4F(data.Focus0, effectiveFocusUV.X, effectiveFocusUV.Y, opt.AutoFocusRadius, 0f);
+        Set4F(data.Focus0, effectiveFocusUV.X, effectiveFocusUV.Y, opt.AutoFocusRadius, portraitZoneM);
         Set4I(data.FocusInt, useAutoFocus ? 1 : 0, opt.AutoFocusMetering, debugMode, opt.Samples);
         Set4F(data.Bokeh0, opt.BladeRotation, opt.BladeCurvature, opt.AnamorphicRatio, opt.HighlightBoost);
         Set4F(data.Bokeh1, opt.HighlightThreshold, opt.EdgeBright, opt.CatEye, opt.ChromaticAberration);

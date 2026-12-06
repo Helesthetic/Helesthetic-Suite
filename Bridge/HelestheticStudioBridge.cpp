@@ -27,6 +27,7 @@
 #include "Engine/EngineV2Types.hpp"
 #include "Engine/PreUiInjector.hpp"
 #include "Engine/GBufferCapture.hpp"
+#include "Engine/HdrCapture.hpp"
 #include "Engine/FramePassLogger.hpp"
 
 // ============================================================================
@@ -36,17 +37,20 @@ static void OnBridgeReloadedEffects(effect_runtime *runtime)
 {
     OnReloadedEffects(runtime);
     MarkGBufferBindingsDirtyForReload();
+    MarkHdrBindingsDirtyForReload();
 }
 
 static void OnBridgeDestroyEffectRuntime(effect_runtime *runtime)
 {
     OnGBufferDestroyRuntimeOrSwapchain(runtime, runtime != nullptr ? runtime->get_device() : nullptr);
+    OnHdrDestroyRuntimeOrSwapchain(runtime, runtime != nullptr ? runtime->get_device() : nullptr);
     OnPreUiDestroyEffectRuntime(runtime);
 }
 
 static void OnBridgeDestroySwapchain(swapchain *swp)
 {
     OnGBufferDestroyRuntimeOrSwapchain(nullptr, swp != nullptr ? swp->get_device() : nullptr);
+    OnHdrDestroyRuntimeOrSwapchain(nullptr, swp != nullptr ? swp->get_device() : nullptr);
     OnPreUiDestroySwapchain(swp);
 }
 
@@ -59,12 +63,14 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
     {
         ResetUniformCachesForRuntime(runtime);
         MarkGBufferBindingsDirtyForReload();
+        MarkHdrBindingsDirtyForReload();
     }
 
     static uint32_t frameTick = 0;
     ++frameTick;
 
     SyncGBufferBindingsOnBeginEffects(runtime);
+    SyncHdrBindingsOnBeginEffects(runtime);
 
     // Read latest live World->View Camera Basis from Channel 8 with zero frame lag
     float camR[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
@@ -89,7 +95,9 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
         }
     }
 
-    const int32_t hasGb = (IsGBufferAvailableForShaders() && hasCamBasis) ? 1 : 0;
+    const int32_t hasGb   = (IsGBufferAvailableForShaders() && hasCamBasis) ? 1 : 0;
+    const int32_t hasHdr  = IsHdrSceneAvailableForShaders() ? 1 : 0;
+    const int32_t hdrInsp = GetHdrInspectorModeForShaders();
 
     UpdateStudioChannel(runtime, frameTick);
     if (g_u.hasGBuffer.handle != 0) runtime->set_uniform_value_int(g_u.hasGBuffer, &hasGb, 1);
@@ -98,7 +106,11 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
     if (g_u.camFwd.handle     != 0) runtime->set_uniform_value_float(g_u.camFwd,   camF, 4);
 
     UpdateColorChannel(runtime, frameTick);
+    if (g_cu.hasHdrScene.handle  != 0) runtime->set_uniform_value_int(g_cu.hasHdrScene,  &hasHdr,  1);
+    if (g_cu.hdrInspector.handle != 0) runtime->set_uniform_value_int(g_cu.hdrInspector, &hdrInsp, 1);
+
     UpdateOpticsChannel(runtime, frameTick);
+    if (g_ou.hasHdrScene.handle  != 0) runtime->set_uniform_value_int(g_ou.hasHdrScene,  &hasHdr,  1);
     UpdateSsgiChannel(runtime, frameTick);
     if (g_gu.hasGBuffer.handle != 0) runtime->set_uniform_value_int(g_gu.hasGBuffer, &hasGb, 1);
     if (g_gu.camRight.handle   != 0) runtime->set_uniform_value_float(g_gu.camRight, camR, 4);
@@ -211,6 +223,7 @@ static void ShutdownBridgeInternal()
         return;
 
     // 1. Block new callback entries and detach all ReShade events first
+    g_hdrEnabled.store(false, std::memory_order_release);
     g_gbEnabled.store(false, std::memory_order_release);
     g_puiEnabled.store(false, std::memory_order_release);
     g_e2CaptureState.store(0, std::memory_order_release);
@@ -239,13 +252,18 @@ static void ShutdownBridgeInternal()
         return;
     }
 
-    // 3. Reset G-Buffer uniforms & unbind SRVs from ReShade BEFORE destroying D3D11 views or unregistering addon!
-    if (g_gbRuntime != nullptr)
+    // 3. Reset G-Buffer & HDR uniforms & unbind SRVs from ReShade BEFORE destroying D3D11 views or unregistering addon!
+    effect_runtime *resetRt = (g_gbRuntime != nullptr) ? g_gbRuntime : g_hdrRuntime;
+    if (resetRt != nullptr)
     {
         const int32_t zero = 0;
-        if (g_u.hasGBuffer.handle  != 0) g_gbRuntime->set_uniform_value_int(g_u.hasGBuffer,  &zero, 1);
-        if (g_gu.hasGBuffer.handle != 0) g_gbRuntime->set_uniform_value_int(g_gu.hasGBuffer, &zero, 1);
+        if (g_u.hasGBuffer.handle    != 0) resetRt->set_uniform_value_int(g_u.hasGBuffer,    &zero, 1);
+        if (g_gu.hasGBuffer.handle   != 0) resetRt->set_uniform_value_int(g_gu.hasGBuffer,   &zero, 1);
+        if (g_cu.hasHdrScene.handle  != 0) resetRt->set_uniform_value_int(g_cu.hasHdrScene,  &zero, 1);
+        if (g_cu.hdrInspector.handle != 0) resetRt->set_uniform_value_int(g_cu.hdrInspector, &zero, 1);
+        if (g_ou.hasHdrScene.handle  != 0) resetRt->set_uniform_value_int(g_ou.hasHdrScene,  &zero, 1);
     }
+    ShutdownHdrCapture();
     ShutdownGBufferCapture();
     ShutdownPreUiInjector();
     ResetEngineV2State();

@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_ColorStudio.fx  (v1.0.1)
-//  @version 1.0.1
+//  Helesthetic_ColorStudio.fx  (v1.1.1)
+//  @version 1.1.1
 //  Pure Plugin-Driven Universal Camera ISP & 32-Bit Color Grading Engine
 //  for FFXIV — 100% Controlled by HelestheticColor Dalamud Plugin (/hcolor)
 //  via HelestheticStudioBridge.addon64 v1.3.0+ (Channel 2: HelestheticColorIPC_v1)
@@ -72,16 +72,34 @@ uniform float4 HCB_UserHSL[HCS_CALIB_BANDS] < hidden = true; >;                 
 // Stage 5 — Baked 65-Step Spline Curve LUT (R, G, B, Master)
 uniform float4 HCB_CurveLUT[HCS_CURVE_STEPS] < hidden = true; >;
 
+// Engine v2.0 Phase 4 — Native Pre-Tonemap Linear HDR Scene (bound by Bridge v1.6.6+)
+uniform int    HCB_HasHdrScene  < hidden = true; > = 0; // 1 when HS_HDR_SCENE is live
+uniform int    HCB_HdrInspector < hidden = true; > = 0; // 0=Off, 1=HDR Heatmap (>1.0), 2=Raw Linear HDR Preview
+
 namespace HelestheticColorStudio
 {
     // ========================================================================
-    //  TEXTURES & SAMPLERS (Half-Res Bilateral Edge-Aware Clarity)
+    //  TEXTURES & SAMPLERS (Half-Res Bilateral Edge-Aware Clarity + Phase 4 HDR)
     // ========================================================================
     texture TexClarityH { Width = HCS_HALF_W; Height = HCS_HALF_H; Format = RG16F; };
     texture TexClarityV { Width = HCS_HALF_W; Height = HCS_HALF_H; Format = R16F;  };
 
     sampler sClarityH { Texture = TexClarityH; AddressU = CLAMP; AddressV = CLAMP; };
     sampler sClarityV { Texture = TexClarityV; AddressU = CLAMP; AddressV = CLAMP; };
+
+    texture TexHSHdrScene : HS_HDR_SCENE;
+    sampler sHSHdrScene
+    {
+        Texture = TexHSHdrScene;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+    };
+
+    float3 SampleSafeHdrScene(float2 uv)
+    {
+        float3 h = tex2Dlod(sHSHdrScene, float4(uv, 0.0, 0.0)).rgb;
+        return (any(isnan(h)) || any(isinf(h))) ? float3(0.0, 0.0, 0.0) : clamp(h, 0.0, 24.0);
+    }
 
     // ========================================================================
     //  COLOR SPACE HELPERS (IEC Linear sRGB, Oklab, HSV)
@@ -270,6 +288,13 @@ namespace HelestheticColorStudio
             float2 dRot = float2(dirs[i].x * ca - dirs[i].y * sa, dirs[i].x * sa + dirs[i].y * ca);
             float2 sUV = saturate(uv + dRot * px * ringDist);
             float3 sLin = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(sUV, 0.0, 0.0)).rgb);
+            if (HCB_HasHdrScene != 0)
+            {
+                float3 hRaw = SampleSafeHdrScene(sUV);
+                float3 hExc = min(max(hRaw - 1.0, 0.0), 8.0);
+                float  sPk  = max(sLin.r, max(sLin.g, sLin.b));
+                sLin += hExc * smoothstep(0.35, 0.80, sPk);
+            }
             float sLum = Luma(sLin);
             float mask = smoothstep(threshold, min(threshold + 0.25, 1.05), sLum);
             accum += sLin * mask * w;
@@ -563,8 +588,8 @@ namespace HelestheticColorStudio
     // ========================================================================
     float4 PS_ClarityH(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HCB_Active != 1 || abs(HCB_Prim2.y) < 1e-4)
-            return float4(0.0, 0.0, 0.0, 1.0);
+        if (HCB_Active != 1 || abs(HCB_Prim2.y) < 1e-4 || (HCB_HasHdrScene != 0 && HCB_HdrInspector > 0))
+            discard;
 
         float centerL = GetPerceptualL(tex2Dlod(ReShade::BackBuffer, float4(uv, 0.0, 0.0)).rgb);
         float centerD = ReShade::GetLinearizedDepth(uv);
@@ -603,8 +628,8 @@ namespace HelestheticColorStudio
 
     float4 PS_ClarityV(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HCB_Active != 1 || abs(HCB_Prim2.y) < 1e-4)
-            return float4(0.0, 0.0, 0.0, 1.0);
+        if (HCB_Active != 1 || abs(HCB_Prim2.y) < 1e-4 || (HCB_HasHdrScene != 0 && HCB_HdrInspector > 0))
+            discard;
 
         float2 centerSample = tex2Dlod(sClarityH, float4(uv, 0.0, 0.0)).rg;
         float centerBlur = centerSample.r;
@@ -651,6 +676,26 @@ namespace HelestheticColorStudio
     {
         float3 origSRGB = tex2Dlod(ReShade::BackBuffer, float4(uv, 0.0, 0.0)).rgb;
 
+        // Engine v2.0 Phase 4: Live Pre-Tonemap HDR Inspector (works even if grading is OFF)
+        if (HCB_HasHdrScene != 0 && HCB_HdrInspector > 0)
+        {
+            float3 hdrRaw = SampleSafeHdrScene(uv);
+            if (HCB_HdrInspector == 2)
+            {
+                // Raw Linear HDR preview passed cleanly through AgX filmic curve
+                return float4(LinearToSRGB(saturate(TonemapAgX(hdrRaw))), 1.0);
+            }
+            // Mode 1: HDR Headroom Heatmap (>1.0 Cyan, >2.0 Gold, >4.0 Magenta)
+            float peak = max(hdrRaw.r, max(hdrRaw.g, hdrRaw.b));
+            float3 gray = dot(origSRGB, float3(0.299, 0.587, 0.114)).xxx * 0.42;
+            if (peak <= 1.0)
+                return float4(gray, 1.0);
+            float3 heat = (peak < 2.0)
+                ? lerp(float3(0.10, 0.88, 1.00), float3(1.00, 0.82, 0.14), saturate(peak - 1.0))
+                : lerp(float3(1.00, 0.82, 0.14), float3(1.00, 0.16, 0.86), saturate((peak - 2.0) * 0.5));
+            return float4(lerp(gray, heat, 0.85), 1.0);
+        }
+
         // Instant zero-cost passthrough when plugin is offline or disabled
         if (HCB_Active != 1 || HCB_MasterStrength <= 1e-4)
             return float4(origSRGB, 1.0);
@@ -676,6 +721,28 @@ namespace HelestheticColorStudio
 
         // Convert to Linear sRGB (IEC 61966-2-1)
         float3 c = SRGBToLinear(origSRGB);
+
+        // Engine v2.0 Phase 4: True Pre-Tonemap HDR Highlight Recovery
+        // Restores unclipped >1.0 linear HDR headroom before Exposure, Highlights & Filmic Tonemap
+        // without altering neutral [0..1] pixels or overriding StudioLight/SSGI!
+        if (HCB_HasHdrScene != 0)
+        {
+            float recExp = max(-HCB_Prim0.z * 1.25, 0.0);
+            float recHi  = max(-HCB_Prim1.y * 1.35, 0.0);
+            float recTm  = (HCB_FinishInt.y > 0) ? saturate(HCB_Finish0.x) : 0.0;
+            float recAmt = saturate(max(max(recExp, recHi), recTm));
+            if (recAmt > 1e-4)
+            {
+                float  sdrPeak  = max(c.r, max(c.g, c.b));
+                float  clipGate = smoothstep(0.65, 0.96, sdrPeak);
+                if (clipGate > 1e-4)
+                {
+                    float3 hdrRaw = SampleSafeHdrScene(uv);
+                    float3 hdrExc = min(max(hdrRaw - 1.0, 0.0), 8.0);
+                    c += hdrExc * (clipGate * recAmt);
+                }
+            }
+        }
 
         // --------------------------------------------------------------------
         //  STAGE 1A: OPTICAL LENS CHARACTER (Linear Space before Sensor Curve)
@@ -930,8 +997,8 @@ namespace HelestheticColorStudio
 //  TECHNIQUE
 // ============================================================================
 technique Helesthetic_ColorStudio <
-    ui_label = "Helesthetic Color Studio v1.0.1 (Plugin-Driven)";
-    ui_tooltip = "100% Plugin-Driven Universal Camera ISP & 32-bit Color Grading Engine controlled via /hcolor (HelestheticColor Dalamud Plugin + HelestheticStudioBridge v1.3.0+). Zero-cost passthrough when disabled.";
+    ui_label = "Helesthetic Color Studio v1.1.1 (Plugin-Driven + HDR)";
+    ui_tooltip = "100% Plugin-Driven Universal Camera ISP & 32-bit Color Grading Engine controlled via /hcolor (HelestheticStudioBridge v1.6.6+). Supports Native Pre-Tonemap HDR Highlight Recovery, HDR Halation & Live HDR Inspector (HS_HDR_SCENE). Zero-cost passthrough when disabled.";
 >
 {
     pass ClarityH

@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_VerticalPreview.fx  (v1.0.1)
-//  @version 1.0.1
+//  Helesthetic_VerticalPreview.fx  (v1.0.2)
+//  @version 1.0.2
 //  Live 90-Degree Rotated Vertical Previewer & Composition Guide for FFXIV GPose
 //  100% Controlled by Helesthetic Studio Dalamud Plugin (/hstudio)
 //  via HelestheticStudioBridge.addon64 v1.3.3+ (Channel 6: HVP_*)
@@ -139,7 +139,10 @@ namespace HelestheticVerticalPreview
             color = orig.rgb * (1.0 - sideDim);
         }
 
-        // Pixel-space coordinates for crisp 1px lines at any resolution
+        // Pixel-space coordinates with 4K/8K line-width scaling so guides stay crisp when hotsampling
+        float lineScale = clamp(screenH / 1080.0, 1.0, 4.0);
+        float gw = 0.65 * lineScale;
+        float bw = 0.75 * lineScale;
         float2 px = pos.xy;
         float x0 = fx0 * screenW;
         float y0 = fy0 * screenH;
@@ -156,26 +159,27 @@ namespace HelestheticVerticalPreview
             float gm = 0.0;
             bool inGuideRect = (guideScope == 1)
                 ? true
-                : (px.x >= x0 - 1.0 && px.x <= x1 + 1.0 && px.y >= y0 - 1.0 && px.y <= y1 + 1.0);
-            bool inVertSpan = (px.y >= y0 - 1.0 && px.y <= y1 + 1.0);
-            bool inHorizSpan = (guideScope == 1) ? true : (px.x >= x0 - 1.0 && px.x <= x1 + 1.0);
+                : (px.x >= x0 - lineScale && px.x <= x1 + lineScale && px.y >= y0 - lineScale && px.y <= y1 + lineScale);
+            bool inVertSpan = (px.y >= y0 - lineScale && px.y <= y1 + lineScale);
+            bool inHorizSpan = (guideScope == 1) ? true : (px.x >= x0 - lineScale && px.x <= x1 + lineScale);
 
             if (guideMode == 1 || guideMode == 5) // Rule of Thirds (3x3)
             {
                 if (inVertSpan)
                 {
-                    gm = max(gm, LineMask(abs(px.x - (x0 + fw * (1.0 / 3.0))), 0.65));
-                    gm = max(gm, LineMask(abs(px.x - (x0 + fw * (2.0 / 3.0))), 0.65));
+                    gm = max(gm, LineMask(abs(px.x - (x0 + fw * (1.0 / 3.0))), gw));
+                    gm = max(gm, LineMask(abs(px.x - (x0 + fw * (2.0 / 3.0))), gw));
                 }
                 if (inHorizSpan)
                 {
-                    gm = max(gm, LineMask(abs(px.y - (y0 + fh * (1.0 / 3.0))), 0.65));
-                    gm = max(gm, LineMask(abs(px.y - (y0 + fh * (2.0 / 3.0))), 0.65));
+                    gm = max(gm, LineMask(abs(px.y - (y0 + fh * (1.0 / 3.0))), gw));
+                    gm = max(gm, LineMask(abs(px.y - (y0 + fh * (2.0 / 3.0))), gw));
                 }
                 if (guideMode == 5 && inGuideRect)
                 {
-                    float ch = max(SegmentMask(px, float2(cx - 12.0, cy), float2(cx + 12.0, cy), 0.75),
-                                   SegmentMask(px, float2(cx, cy - 12.0), float2(cx, cy + 12.0), 0.75));
+                    float chLen = 12.0 * lineScale;
+                    float ch = max(SegmentMask(px, float2(cx - chLen, cy), float2(cx + chLen, cy), bw),
+                                   SegmentMask(px, float2(cx, cy - chLen), float2(cx, cy + chLen), bw));
                     gm = max(gm, ch);
                 }
             }
@@ -183,25 +187,25 @@ namespace HelestheticVerticalPreview
             {
                 if (inVertSpan)
                 {
-                    gm = max(gm, LineMask(abs(px.x - (x0 + fw * 0.381966)), 0.65));
-                    gm = max(gm, LineMask(abs(px.x - (x0 + fw * 0.618034)), 0.65));
+                    gm = max(gm, LineMask(abs(px.x - (x0 + fw * 0.381966)), gw));
+                    gm = max(gm, LineMask(abs(px.x - (x0 + fw * 0.618034)), gw));
                 }
                 if (inHorizSpan)
                 {
-                    gm = max(gm, LineMask(abs(px.y - (y0 + fh * 0.381966)), 0.65));
-                    gm = max(gm, LineMask(abs(px.y - (y0 + fh * 0.618034)), 0.65));
+                    gm = max(gm, LineMask(abs(px.y - (y0 + fh * 0.381966)), gw));
+                    gm = max(gm, LineMask(abs(px.y - (y0 + fh * 0.618034)), gw));
                 }
             }
             else if (guideMode == 3) // Center Crosshair
             {
-                if (inVertSpan)  gm = max(gm, LineMask(abs(px.x - cx), 0.65));
-                if (inHorizSpan) gm = max(gm, LineMask(abs(px.y - cy), 0.65));
-                gm = max(gm, LineMask(abs(length(px - float2(cx, cy)) - 10.0), 0.75));
+                if (inVertSpan)  gm = max(gm, LineMask(abs(px.x - cx), gw));
+                if (inHorizSpan) gm = max(gm, LineMask(abs(px.y - cy), gw));
+                gm = max(gm, LineMask(abs(length(px - float2(cx, cy)) - 10.0 * lineScale), bw));
             }
             else if (guideMode == 4 && inGuideRect) // Diagonals
             {
-                gm = max(gm, SegmentMask(px, float2(x0, y0), float2(x1, y1), 0.65));
-                gm = max(gm, SegmentMask(px, float2(x1, y0), float2(x0, y1), 0.65));
+                gm = max(gm, SegmentMask(px, float2(x0, y0), float2(x1, y1), gw));
+                gm = max(gm, SegmentMask(px, float2(x1, y0), float2(x0, y1), gw));
             }
             else if (guideMode == 6) // Safe Zone (90%)
             {
@@ -210,9 +214,9 @@ namespace HelestheticVerticalPreview
                 float sx1 = x1 - fw * 0.05;
                 float sy1 = y1 - fh * 0.05;
                 if (px.y >= sy0 && px.y <= sy1)
-                    gm = max(gm, max(LineMask(abs(px.x - sx0), 0.65), LineMask(abs(px.x - sx1), 0.65)));
+                    gm = max(gm, max(LineMask(abs(px.x - sx0), gw), LineMask(abs(px.x - sx1), gw)));
                 if (px.x >= sx0 && px.x <= sx1)
-                    gm = max(gm, max(LineMask(abs(px.y - sy0), 0.65), LineMask(abs(px.y - sy1), 0.65)));
+                    gm = max(gm, max(LineMask(abs(px.y - sy0), gw), LineMask(abs(px.y - sy1), gw)));
             }
 
             if (gm > 0.001)
@@ -223,10 +227,10 @@ namespace HelestheticVerticalPreview
         if (borderAlpha > 0.005)
         {
             float bm = 0.0;
-            if (px.y >= y0 - 1.0 && px.y <= y1 + 1.0)
-                bm = max(bm, max(LineMask(abs(px.x - x0), 0.75), LineMask(abs(px.x - x1), 0.75)));
-            if (px.x >= x0 - 1.0 && px.x <= x1 + 1.0)
-                bm = max(bm, max(LineMask(abs(px.y - y0), 0.75), LineMask(abs(px.y - y1), 0.75)));
+            if (px.y >= y0 - lineScale && px.y <= y1 + lineScale)
+                bm = max(bm, max(LineMask(abs(px.x - x0), bw), LineMask(abs(px.x - x1), bw)));
+            if (px.x >= x0 - lineScale && px.x <= x1 + lineScale)
+                bm = max(bm, max(LineMask(abs(px.y - y0), bw), LineMask(abs(px.y - y1), bw)));
 
             if (bm > 0.001)
                 color = lerp(color, float3(0.88, 0.94, 1.0), bm * borderAlpha * 0.85);

@@ -486,7 +486,7 @@ public sealed class ColorView
                 ImGui.PopStyleColor(2);
                 if (!canStart) ImGui.EndDisabled();
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                    ImGui.SetTooltip("Steps the GPose camera microscopically across your physical lens aperture and accumulates frames in linear RGBA32F.\nProduces 100% real optical bokeh with ZERO hair/transparency haloing.\nRequires: GPose active, Lens DoF ON, and pose/motion frozen.");
+                    ImGui.SetTooltip("Steps the GPose camera microscopically across your physical lens aperture and accumulates frames in linear RGBA16F (50% less 4K/8K VRAM).\nProduces 100% real optical bokeh with ZERO hair/transparency haloing.\nRequires: GPose active, Lens DoF ON, and pose/motion frozen.");
             }
             else
             {
@@ -496,6 +496,12 @@ public sealed class ColorView
                     _stackedDof.StopAndClear("Cleared.");
                 ImGui.PopStyleColor(2);
             }
+
+            bool autoRestack = _stackedDof.AutoRestackOnUpscale;
+            if (ImGui.Checkbox("Auto-Stack on 4K/8K Upscale (XIVWindowResizer)", ref autoRestack))
+                _stackedDof.AutoRestackOnUpscale = autoRestack;
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("When you upscale GPose (e.g. 1.00x -> 2.00x 4K in XIVWindowResizer), waits for ReShade resize to settle then automatically runs Optical Stack.\nResizing back down to 1.00x automatically clears the held stack and resumes live preview!");
 
             if (_stackedDof.Phase is OpticalStackPhase.WarmUp or OpticalStackPhase.Run or OpticalStackPhase.Tail)
             {
@@ -564,6 +570,43 @@ public sealed class ColorView
                 if (SliderWithUndo("AF Zone Radius", ref afr, 0.002f, 0.060f, "%.3f")) opt.AutoFocusRadius = afr;
                 float fspd = opt.FocusSpeed;
                 if (SliderWithUndo("Focus Pull Speed", ref fspd, 0.5f, 20.0f, "%.1f")) opt.FocusSpeed = fspd;
+            }
+        }
+
+        if (ImGui.CollapsingHeader("Portrait Auto-Blur (Keep Entire Subject Sharp)", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            bool pOn = opt.PortraitAutoBlur;
+            if (ImGui.Checkbox("Enable Portrait Auto-Blur (Subject Safe Zone + Max BG Blur)", ref pOn))
+            {
+                _state.PushUndo();
+                opt.PortraitAutoBlur = pOn;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Smartphone-style Portrait Mode using FFXIV's true 32-bit 3D depth:\nKeeps your ENTIRE character (face, hair, hands, outfit, weapon) 100% sharp while melting the background to full Max Blur.\nTip: Switch Debug View to 'CoC Depth Map' — Green = Sharp Subject, Blue = Max Background Blur!");
+
+            if (opt.PortraitAutoBlur)
+            {
+                ImGui.Indent(10f);
+                float sz = opt.PortraitSubjectZone;
+                if (SliderWithUndo("Subject Sharp Zone (m)", ref sz, 0.15f, 5.00f, "%.2f m", 0.75f))
+                    opt.PortraitSubjectZone = sz;
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Depth thickness kept 100% razor-sharp around your character (~0.60-0.90m for solo portrait, ~1.50-2.50m for duo/group).");
+
+                float bf = opt.PortraitBgFalloff;
+                if (SliderWithUndo("Background Falloff (m)", ref bf, 0.10f, 4.00f, "%.2f m", 0.65f))
+                    opt.PortraitBgFalloff = bf;
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Distance behind the subject over which the background smoothly ramps to full Max Blur.\nLower = punchier separation; Higher = gentler floor/ground gradient.");
+
+                bool bFg = opt.PortraitBlurForeground;
+                if (ImGui.Checkbox("Also Blur Near Foreground", ref bFg)) { _state.PushUndo(); opt.PortraitBlurForeground = bFg; }
+                ImGui.SameLine(0, 12);
+                bool aStk = opt.PortraitApplyToStack;
+                if (ImGui.Checkbox("Keep Subject Sharp in Optical Stack", ref aStk)) { _state.PushUndo(); opt.PortraitApplyToStack = aStk; }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("During Stacked Optical DoF, automatically drives the physical stack aperture from Max Blur (ignoring f-number) for full creamy background bokeh while keeping your entire character pin-sharp & 0%-halo on outer hair tips.");
+                ImGui.Unindent(10f);
             }
         }
 

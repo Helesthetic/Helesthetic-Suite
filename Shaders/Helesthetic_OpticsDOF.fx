@@ -1,6 +1,6 @@
 // ============================================================================
-//  Helesthetic_OpticsDOF.fx  (v1.1.0)
-//  @version 1.1.0
+//  Helesthetic_OpticsDOF.fx  (v1.2.4)
+//  @version 1.2.4
 //  Pure Plugin-Driven Physically-Based Camera Optics & Depth of Field Renderer
 //  for FFXIV — 100% Controlled by HelestheticColor Dalamud Plugin (/hcolor)
 //  via HelestheticStudioBridge.addon64 v1.4.0+ (Channel 3: HelestheticOpticsIPC_v1)
@@ -35,7 +35,9 @@ uniform float4 HDB_Focus0   < hidden = true; > = float4(0.50, 0.45, 0.008, 0.0);
 uniform int4   HDB_FocusInt < hidden = true; > = int4(1, 0, 0, 56);                // autoFocus, autoFocusMode, debugMode, samples
 uniform float4 HDB_Bokeh0   < hidden = true; > = float4(0.0, 0.35, 1.0, 8.0);      // bladeRotDeg, bladeCurve, anamorphicRatio, highlightBoost
 uniform float4 HDB_Bokeh1   < hidden = true; > = float4(0.55, 0.15, 0.25, 0.08);   // highlightThresh, edgeBright, catEye, chromAb
-uniform int4   HDB_BokehInt < hidden = true; > = int4(9, 1, 1, 0);                 // blades, useJitter, enablePostFilter, 0
+uniform int4   HDB_BokehInt < hidden = true; > = int4(9, 1, 1, 0);                 // blades, useJitter, enablePostFilter, stackMeta
+uniform float4 HDB_Portrait0 < hidden = true; > = float4(0.0, 0.65, 0.0, 1.0);     // subjectZoneM (0=Off), bgFalloffM, blurForeground, applyToStack
+uniform int    HDB_HasHdrScene < hidden = true; > = 0;                             // Engine v2.0 Phase 4: 1 when HS_HDR_SCENE is bound
 
 namespace HelestheticOpticsDOF
 {
@@ -132,18 +134,32 @@ namespace HelestheticOpticsDOF
         MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
     };
 
-    // Engine v2.0 Phase 1: Full-Res Linear RGBA32F Optical Stack Accumulator (0% cost when idle)
-    texture StackAccumTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA32F; };
+    // Engine v2.0 Phase 1 + 4K/8K Optimization: Linear RGBA16F Running-Mean Optical Stack
+    // Cuts 4K/8K VRAM in half (132 MB @ 4K vs 265 MB RGBA32F) with exact FP16 frame counts up to 2048!
+    texture StackAccumTex { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
     sampler sStackAccum   { Texture = StackAccumTex; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
 
-    texture StackPrevTex  { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA32F; };
+    texture StackPrevTex  { Width = BUFFER_WIDTH; Height = BUFFER_HEIGHT; Format = RGBA16F; };
     sampler sStackPrev    { Texture = StackPrevTex; AddressU = CLAMP; AddressV = CLAMP; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
 
     texture StackEpochPrevTex { Width = 1; Height = 1; Format = R32F; };
     sampler sStackEpochPrev   { Texture = StackEpochPrevTex; MagFilter = POINT; MinFilter = POINT; MipFilter = POINT; };
 
+    // Engine v2.0 Phase 4: Optional Pre-Tonemap Linear HDR Scene texture (bound by Bridge v1.6.6+)
+    texture TexHSHdrScene : HS_HDR_SCENE;
+    sampler sHSHdrScene
+    {
+        Texture = TexHSHdrScene;
+        AddressU = CLAMP; AddressV = CLAMP;
+        MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = POINT;
+    };
+
     uint GetStackMode()  { return uint(HDB_BokehInt.w) & 3u; }
     uint GetStackEpoch() { return (uint(HDB_BokehInt.w) >> 4u) & 16777215u; }
+
+    // 4K/8K Hotsampling Resolution Scale (1.0 at 1080p, 2.0 at 4K, 4.0 at 8K)
+    float GetResScale()      { return clamp(float(BUFFER_HEIGHT) / 1080.0, 0.5, 4.0); }
+    float GetScaledMaxBlur() { return clamp(HDB_Lens1.y, 4.0, 80.0) * GetResScale(); }
 
     static const float3 LUMA_W      = float3(0.2126, 0.7152, 0.0722);
     static const float  TWO_PI      = 6.28318531;
@@ -157,6 +173,36 @@ namespace HelestheticOpticsDOF
     float3 LinearToSRGB(float3 c)
     {
         return pow(max(c, 0.0), 1.0 / 2.2);
+    }
+
+    // Engine v2.0 Phase 4: Inject true Pre-Tonemap HDR headroom (>1.0) into linear BackBuffer
+    // while keeping StudioLight, SSGI, Darkroom dimming & 3D Neon 100% preserved!
+    float3 SampleHdrEnhancedLinear(float2 uv)
+    {
+        float3 sdrLin = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb);
+        if (HDB_HasHdrScene == 0)
+            return sdrLin;
+
+        float3 hdrRaw = tex2Dlod(sHSHdrScene, float4(uv, 0, 0)).rgb;
+        hdrRaw = (any(isnan(hdrRaw)) || any(isinf(hdrRaw))) ? float3(0.0, 0.0, 0.0) : clamp(hdrRaw, 0.0, 24.0);
+
+        float3 hdrExcess = min(max(hdrRaw - 1.0, 0.0), 14.0);
+        float  sdrPeak   = max(sdrLin.r, max(sdrLin.g, sdrLin.b));
+        float  gate      = smoothstep(0.32, 0.78, sdrPeak);
+        return sdrLin + hdrExcess * gate;
+    }
+
+    // Smooth highlight knee returning >1.0 HDR bokeh orbs gently into SDR without altering [0..0.92]
+    float3 CompressHdrToSdrLinear(float3 lin)
+    {
+        if (HDB_HasHdrScene == 0)
+            return lin;
+        float peak = max(lin.r, max(lin.g, lin.b));
+        if (peak <= 0.92)
+            return lin;
+        float excess  = peak - 0.92;
+        float newPeak = 0.92 + 0.08 * (excess / (excess + 0.35));
+        return lin * (newPeak / max(peak, 1e-5));
     }
 
     float GetFocusMeters()
@@ -274,9 +320,39 @@ namespace HelestheticOpticsDOF
         float sensorWidth = clamp(HDB_Lens0.z, 8.0, 70.0);
         float farMeters   = max(HDB_Lens0.w, 5.0);
         float blurScale   = clamp(HDB_Lens1.x, 0.05, 2.0);
-        float maxBlur     = clamp(HDB_Lens1.y, 4.0, 80.0);
+        float maxBlur     = GetScaledMaxBlur();
 
         float depth = ReShade::GetLinearizedDepth(uv);
+
+        // Portrait Auto-Blur Mode (Smartphone-style Subject Safe Zone + Max Background Blur)
+        float subjectZoneM = HDB_Portrait0.x;
+        if (subjectZoneM > 0.01)
+        {
+            float focusM   = max(GetFocusMeters(), 0.15);
+            float depthM   = max(depth * farMeters, 0.05);
+            float falloff  = max(HDB_Portrait0.y, 0.08);
+            bool  blurFg   = (HDB_Portrait0.z > 0.5);
+
+            float nearEdge = max(focusM - subjectZoneM * 0.75, 0.05);
+            float farEdge  = focusM + subjectZoneM;
+
+            if (depthM >= nearEdge && depthM <= farEdge)
+                return float4(0.0, 0.0, 0.0, 1.0);
+
+            if (depthM > farEdge)
+            {
+                float t    = saturate((depthM - farEdge) / falloff);
+                float ramp = t * t * (3.0 - 2.0 * t);
+                return float4(ramp * maxBlur, 0.0, 0.0, 1.0);
+            }
+
+            if (!blurFg)
+                return float4(0.0, 0.0, 0.0, 1.0);
+
+            float tFg    = saturate((nearEdge - depthM) / max(falloff * 0.75, 0.08));
+            float rampFg = tFg * tFg * (3.0 - 2.0 * tFg);
+            return float4(-rampFg * maxBlur, 0.0, 0.0, 1.0);
+        }
 
         float f  = focalLength;
         float S1 = max(GetFocusMeters() * 1000.0, f + 1.0);
@@ -303,10 +379,10 @@ namespace HelestheticOpticsDOF
         float2 uv2 = uv + float2(-ht.x,  ht.y);
         float2 uv3 = uv + float2( ht.x,  ht.y);
 
-        float3 c0 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv0, 0, 0)).rgb);
-        float3 c1 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv1, 0, 0)).rgb);
-        float3 c2 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv2, 0, 0)).rgb);
-        float3 c3 = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv3, 0, 0)).rgb);
+        float3 c0 = SampleHdrEnhancedLinear(uv0);
+        float3 c1 = SampleHdrEnhancedLinear(uv1);
+        float3 c2 = SampleHdrEnhancedLinear(uv2);
+        float3 c3 = SampleHdrEnhancedLinear(uv3);
 
         float coc0 = tex2Dlod(sFullCoC, float4(uv0, 0, 0)).x;
         float coc1 = tex2Dlod(sFullCoC, float4(uv1, 0, 0)).x;
@@ -336,8 +412,9 @@ namespace HelestheticOpticsDOF
         if (HDB_Active != 1 || GetStackMode() != 0u)
             discard;
 
-        float maxBlur = clamp(HDB_Lens1.y, 4.0, 80.0);
-        float stepU   = ReShade::PixelSize.x * max(4.0, maxBlur / 10.0);
+        float rs      = GetResScale();
+        float maxBlur = GetScaledMaxBlur();
+        float stepU   = ReShade::PixelSize.x * max(4.0 * rs, maxBlur / 10.0);
 
         float maxFg = 0.0;
         [unroll]
@@ -355,8 +432,9 @@ namespace HelestheticOpticsDOF
         if (HDB_Active != 1 || GetStackMode() != 0u)
             discard;
 
-        float maxBlur = clamp(HDB_Lens1.y, 4.0, 80.0);
-        float stepV   = ReShade::PixelSize.y * max(4.0, maxBlur / 10.0);
+        float rs      = GetResScale();
+        float maxBlur = GetScaledMaxBlur();
+        float stepV   = ReShade::PixelSize.y * max(4.0 * rs, maxBlur / 10.0);
 
         float maxFg = 0.0;
         [unroll]
@@ -386,7 +464,7 @@ namespace HelestheticOpticsDOF
         if (searchRadius < 0.5)
             return float4(center.rgb, 0.0);
 
-        float maxBlur        = clamp(HDB_Lens1.y, 4.0, 80.0);
+        float maxBlur        = GetScaledMaxBlur();
         int   samples        = clamp(HDB_FocusInt.w, 16, 192);
         float bladeRotRad    = HDB_Bokeh0.x * 0.0174532925;
         float bladeCurvature = saturate(HDB_Bokeh0.y);
@@ -508,10 +586,11 @@ namespace HelestheticOpticsDOF
         if (HDB_BokehInt.z == 0)
             return center;
 
+        float rs        = GetResScale();
         float cCoC      = tex2Dlod(sHalfColorPt, float4(uv, 0, 0)).a;
         float cR        = abs(cCoC);
         float fgDilated = tex2Dlod(sFgDilate, float4(uv, 0, 0)).x;
-        float smoothAmt = smoothstep(0.75, 2.5, max(cR, fgDilated));
+        float smoothAmt = smoothstep(0.75 * rs, 2.5 * rs, max(cR, fgDilated));
         if (smoothAmt <= 0.001)
             return center;
 
@@ -585,29 +664,35 @@ namespace HelestheticOpticsDOF
         return (b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11) / wSum;
     }
 
-    // Engine v2.0 Phase 1: Linear RGBA32F Multi-Frame Optical Stack Passes
+    // Engine v2.0 Phase 1: Linear RGBA16F Multi-Frame Optical Stack Passes (Highlight-Boost Weighted, 0-copy Hold)
     float4 PS_StackAccum(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
         uint sm = GetStackMode();
-        if (HDB_Active != 1 || sm == 0u)
+        // During Hold (sm == 2u), StackAccumTex already holds the finalized stack -> discard for 0 MB/frame bandwidth!
+        if (HDB_Active != 1 || sm != 1u)
             discard;
 
-        if (sm == 2u) // Hold finalized optical stack cleanly on screen
-            return tex2Dlod(sStackPrev, float4(uv, 0, 0));
+        float3 frameLin  = SampleHdrEnhancedLinear(uv);
+        float  hlBoost   = max(HDB_Bokeh0.w, 0.0);
+        float  hlThresh  = saturate(HDB_Bokeh1.x);
+        float  frameLuma = dot(frameLin, LUMA_W);
+        float  w         = clamp(1.0 + (hlBoost * smoothstep(hlThresh, 1.0, frameLuma)) / (1.0 + frameLuma * 0.25), 1.0, 16.0);
 
-        float3 frameLin  = SRGBToLinear(tex2Dlod(ReShade::BackBuffer, float4(uv, 0, 0)).rgb);
         float  prevEpoch = tex2Dlod(sStackEpochPrev, float4(0.5, 0.5, 0, 0)).x;
         float  curEpoch  = float(GetStackEpoch());
         if (abs(prevEpoch - curEpoch) > 0.5)
-            return float4(frameLin, 1.0);
+            return float4(frameLin, w);
 
-        float4 prev = tex2Dlod(sStackPrev, float4(uv, 0, 0));
-        return float4(prev.rgb + frameLin, prev.a + 1.0);
+        float4 prev    = tex2Dlod(sStackPrev, float4(uv, 0, 0));
+        float  wSumNew = prev.a + w;
+        float3 newMean = lerp(prev.rgb, frameLin, w / max(wSumNew, 1e-4));
+        return float4(newMean, wSumNew);
     }
 
     float4 PS_StackCopy(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
-        if (HDB_Active != 1 || GetStackMode() == 0u)
+        // Only mirror StackAccumTex -> StackPrevTex while actively accumulating (sm == 1u); 0 MB/frame during Hold!
+        if (HDB_Active != 1 || GetStackMode() != 1u)
             discard;
         return tex2Dlod(sStackAccum, float4(uv, 0, 0));
     }
@@ -634,20 +719,55 @@ namespace HelestheticOpticsDOF
         {
             float4 acc = tex2Dlod(sStackAccum, float4(uv, 0, 0));
             if (acc.a >= 0.5)
-                return float4(LinearToSRGB(acc.rgb / acc.a), 1.0);
+            {
+                float3 stackLin = CompressHdrToSdrLinear(acc.rgb);
+
+                // Portrait Auto-Blur Subject Keep-Sharp during Hold (sm == 2u):
+                // Keeps interior body/face/hands/outfit 100% pin-sharp from the center frame while
+                // preserving 0%-halo physical HDR optical bokeh on outer 1-2px hair tips & background!
+                if (sm == 2u && HDB_Portrait0.x > 0.01 && HDB_Portrait0.w > 0.5)
+                {
+                    float farMeters    = max(HDB_Lens0.w, 5.0);
+                    float focusM       = max(GetFocusMeters(), 0.15);
+                    float subjectZoneM = HDB_Portrait0.x;
+                    float falloff      = max(HDB_Portrait0.y, 0.08);
+                    float nearEdge     = max(focusM - subjectZoneM * 0.75, 0.05);
+                    float farEdge      = focusM + subjectZoneM;
+
+                    float dC = ReShade::GetLinearizedDepth(uv) * farMeters;
+                    float2 px = ReShade::PixelSize * 1.5 * GetResScale();
+                    float dMax = max(dC, max(
+                        max(ReShade::GetLinearizedDepth(uv + float2( px.x,  0.0)) * farMeters,
+                            ReShade::GetLinearizedDepth(uv + float2(-px.x,  0.0)) * farMeters),
+                        max(ReShade::GetLinearizedDepth(uv + float2( 0.0,  px.y)) * farMeters,
+                            ReShade::GetLinearizedDepth(uv + float2( 0.0, -px.y)) * farMeters)));
+
+                    float inNear = (HDB_Portrait0.z > 0.5)
+                        ? smoothstep(nearEdge - falloff * 0.35, nearEdge + 0.05, dC)
+                        : 1.0;
+                    float inFar  = 1.0 - smoothstep(farEdge - 0.08, farEdge + falloff * 0.40, dMax);
+                    float keepSharp = saturate(inNear * inFar);
+
+                    float3 sharpLin = SRGBToLinear(sharpSRGB);
+                    stackLin = lerp(stackLin, sharpLin, keepSharp);
+                }
+
+                return float4(LinearToSRGB(stackLin), 1.0);
+            }
             return float4(sharpSRGB, 1.0);
         }
 
+        float rs      = GetResScale();
         float fullCoC = tex2Dlod(sFullCoC, float4(uv, 0, 0)).x;
         float cR      = abs(fullCoC);
-        float maxBlur = clamp(HDB_Lens1.y, 4.0, 80.0);
+        float maxBlur = GetScaledMaxBlur();
         int   dbgMode = HDB_FocusInt.z;
 
         // Debug 1: CoC Depth Map (Red = Near, Green = Sharp Focus Plane, Blue = Far)
         if (dbgMode == 1)
         {
             float k = saturate(cR / maxBlur);
-            float3 dbg = (cR < 0.5) ? float3(0.1, 0.85, 0.25)
+            float3 dbg = (cR < 0.5 * rs) ? float3(0.1, 0.85, 0.25)
                        : (fullCoC < 0.0 ? float3(1.0, 0.2, 0.2) * (0.3 + k) : float3(0.2, 0.45, 1.0) * (0.3 + k));
             return float4(dbg, 1.0);
         }
@@ -655,11 +775,11 @@ namespace HelestheticOpticsDOF
         float4 bokeh    = SampleUpsampledBokeh(uv, fullCoC);
         float3 sharpLin = SRGBToLinear(sharpSRGB);
 
-        float bgBlend = smoothstep(0.75, 2.25, fullCoC);
-        float fgBlend = max(bokeh.a, smoothstep(0.5, 2.0, -fullCoC));
+        float bgBlend = smoothstep(0.75 * rs, 2.25 * rs, fullCoC);
+        float fgBlend = max(bokeh.a, smoothstep(0.5 * rs, 2.0 * rs, -fullCoC));
         float blend   = lerp(fgBlend, 1.0, bgBlend);
 
-        float3 finalColor = LinearToSRGB(lerp(sharpLin, bokeh.rgb, blend));
+        float3 finalColor = LinearToSRGB(CompressHdrToSdrLinear(lerp(sharpLin, bokeh.rgb, blend)));
 
         // Debug 2: AF Point & Target-Lock Reticle Overlay
         if (dbgMode == 2)
@@ -703,8 +823,8 @@ namespace HelestheticOpticsDOF
 //  TECHNIQUE
 // ============================================================================
 technique Helesthetic_OpticsDOF <
-    ui_label = "Helesthetic Optics DOF v1.1.0 (Plugin-Driven + Optical Stack)";
-    ui_tooltip = "100% Plugin-Driven Camera Optics Depth of Field & GPose Stacked Optical Bokeh controlled via /hcolor (HelestheticStudioBridge v1.6.5+). Features Camera Sensor Sync, Live FOV Focal Length, 3D Target Eye-AF, and zero-cost passthrough outside GPose.";
+    ui_label = "Helesthetic Optics DOF v1.2.4 (Plugin-Driven + Portrait Auto-Blur + HDR Stack)";
+    ui_tooltip = "100% Plugin-Driven Camera Optics Depth of Field, Portrait Auto-Blur (Subject Keep-Sharp) & GPose Stacked Optical Bokeh controlled via /hcolor (HelestheticStudioBridge v1.6.8+). Features 4K/8K scaling, RGBA16F optical stack, Native Pre-Tonemap HDR Bokeh (HS_HDR_SCENE), and zero-cost passthrough outside GPose.";
 >
 {
     pass Focus

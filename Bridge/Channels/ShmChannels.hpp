@@ -106,6 +106,8 @@ struct ColorUniforms
     effect_uniform_variable finish1 = { 0 };      // (shadowProtect, highlightProtect, chromaControl, 0)
     effect_uniform_variable userHSL = { 0 };
     effect_uniform_variable curveLUT = { 0 };
+    effect_uniform_variable hasHdrScene = { 0 };   // Engine v2.0 Phase 4: 1 when HS_HDR_SCENE is bound
+    effect_uniform_variable hdrInspector = { 0 };  // Engine v2.0 Phase 4: 0=Off, 1=HDR Heatmap, 2=Raw Linear HDR
 
     bool resolved = false;
 };
@@ -137,6 +139,8 @@ struct OpticsUniforms
     effect_uniform_variable bokeh0   = { 0 };
     effect_uniform_variable bokeh1   = { 0 };
     effect_uniform_variable bokehInt = { 0 };
+    effect_uniform_variable portrait0 = { 0 };     // (subjectZoneM [0=Off], bgFalloffM, blurForeground, applyToStack)
+    effect_uniform_variable hasHdrScene = { 0 };   // Engine v2.0 Phase 4: 1 when HS_HDR_SCENE is bound
     bool resolved = false;
 };
 
