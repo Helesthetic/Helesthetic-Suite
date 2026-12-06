@@ -56,10 +56,6 @@
       <Link>BundledShaders\Helesthetic_StudioLight.fx</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="..\Shaders\Helesthetic_Stage3D.fx" Condition="Exists('..\Shaders\Helesthetic_Stage3D.fx')">
-      <Link>BundledShaders\Helesthetic_Stage3D.fx</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
     <None Include="..\Shaders\Helesthetic_SSGI_Studio.fx" Condition="Exists('..\Shaders\Helesthetic_SSGI_Studio.fx')">
       <Link>BundledShaders\Helesthetic_SSGI_Studio.fx</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

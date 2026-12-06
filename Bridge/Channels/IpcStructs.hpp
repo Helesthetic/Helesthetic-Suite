@@ -76,27 +76,6 @@ static constexpr uint32_t HVP_STATUS_MAGIC    = 0x48565331u; // 'HVS1'
 static constexpr uint32_t HVP_STATUS_VERSION  = 1u;
 static constexpr const wchar_t *HVP_STATUS_PREFIX = L"Local\\HelestheticVertPrevStatus_v1";
 
-// ============================================================================
-//  CHANNEL 7 â€” HELESTHETIC STAGE & 3D PROP/SDF ENGINE (IPC v2 PID-SCOPED, 16 PROPS)
-// ============================================================================
-static constexpr uint32_t HST_IPC_MAGIC       = 0x48535432u; // 'HST2'
-static constexpr uint32_t HST_IPC_VERSION     = 2u;
-static constexpr int      HST_MAX_PROPS       = 16;
-static constexpr const wchar_t *HST_IPC_PREFIX    = L"Local\\HelestheticStageIPC_v2";
-
-static constexpr uint32_t HST_STATUS_MAGIC    = 0x48545331u; // 'HTS1'
-static constexpr uint32_t HST_STATUS_VERSION  = 1u;
-static constexpr const wchar_t *HST_STATUS_PREFIX = L"Local\\HelestheticStageStatus_v1";
-
-// Dynamic Dual-Zone HD 3D Text SDF Atlas (2048x2048 RGBA8: 16-bit RG SDF + BA smooth float32 normals!)
-static constexpr uint32_t HSTX_IPC_MAGIC      = 0x48535458u; // 'HSTX'
-static constexpr uint32_t HSTX_IPC_VERSION    = 4u;          // v4: 2048x2048 RGBA8 Dual-Zone 16-bit RG + BA normal
-static constexpr uint32_t HSTX_ATLAS_W        = 2048u;
-static constexpr uint32_t HSTX_ATLAS_H        = 2048u;
-static constexpr uint32_t HSTX_BPP            = 4u;          // 4 bytes/pixel (RGBA8 - primary native ReShade 6 pass-through)
-static constexpr uint32_t HSTX_ATLAS_BYTES    = HSTX_ATLAS_W * HSTX_ATLAS_H * HSTX_BPP;
-static constexpr const wchar_t *HSTX_IPC_PREFIX   = L"Local\\HelestheticStageText_v4";
-
 #pragma pack(push, 4)
 
 // --- Channel 1 Structs (100% Unchanged for Backward Compatibility) ---
@@ -396,81 +375,6 @@ struct HVPBridgeStatusV1
     uint32_t pad;
 };
 
-// --- Channel 7 Structs (Helesthetic Stage & 3D Prop/SDF Engine IPC v1) ---
-struct HSStagePropV1
-{
-    int32_t enabled;       // 0/1
-    int32_t shapeType;     // 0=Cyclorama Cove, 1=Flat Backdrop, 2..6=Reserved SDF Primitives/Text
-    int32_t styleMode;     // Cyclorama: 0=Seamless Cove, 1=2-Tone Gradient, 2=Infinite Solid, 3=Chroma Key
-    int32_t flags;         // bit0=Wireframe, bit1=ReceiveLighting, bit2=CastGroundShadow
-
-    float viewPos[4];      // xyz = View-Space anchor (floor center), w = width / radius
-    float viewRight[4];    // xyz = View-Space local +X, w = height / coveRadius
-    float viewUp[4];       // xyz = View-Space local +Y, w = depth / wallDist
-    float viewFwd[4];      // xyz = View-Space local +Z (wall back dir), w = subjectCutoffDist
-
-    float baseColor[4];    // rgb = Primary sRGB, a = roughness (0.1..1.0)
-    float accentColor[4];  // rgb = Secondary/Gradient sRGB, a = metallic/emissive
-    float params0[4];      // x = lightResponse (0..1.5), y = groundShadow (0..1), z = edgeFeather, w = groundShadowRadius
-};
-
-struct HSStageDataV1
-{
-    uint32_t magic;             // 'HST1'
-    uint32_t version;           // 1
-    uint32_t sequence;
-    uint32_t active;            // 0 = Off/Passthrough, 1 = Active, 2 = Standby
-
-    uint32_t requestEnableSeq;  // 1-Click Auto-Enable Helesthetic_Stage3D
-    int32_t  propCount;         // 0..8
-    int32_t  selectedPropIdx;   // -1..7
-    int32_t  debugView;         // 0=Final, 1=Cutout Mask, 2=Stage Normals, 3=Stage Depth
-
-    float    fovDegrees;
-    float    depthScale;
-    float    skyCutoff;
-    float    showWireframes;    // 0/1
-
-    float    subjectViewPos[4]; // xyz = Character feet/root in View-Space, w = subjectViewDepth
-
-    // Reserved for Fase 2 (3D Floor Mist / Atmosphere)
-    float    mistParams0[4];    // x=enabled, y=density, z=height, w=startDist
-    float    mistParams1[4];    // rgb=mistColor, a=lightReact
-    float    mistParams2[4];    // x=noiseStrength, y=noiseScale, z=seed, w=floorOffsetY
-
-    HSStagePropV1 props[HST_MAX_PROPS];
-};
-
-struct HSStageStatusV1
-{
-    uint32_t magic;             // 'HTS1'
-    uint32_t version;           // 1
-    uint32_t bridgeHeartbeat;
-    uint32_t shaderState;       // 0 = Not Loaded, 1 = Loaded Disabled, 2 = Loaded & Enabled
-    uint32_t effectsEnabled;
-    uint32_t bridgeVersion;
-    uint32_t hasUniforms;
-    uint32_t pad;
-};
-
-struct HSStageTextHeaderV1
-{
-    uint32_t magic;             // 'HSTX'
-    uint32_t version;           // 2
-    uint32_t sequence;          // seqlock (odd = writing, even = stable)
-    uint32_t width;             // 1024
-    uint32_t height;            // 1024
-    uint32_t slotCount;         // 4
-    uint32_t spreadPx;          // 12
-    uint32_t bytesPerPixel;     // 2 (R16_UNORM)
-};
-
-struct HSStageTextShmV1
-{
-    HSStageTextHeaderV1 hdr;
-    uint8_t pixels[HSTX_ATLAS_BYTES];
-};
-
 #pragma pack(pop)
 
 static_assert(sizeof(HOBridgeDataV1) == 136, "HOBridgeDataV1 size mismatch");
@@ -479,9 +383,4 @@ static_assert(sizeof(HGBridgeDataV1) == 136, "HGBridgeDataV1 size mismatch");
 static_assert(sizeof(HGBridgeStatusV1) == 32, "HGBridgeStatusV1 size mismatch");
 static_assert(sizeof(HGRBridgeDataV1) == 120, "HGRBridgeDataV1 size mismatch");
 static_assert(sizeof(HGRBridgeStatusV1) == 32, "HGRBridgeStatusV1 size mismatch");
-static_assert(sizeof(HSStagePropV1) == 128, "HSStagePropV1 size mismatch");
-static_assert(sizeof(HSStageDataV1) == 112 + HST_MAX_PROPS * 128, "HSStageDataV1 size mismatch");
-static_assert(sizeof(HSStageStatusV1) == 32, "HSStageStatusV1 size mismatch");
-static_assert(sizeof(HSStageTextHeaderV1) == 32, "HSStageTextHeaderV1 size mismatch");
-static_assert(sizeof(HSStageTextShmV1) == 32 + HSTX_ATLAS_BYTES, "HSStageTextShmV1 size mismatch");
 

@@ -45,9 +45,6 @@ struct StudioUniforms
     effect_uniform_variable arrShadCfg = { 0 };
     effect_uniform_variable arrFlags = { 0 };
     effect_uniform_variable arrIesLut = { 0 };
-    effect_uniform_variable stageMask0 = { 0 };    // active, cutoffZ, feather, replaceFloor
-    effect_uniform_variable stageFloorPos = { 0 }; // propPos.xyz, 0
-    effect_uniform_variable stageFloorUp = { 0 };  // propUp.xyz, 0
     effect_uniform_variable hasGBuffer = { 0 };    // Engine v2.0 Phase 3: 1 when HS_GBUF_RT0..2 are bound
     effect_uniform_variable camRight = { 0 };      // Engine v2.0 Phase 3B: World->View camera basis X
     effect_uniform_variable camUp = { 0 };         // Engine v2.0 Phase 3B: World->View camera basis Y
@@ -238,61 +235,6 @@ struct VerticalPreviewUniforms
 static VerticalPreviewUniforms g_vu;
 static HVPBridgeDataV1 g_lastVertPrevSnap = {};
 static bool            g_hasLastVertPrevSnap = false;
-
-// ============================================================================
-//  GLOBAL STATE â€” CHANNEL 7 (STAGE & 3D PROP/SDF ENGINE)
-// ============================================================================
-static HANDLE g_sShmHandle = nullptr;
-static const HSStageDataV1 *g_sShmView = nullptr;
-static uint32_t g_sLastSeq = 0;
-static uint32_t g_sStaleFrames = 999;
-
-static HANDLE g_sStatusHandle = nullptr;
-static HSStageStatusV1 *g_sStatusView = nullptr;
-static uint32_t g_sStatusHeartbeat = 0;
-static uint32_t g_sLastEnableReqSeq = 0;
-static bool     g_sHasInitEnableReq = false;
-
-static HANDLE g_sTextShmHandle = nullptr;
-static const HSStageTextShmV1 *g_sTextShmView = nullptr;
-static uint32_t g_sTextLastSeq = 0;
-static std::vector<uint8_t> g_sTextCopyBuf;
-
-struct StageUniforms
-{
-    effect_technique technique = { 0 };
-    effect_technique techniqueProps = { 0 }; // Helesthetic_Stage3D_Props (runs AFTER StudioLight for 100% solid 3D Text/Props!)
-    effect_texture_variable textSdfTex     = { 0 }; // 1024x1024 R16 HD 3D Text SDF Atlas
-    effect_uniform_variable active         = { 0 };
-    effect_uniform_variable metaInt        = { 0 }; // propCount, selectedPropIdx, debugView, lightCount
-    effect_uniform_variable camParams      = { 0 }; // fov, depthScale, skyCutoff, showWireframes
-    effect_uniform_variable subjectPos     = { 0 }; // xyz=subjectViewPos, w=subjectDepth
-    effect_uniform_variable lightGlobals   = { 0 }; // masterExpEV, lightActive, 0, 0
-    effect_uniform_variable mistParams0    = { 0 };
-    effect_uniform_variable mistParams1    = { 0 };
-    effect_uniform_variable mistParams2    = { 0 };
-
-    effect_uniform_variable propMeta       = { 0 }; // int4[8]: enabled, shapeType, styleMode, flags
-    effect_uniform_variable propPos        = { 0 }; // float4[8]
-    effect_uniform_variable propRight      = { 0 }; // float4[8]
-    effect_uniform_variable propUp         = { 0 }; // float4[8]
-    effect_uniform_variable propFwd        = { 0 }; // float4[8]
-    effect_uniform_variable propColA       = { 0 }; // float4[8]
-    effect_uniform_variable propColB       = { 0 }; // float4[8]
-    effect_uniform_variable propParams0    = { 0 }; // float4[8]
-
-    // Shared 20 Studio Lights (pushed from g_lastStudioSnap so 3D props react to live studio lights!)
-    effect_uniform_variable lightMeta      = { 0 }; // int4[20]: enabled, type, gobo, castShadow
-    effect_uniform_variable lightPosInt    = { 0 }; // float4[20]: viewPos.xyz, intensity
-    effect_uniform_variable lightTgtSize   = { 0 }; // float4[20]: viewTarget.xyz, size
-    effect_uniform_variable lightColKel    = { 0 }; // float4[20]: color.rgb, kelvin
-    effect_uniform_variable lightCone      = { 0 }; // float4[20]: range, spotAngle, spotSoftness, extraParam
-    bool resolved = false;
-};
-
-static StageUniforms g_su;
-static HSStageDataV1 g_lastStageSnap = {};
-static bool          g_hasLastStageSnap = false;
 
 // ============================================================================
 //  SHARED MEMORY HELPERS â€” CHANNEL 1 (STUDIO LIGHT)
@@ -754,113 +696,5 @@ static void CloseVertPrevStatusMemory()
         g_vStatusView = nullptr;
     }
     if (g_vStatusHandle != nullptr) { CloseHandle(g_vStatusHandle); g_vStatusHandle = nullptr; }
-}
-
-// ============================================================================
-//  SHARED MEMORY HELPERS â€” CHANNEL 7 (STAGE & 3D PROP/SDF ENGINE)
-// ============================================================================
-static bool TryOpenStageSharedMemory()
-{
-    if (g_sShmView != nullptr)
-        return true;
-
-    wchar_t mapName[96];
-    MakePidMapName(mapName, HST_IPC_PREFIX);
-    g_sShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName);
-    if (g_sShmHandle == nullptr)
-        return false;
-
-    g_sShmView = static_cast<const HSStageDataV1 *>(
-        MapViewOfFile(g_sShmHandle, FILE_MAP_READ, 0, 0, sizeof(HSStageDataV1)));
-
-    if (g_sShmView == nullptr)
-    {
-        CloseHandle(g_sShmHandle);
-        g_sShmHandle = nullptr;
-        return false;
-    }
-
-    reshade::log_message(reshade::log_level::info,
-        "HelestheticUnifiedBridge v1.4.0: Connected to Channel 7 (HelestheticStage IPC v1).");
-    return true;
-}
-
-static void CloseStageSharedMemory()
-{
-    if (g_sShmView != nullptr) { UnmapViewOfFile(g_sShmView); g_sShmView = nullptr; }
-    if (g_sShmHandle != nullptr) { CloseHandle(g_sShmHandle); g_sShmHandle = nullptr; }
-}
-
-static bool TryOpenStageTextSharedMemory()
-{
-    if (g_sTextShmView != nullptr)
-        return true;
-
-    wchar_t mapName[96];
-    MakePidMapName(mapName, HSTX_IPC_PREFIX);
-    g_sTextShmHandle = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName);
-    if (g_sTextShmHandle == nullptr)
-        return false;
-
-    g_sTextShmView = static_cast<const HSStageTextShmV1 *>(
-        MapViewOfFile(g_sTextShmHandle, FILE_MAP_READ, 0, 0, sizeof(HSStageTextShmV1)));
-
-    if (g_sTextShmView == nullptr)
-    {
-        CloseHandle(g_sTextShmHandle);
-        g_sTextShmHandle = nullptr;
-        return false;
-    }
-
-    g_sTextLastSeq = 0;
-    reshade::log_message(reshade::log_level::info,
-        "HelestheticUnifiedBridge v1.5.0: Connected to Stage 3D Text SDF Atlas IPC.");
-    return true;
-}
-
-static void CloseStageTextSharedMemory()
-{
-    if (g_sTextShmView != nullptr) { UnmapViewOfFile(g_sTextShmView); g_sTextShmView = nullptr; }
-    if (g_sTextShmHandle != nullptr) { CloseHandle(g_sTextShmHandle); g_sTextShmHandle = nullptr; }
-    g_sTextLastSeq = 0;
-    g_sTextCopyBuf.clear();
-    g_sTextCopyBuf.shrink_to_fit();
-}
-
-static bool TryOpenStageStatusMemory()
-{
-    if (g_sStatusView != nullptr)
-        return true;
-
-    wchar_t mapName[96];
-    MakePidMapName(mapName, HST_STATUS_PREFIX);
-    g_sStatusHandle = CreateFileMappingW(
-        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(HSStageStatusV1), mapName);
-    if (g_sStatusHandle == nullptr)
-        return false;
-
-    g_sStatusView = static_cast<HSStageStatusV1 *>(
-        MapViewOfFile(g_sStatusHandle, FILE_MAP_WRITE, 0, 0, sizeof(HSStageStatusV1)));
-
-    if (g_sStatusView == nullptr)
-    {
-        CloseHandle(g_sStatusHandle);
-        g_sStatusHandle = nullptr;
-        return false;
-    }
-
-    std::memset(g_sStatusView, 0, sizeof(HSStageStatusV1));
-    return true;
-}
-
-static void CloseStageStatusMemory()
-{
-    if (g_sStatusView != nullptr)
-    {
-        std::memset(g_sStatusView, 0, sizeof(HSStageStatusV1));
-        UnmapViewOfFile(g_sStatusView);
-        g_sStatusView = nullptr;
-    }
-    if (g_sStatusHandle != nullptr) { CloseHandle(g_sStatusHandle); g_sStatusHandle = nullptr; }
 }
 

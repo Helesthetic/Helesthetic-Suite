@@ -27,7 +27,7 @@ public sealed class StudioConfig : IPluginConfiguration
     public bool HideWithGameUi { get; set; } = true; // Scroll Lock hides window cleanly for screenshots
     public float GizmoScale { get; set; } = 1.00f;   // 0.50 .. 1.75
     public bool AutoHideGizmosOutsideLighting { get; set; } = false;
-    public bool SnapRotation45 { get; set; } = false; // Global 45-deg rotation snap (Lighting & Stage 3D)
+    public bool SnapRotation45 { get; set; } = false; // Global 45-deg rotation snap (Lighting & GI)
 
     // --- 3. Default Module Guards & Behavior ---
     public bool DefaultSsgiGposeOnly { get; set; } = true;

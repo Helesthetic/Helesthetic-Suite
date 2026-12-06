@@ -1,5 +1,5 @@
 // ============================================================================
-//  HelestheticStudioBridge.cpp  (v1.6.0 — Modular 8-Channel Bridge + Engine v2.0)
+//  HelestheticStudioBridge.cpp  (v1.6.5 — Modular 7-Channel Bridge + Engine v2.0)
 //  ReShade 6.0+ (API v10+) Add-on Bridge for Helesthetic Studio:
 //    - Channel 1: HelestheticStudio  (GPose 20-Light Studio Lighting IPC v6)
 //    - Channel 2: HelestheticColor   (Camera ISP & Color Grading Studio IPC v2)
@@ -7,13 +7,12 @@
 //    - Channel 4: HelestheticSSGI    (Live-FOV & Motion-Aware SSGI/AO IPC v2)
 //    - Channel 5: HelestheticGodRays (3D-Tracked Screen-Space GodRays IPC v1)
 //    - Channel 6: HelestheticVertPrev(Live 90 deg Upright Vertical Previewer IPC v1)
-//    - Channel 7: HelestheticStage   (Stage & 3D Prop/SDF Engine IPC v2)
 //    - Channel 8: HelestheticEngineV2(Phase 0 Telemetry & 1-Frame Render Pass Logger)
 //
 //  Modular Layout (Single-TU Unity Build via build_bridge.bat):
 //    - Core/BridgeCommon.hpp       : Lifecycle guards, PID MMF naming, Seqlock, clamping
-//    - Channels/IpcStructs.hpp     : Channel 1-7 packed ABI structs + static_asserts
-//    - Channels/ShmChannels.hpp    : Channel 1-7 shared memory state & Open/Close helpers
+//    - Channels/IpcStructs.hpp     : Channel 1-6 packed ABI structs + static_asserts
+//    - Channels/ShmChannels.hpp    : Channel 1-6 shared memory state & Open/Close helpers
 //    - Channels/UniformUpdates.hpp : Uniform resolution, setters & per-frame updates
 //    - Channels/PresentStatus.hpp  : OnPresent status reporting & 1-click auto-enable
 //    - Engine/EngineV2Types.hpp    : Channel 8 Engine v2.0 ABI structs + static_asserts
@@ -108,7 +107,6 @@ static void OnBeginEffects(effect_runtime *runtime, command_list *, resource_vie
 
     UpdateGodRaysChannel(runtime, frameTick);
     UpdateVertPrevChannel(runtime, frameTick);
-    UpdateStageChannel(runtime, frameTick);
 }
 
 static void OnPresent(effect_runtime *runtime)
@@ -188,8 +186,6 @@ static int32_t InitBridgeInternal(HMODULE addonMod, HMODULE reshadeMod)
     TryOpenGodRaysSharedMemory();
     TryOpenVertPrevStatusMemory();
     TryOpenVertPrevSharedMemory();
-    TryOpenStageStatusMemory();
-    TryOpenStageSharedMemory();
     TryOpenEngineV2StatusMemory();
     TryOpenEngineV2ConfigMemory();
 
@@ -263,14 +259,12 @@ static void ShutdownBridgeInternal()
     g_hasLastSsgiSnap = false;
     g_hasLastGodRaysSnap = false;
     g_hasLastVertPrevSnap = false;
-    g_hasLastStageSnap = false;
     g_hasInitEnableReq = false;
     g_cHasInitEnableReq = false;
     g_oHasInitEnableReq = false;
     g_gHasInitEnableReq = false;
     g_rHasInitEnableReq = false;
     g_vHasInitEnableReq = false;
-    g_sHasInitEnableReq = false;
     g_hasInitReloadReq = false;
 
     CloseSharedMemory();
@@ -286,9 +280,6 @@ static void ShutdownBridgeInternal()
     CloseGodRaysStatusMemory();
     CloseVertPrevSharedMemory();
     CloseVertPrevStatusMemory();
-    CloseStageSharedMemory();
-    CloseStageTextSharedMemory();
-    CloseStageStatusMemory();
     CloseEngineV2ConfigMemory();
     CloseEngineV2StatusMemory();
 }

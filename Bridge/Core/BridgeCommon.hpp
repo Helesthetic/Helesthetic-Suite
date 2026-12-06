@@ -15,7 +15,7 @@ using namespace reshade::api;
 
 extern "C" __declspec(dllexport) const char *NAME = "Helesthetic Unified Bridge v1.6.5";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "v1.6.5 - Unified 8-Channel ReShade Bridge for Helesthetic Studio (20 Studio Lights + Stage 3D + ColorStudio + OpticsDOF Optical Stack + Live-FOV SSGI + 3D GodRays + Vertical Previewer + Engine v2.0 Native Pre-UI & PBR G-Buffer).";
+    "v1.6.5 - Unified 7-Channel ReShade Bridge for Helesthetic Studio (20 Studio Lights + ColorStudio + OpticsDOF Optical Stack + Live-FOV SSGI + 3D GodRays + Vertical Previewer + Engine v2.0 Native Pre-UI & PBR G-Buffer).";
 
 static constexpr uint32_t HS_BRIDGE_VERSION = 10605u; // v1.6.5 (Phase 1 Stacked Optical DoF pass-through)
 

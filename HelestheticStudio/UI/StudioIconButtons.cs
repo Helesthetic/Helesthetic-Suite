@@ -94,75 +94,6 @@ public static class StudioIconButtons
         return clicked;
     }
 
-    public static bool DrawStageToggleButton(string id, ToggleVisualState state, Vector2 size, string tooltip)
-    {
-        Vector2 origin = ImGui.GetCursorScreenPos();
-        Vector2 maxPos = origin + size;
-
-        bool clicked = ImGui.InvisibleButton(id, size);
-        bool hovered = ImGui.IsItemHovered();
-        bool held    = ImGui.IsItemActive();
-
-        var dl = ImGui.GetWindowDrawList();
-        DrawButtonFrame(dl, origin, maxPos, state, hovered, held,
-            activeBorder: new Vector4(0.26f, 0.86f, 1.00f, 0.95f),
-            activeFill:   new Vector4(0.09f, 0.21f, 0.26f, 1.00f));
-
-        Vector2 c = (origin + maxPos) * 0.5f;
-        float unit = MathF.Min(size.X, size.Y);
-        float s = unit * 0.30f;
-
-        uint stroke, softFill, accentCore;
-        if (state == ToggleVisualState.Active)
-        {
-            stroke     = U32(0.32f, 0.92f, 1.00f, 1.00f);
-            softFill   = U32(0.24f, 0.84f, 1.00f, 0.26f);
-            accentCore = U32(0.75f, 0.98f, 1.00f, 0.95f);
-            // Soft cyan stage glow
-            dl.AddCircleFilled(c, s * 1.15f, U32(0.22f, 0.84f, 1.00f, 0.14f), 20);
-        }
-        else if (state == ToggleVisualState.Standby)
-        {
-            stroke     = U32(1.00f, 0.78f, 0.32f, 0.86f);
-            softFill   = U32(1.00f, 0.78f, 0.32f, 0.16f);
-            accentCore = U32(1.00f, 0.84f, 0.45f, 0.80f);
-        }
-        else
-        {
-            float alpha = hovered ? 0.84f : 0.58f;
-            stroke     = U32(0.74f, 0.78f, 0.84f, alpha);
-            softFill   = U32(0.62f, 0.66f, 0.72f, alpha * 0.24f);
-            accentCore = U32(0.78f, 0.82f, 0.88f, alpha * 0.85f);
-        }
-
-        // Vector 3D Cyclorama Stage Floor + Curved Back Wall + Isometric Prop Diamond
-        Vector2 fl = c + new Vector2(-s * 1.05f,  s * 0.78f);
-        Vector2 fr = c + new Vector2( s * 1.05f,  s * 0.78f);
-        Vector2 bl = c + new Vector2(-s * 0.72f,  s * 0.10f);
-        Vector2 br = c + new Vector2( s * 0.72f,  s * 0.10f);
-        Vector2 tl = c + new Vector2(-s * 0.72f, -s * 0.82f);
-        Vector2 tr = c + new Vector2( s * 0.72f, -s * 0.82f);
-
-        dl.AddQuadFilled(bl, br, fr, fl, softFill);
-        dl.AddQuad(tl, tr, br, bl, stroke, 1.35f);
-        dl.AddLine(bl, fl, stroke, 1.35f);
-        dl.AddLine(br, fr, stroke, 1.35f);
-        dl.AddLine(fl, fr, stroke, 1.50f);
-
-        // Centered floating 3D isometric prop diamond
-        Vector2 dTop = c + new Vector2( 0f, -s * 0.50f);
-        Vector2 dRgt = c + new Vector2( s * 0.38f, -s * 0.22f);
-        Vector2 dBot = c + new Vector2( 0f,  s * 0.06f);
-        Vector2 dLft = c + new Vector2(-s * 0.38f, -s * 0.22f);
-        dl.AddQuadFilled(dTop, dRgt, dBot, dLft, softFill);
-        dl.AddQuad(dTop, dRgt, dBot, dLft, accentCore, 1.15f);
-
-        if (hovered && !string.IsNullOrEmpty(tooltip))
-            ImGui.SetTooltip(tooltip);
-
-        return clicked;
-    }
-
     public static bool DrawCameraDofButton(string id, ToggleVisualState state, Vector2 size, string tooltip)
     {
         Vector2 origin = ImGui.GetCursorScreenPos();
@@ -935,29 +866,26 @@ public static class StudioIconButtons
     // ========================================================================
     //  STUDIO v2.0 — PERSISTENT WORKSPACE SWITCHER (HUB | LIGHTING | COLOR | SETTINGS)
     // ========================================================================
-    public static int DrawWorkspaceSwitcher(int activeMode, bool lightingLive, bool colorLive, bool stageLive = false)
+    public static int DrawWorkspaceSwitcher(int activeMode, bool lightingLive, bool colorLive)
     {
         float availW = ImGui.GetContentRegionAvail().X;
         const float gap = 4f;
         const float h = 28f;
         float hubW = 32f;  // Icon-only Home button (symmetric with Settings Gear!)
         float gearW = 32f;
-        float remW = MathF.Max(220f, availW - hubW - gearW - gap * 4f);
+        float remW = MathF.Max(180f, availW - hubW - gearW - gap * 3f);
 
         // Proportional width allocation based on actual text + icon + live dot widths
-        // so all 3 module tabs have balanced breathing room and never clip.
+        // so both module tabs have balanced breathing room and never clip.
         const string lightLabel = "Lighting & GI";
-        const string stageLabel = "Stage & 3D";
         const string colorLabel = "Camera & Color";
 
         float wLightRaw = ImGui.CalcTextSize(lightLabel).X + 34f + (lightingLive ? 9f : 0f);
-        float wStageRaw = ImGui.CalcTextSize(stageLabel).X + 34f + (stageLive    ? 9f : 0f);
         float wColorRaw = ImGui.CalcTextSize(colorLabel).X + 34f + (colorLive    ? 9f : 0f);
-        float sumRaw = MathF.Max(1f, wLightRaw + wStageRaw + wColorRaw);
+        float sumRaw = MathF.Max(1f, wLightRaw + wColorRaw);
 
         float wLight = MathF.Floor(remW * (wLightRaw / sumRaw));
-        float wStage = MathF.Floor(remW * (wStageRaw / sumRaw));
-        float wColor = MathF.Max(70f, remW - wLight - wStage);
+        float wColor = MathF.Max(80f, remW - wLight);
 
         var dl = ImGui.GetWindowDrawList();
 
@@ -971,12 +899,6 @@ public static class StudioIconButtons
         if (DrawSwitcherPill("##ws_light", lightLabel, new Vector2(wLight, h), activeMode == 1,
             new Vector4(1.00f, 0.78f, 0.28f, 1f), lightingLive, 1, dl))
             activeMode = 1;
-
-        ImGui.SameLine(0, gap);
-        // 4: Stage & 3D (Modular 3D Prop / Cyclorama / SDF Engine)
-        if (DrawSwitcherPill("##ws_stage", stageLabel, new Vector2(wStage, h), activeMode == 4,
-            new Vector4(0.24f, 0.84f, 1.00f, 1f), stageLive, 3, dl))
-            activeMode = 4;
 
         ImGui.SameLine(0, gap);
         // 2: Camera & Color
@@ -1132,22 +1054,6 @@ public static class StudioIconButtons
                 dl.AddLine(ic + dir * 4.2f, ic + dir * 6.0f, uFg, 1.25f);
             }
         }
-        else if (iconKind == 3) // Isometric 3D Stage Cube icon (Stage & 3D)
-        {
-            Vector2 top = ic + new Vector2(0f, -5.4f);
-            Vector2 rgt = ic + new Vector2(4.8f, -2.6f);
-            Vector2 lft = ic + new Vector2(-4.8f, -2.6f);
-            Vector2 mid = ic + new Vector2(0f, 0.2f);
-            Vector2 bR  = ic + new Vector2(4.8f, 2.8f);
-            Vector2 bL  = ic + new Vector2(-4.8f, 2.8f);
-            Vector2 bot = ic + new Vector2(0f, 5.4f);
-            dl.AddQuad(top, rgt, mid, lft, uFg, 1.25f);
-            dl.AddLine(lft, bL, uFg, 1.25f);
-            dl.AddLine(rgt, bR, uFg, 1.25f);
-            dl.AddLine(mid, bot, uFg, 1.25f);
-            dl.AddLine(bL, bot, uFg, 1.25f);
-            dl.AddLine(bR, bot, uFg, 1.25f);
-        }
         else // Mini RGB triangle discs (Camera & Color)
         {
             dl.AddCircleFilled(ic + new Vector2(0f, -2.5f), 2.4f, active ? U32(1f, 0.30f, 0.34f, 0.92f) : uFg, 12);
@@ -1175,7 +1081,7 @@ public static class StudioIconButtons
     public static bool DrawHubModuleCard(
         string id,
         Vector2 size,
-        int emblemKind, // 0 = Lighting & GI, 1 = Camera & Color, 2 = Stage & 3D
+        int emblemKind, // 0 = Lighting & GI, 1 = Camera & Color
         string title,
         string subtitle,
         string line1,
@@ -1243,31 +1149,6 @@ public static class StudioIconButtons
             dl.AddCircle(pG, cr, U32(0.65f, 1.00f, 0.76f, 0.95f), 24, 1.3f);
             dl.AddCircle(pB, cr, U32(0.68f, 0.85f, 1.00f, 0.95f), 24, 1.3f);
             dl.AddCircleFilled(ec + new Vector2(0f, 1.2f), 3.2f, U32(1f, 1f, 1f, 0.72f), 16);
-        }
-        else // emblemKind == 2: 3D Virtual Stage / Cyclorama Cove + 3D Prop Cube
-        {
-            uint cyan     = U32(0.28f, 0.88f, 1.00f, hov ? 1.00f : 0.92f);
-            uint cyanSoft = U32(0.28f, 0.88f, 1.00f, 0.22f);
-            // Cyclorama perspective stage floor & curved back wall silhouette
-            Vector2 fl = ec + new Vector2(-18f,  12f);
-            Vector2 fr = ec + new Vector2( 18f,  12f);
-            Vector2 bl = ec + new Vector2(-12f,   1f);
-            Vector2 br = ec + new Vector2( 12f,   1f);
-            Vector2 tl = ec + new Vector2(-12f, -15f);
-            Vector2 tr = ec + new Vector2( 12f, -15f);
-            dl.AddQuadFilled(bl, br, fr, fl, cyanSoft);
-            dl.AddQuad(tl, tr, br, bl, cyan, 1.6f);
-            dl.AddLine(bl, fl, cyan, 1.6f);
-            dl.AddLine(br, fr, cyan, 1.6f);
-            dl.AddLine(fl, fr, cyan, 1.8f);
-            // Center 3D isometric prop diamond hovering on stage
-            Vector2 top = ec + new Vector2( 0f, -9f);
-            Vector2 rgt = ec + new Vector2( 7f, -4f);
-            Vector2 bot = ec + new Vector2( 0f,  1f);
-            Vector2 lft = ec + new Vector2(-7f, -4f);
-            dl.AddQuadFilled(top, rgt, bot, lft, U32(0.65f, 0.95f, 1.00f, 0.35f));
-            dl.AddQuad(top, rgt, bot, lft, U32(0.85f, 0.98f, 1.00f, 0.98f), 1.4f);
-            dl.AddLine(bot, ec + new Vector2(0f, 7f), U32(0.85f, 0.98f, 1.00f, 0.80f), 1.3f);
         }
 
         // Centered typography

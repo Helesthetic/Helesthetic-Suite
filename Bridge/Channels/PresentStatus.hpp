@@ -1,11 +1,10 @@
 #pragma once
 
 // ============================================================================
-//  PRESENT CALLBACK â€” STATUS REPORTING & 1-CLICK ENABLE FOR ALL 5 CHANNELS
+//  PRESENT CALLBACK - STATUS REPORTING & 1-CLICK ENABLE FOR ALL 6 CHANNELS
 // ============================================================================
 static void UpdateChannelsPresentStatus(effect_runtime *runtime, uint32_t presentTick)
 {
-
     if (!g_u.resolved || (g_u.technique.handle == 0 && (presentTick % 60u) == 0u))
         ResolveStudioUniforms(runtime);
     if (!g_cu.resolved || (g_cu.technique.handle == 0 && (presentTick % 60u) == 15u))
@@ -18,8 +17,6 @@ static void UpdateChannelsPresentStatus(effect_runtime *runtime, uint32_t presen
         ResolveGodRaysUniforms(runtime);
     if (!g_vu.resolved || (g_vu.technique.handle == 0 && (presentTick % 60u) == 56u))
         ResolveVertPrevUniforms(runtime);
-    if (!g_su.resolved || (g_su.technique.handle == 0 && (presentTick % 60u) == 58u))
-        ResolveStageUniforms(runtime);
 
     if (g_shmView == nullptr && (presentTick % 30u) == 1u)
         TryOpenSharedMemory();
@@ -33,8 +30,6 @@ static void UpdateChannelsPresentStatus(effect_runtime *runtime, uint32_t presen
         TryOpenGodRaysSharedMemory();
     if (g_vShmView == nullptr && (presentTick % 30u) == 29u)
         TryOpenVertPrevSharedMemory();
-    if (g_sShmView == nullptr && (presentTick % 30u) == 27u)
-        TryOpenStageSharedMemory();
 
     bool effectsOn = runtime->get_effects_state();
 
@@ -271,33 +266,31 @@ static void UpdateChannelsPresentStatus(effect_runtime *runtime, uint32_t presen
                 if (seqLow != 0u)
                 {
                     const bool forceFull = (rsnap.requestReloadSeq & 0x01000000u) != 0u;
-                    uint32_t targetMask = (rsnap.requestReloadSeq >> 16) & 0x7Fu;
+                    uint32_t targetMask = (rsnap.requestReloadSeq >> 16) & 0x3Fu;
                     if (targetMask == 0u)
-                        targetMask = 0x7Fu; // Default: all 7 Helesthetic core shaders
+                        targetMask = 0x3Fu; // Default: all 6 Helesthetic core shaders
 
-                    static constexpr const char *kCoreEffectNames[7] = {
+                    static constexpr const char *kCoreEffectNames[6] = {
                         "Helesthetic_StudioLight.fx",
                         "Helesthetic_ColorStudio.fx",
                         "Helesthetic_OpticsDOF.fx",
                         "Helesthetic_SSGI_Studio.fx",
                         "Helesthetic_GodRays.fx",
                         "Helesthetic_VerticalPreview.fx",
-                        "Helesthetic_Stage3D.fx",
                     };
-                    const bool coreLoaded[7] = {
+                    const bool coreLoaded[6] = {
                         g_u.technique.handle  != 0,
                         g_cu.technique.handle != 0,
                         g_ou.technique.handle != 0,
                         g_gu.technique.handle != 0,
                         g_ru.technique.handle != 0,
                         g_vu.technique.handle != 0,
-                        g_su.technique.handle != 0,
                     };
 
                     bool needFullReload = forceFull;
                     if (!needFullReload)
                     {
-                        for (int i = 0; i < 7; ++i)
+                        for (int i = 0; i < 6; ++i)
                         {
                             if ((targetMask & (1u << i)) != 0u && !coreLoaded[i])
                             {
@@ -318,7 +311,7 @@ static void UpdateChannelsPresentStatus(effect_runtime *runtime, uint32_t presen
                     else
                     {
                         // Smart Fast Reload: scoped per-effect preprocessor toggle preserves shader cache for all 100+ other shaders
-                        for (int i = 0; i < 7; ++i)
+                        for (int i = 0; i < 6; ++i)
                         {
                             if ((targetMask & (1u << i)) == 0u || !coreLoaded[i])
                                 continue;
@@ -399,57 +392,5 @@ static void UpdateChannelsPresentStatus(effect_runtime *runtime, uint32_t presen
         vst.hasUniforms     = (g_vu.active.handle != 0) ? 1u : 0u;
         vst.pad             = 0u;
         std::memcpy(g_vStatusView, &vst, sizeof(HVPBridgeStatusV1));
-    }
-
-    // --- Channel 7 (Stage & 3D Prop/SDF Engine) Status & 1-Click Auto-Enable ---
-    uint32_t stageShaderState = 0;
-    if (g_su.technique.handle != 0)
-        stageShaderState = runtime->get_technique_state(g_su.technique) ? 2u : 1u;
-
-    if (g_sShmView != nullptr)
-    {
-        HSStageDataV1 ssnap;
-        if (TryReadSeqlock(g_sShmView, ssnap) && ssnap.magic == HST_IPC_MAGIC && ssnap.version == HST_IPC_VERSION)
-        {
-            if (!g_sHasInitEnableReq)
-            {
-                g_sHasInitEnableReq = true;
-                g_sLastEnableReqSeq = ssnap.requestEnableSeq;
-            }
-            else if (ssnap.requestEnableSeq != g_sLastEnableReqSeq)
-            {
-                g_sLastEnableReqSeq = ssnap.requestEnableSeq;
-                if (ssnap.requestEnableSeq != 0)
-                {
-                    if (!effectsOn) { runtime->set_effects_state(true); effectsOn = true; }
-                    if (g_su.technique.handle != 0 && stageShaderState == 1u)
-                    {
-                        runtime->set_technique_state(g_su.technique, true);
-                        stageShaderState = 2u;
-                    }
-                    if (g_su.techniqueProps.handle != 0 && !runtime->get_technique_state(g_su.techniqueProps))
-                    {
-                        runtime->set_technique_state(g_su.techniqueProps, true);
-                    }
-                }
-            }
-        }
-    }
-
-    if (g_sStatusView == nullptr && (presentTick % 30u) == 27u)
-        TryOpenStageStatusMemory();
-
-    if (g_sStatusView != nullptr)
-    {
-        HSStageStatusV1 sst;
-        sst.magic           = HST_STATUS_MAGIC;
-        sst.version         = HST_STATUS_VERSION;
-        sst.bridgeHeartbeat = ++g_sStatusHeartbeat;
-        sst.shaderState     = stageShaderState;
-        sst.effectsEnabled  = effectsOn ? 1u : 0u;
-        sst.bridgeVersion   = HS_BRIDGE_VERSION;
-        sst.hasUniforms     = (g_su.active.handle != 0) ? 1u : 0u;
-        sst.pad             = 0u;
-        std::memcpy(g_sStatusView, &sst, sizeof(HSStageStatusV1));
     }
 }

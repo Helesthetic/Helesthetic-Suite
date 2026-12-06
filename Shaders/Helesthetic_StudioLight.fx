@@ -77,9 +77,6 @@ uniform float4 HSB_Params[HSL_MAX_LIGHTS]  < hidden = true; >; // x = range, y =
 uniform float4 HSB_ShadCfg[HSL_MAX_LIGHTS] < hidden = true; >; // x = shadowStrength, y = shadowSoftness, z = wrapSoftness
 uniform int4   HSB_Flags[HSL_MAX_LIGHTS]   < hidden = true; >; // x = enabled, y = type, z = gobo/slot, w = castShadow
 uniform float4 HSB_IesLUT[32]              < hidden = true; >; // 4 IES slots x 8 float4 (32 polar samples each, 0..180 deg)
-uniform float4 HSB_StageMask0              < hidden = true; > = float4(0.0, 100.0, 0.05, 0.0); // active, cutoffZ, feather, replaceFloor
-uniform float4 HSB_StageFloorPos           < hidden = true; > = float4(0.0, 0.0, 3.0, 0.0);    // viewPos.xyz, 0
-uniform float4 HSB_StageFloorUp            < hidden = true; > = float4(0.0, 1.0, 0.0, 0.0);    // viewUp.xyz, 0
 uniform int    HSB_HasGBuffer              < hidden = true; > = 0;                             // Engine v2.0 Phase 3: 1 = HS_GBUF_RT0..2 bound
 uniform float4 HSB_CamRight                < hidden = true; > = float4(1.0, 0.0, 0.0, 0.0);    // World->View Camera Right.xyz, w = valid
 uniform float4 HSB_CamUp                   < hidden = true; > = float4(0.0, 1.0, 0.0, 0.0);    // World->View Camera Up.xyz
@@ -2877,30 +2874,6 @@ namespace HelestheticStudioLight
             combined = origLinear * ambientMult + studioLight * bgLightMult;
         }
 
-        // Stage3D -> StudioLight Pipeline Sync: preserve already-lit Virtual Cyclorama from Stage3D
-        // (immune to SceneDimming/old room walls) while rendering 3D Neon & Light Wireframes ON TOP of it!
-        if (HSB_StageMask0.x > 0.5)
-        {
-            float stCut = HSB_StageMask0.y;
-            float stFth = max(HSB_StageMask0.z, 0.005);
-            float stDepthMask = smoothstep(stCut - stFth, stCut + stFth, neonSceneZ);
-            float stFloorMask = 0.0;
-            if (HSB_StageMask0.w > 0.5 && neonSceneZ < 1e4)
-            {
-                float3 stViewP = GetViewPos(uv, neonDepth);
-                float3 stUp    = normalize(HSB_StageFloorUp.xyz + 1e-5);
-                float  stLocY  = dot(stViewP - HSB_StageFloorPos.xyz, stUp);
-                stFloorMask = (1.0 - smoothstep(-0.015, 0.035 + stFth * 0.18, stLocY)) * smoothstep(0.25, 0.55, neonSceneZ);
-            }
-            float stageBgMask = max(stDepthMask, stFloorMask);
-            if (stageBgMask > 0.001)
-            {
-                combined = lerp(combined, origLinear, stageBgMask);
-                if (stageBgMask > 0.5)
-                    neonSceneZ = 1e5; // Replaced room walls must not clip 3D Neon or Light Wireframes in front of Cyclorama
-            }
-        }
-
         // Single unified Visible 3D Neon pass (never duplicated across sky/scene branches!)
         combined += EvaluateVisibleNeon(uv, neonSceneZ);
 
@@ -2931,7 +2904,7 @@ namespace HelestheticStudioLight
     // ========================================================================
     technique Helesthetic_StudioLight <
         ui_label = "Helesthetic Studio Light v1.6.3";
-        ui_tooltip = "v1.6.3 - Pure Plugin-Driven 20-Light GPose Studio Renderer (8 Dynamic Shadow Slots, V-Ray Plane Light, Real IESNA LM-63 .ies Import, World-Locked C1-Smooth 3D Spiral/Double-Helix/Vortex Neon, Exact 3D Ring/Halo Neon, Stage3D Cyclorama Sync & 1px Hair-Safe Depth).";
+        ui_tooltip = "v1.6.3 - Pure Plugin-Driven 20-Light GPose Studio Renderer (8 Dynamic Shadow Slots, V-Ray Plane Light, Real IESNA LM-63 .ies Import, World-Locked C1-Smooth 3D Spiral/Double-Helix/Vortex Neon, Exact 3D Ring/Halo Neon & 1px Hair-Safe Depth).";
     >
     {
         pass Normals

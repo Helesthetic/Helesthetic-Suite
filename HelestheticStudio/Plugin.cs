@@ -17,7 +17,6 @@ public sealed class Plugin : IDalamudPlugin
     private const string CmdStudio = "/hstudio";
     private const string CmdAlt    = "/helesthetic";
     private const string CmdLight  = "/hlight";
-    private const string CmdStage  = "/hstage";
     private const string CmdColor  = "/hcolor";
     private const string CmdGrade  = "/hgrade";
 
@@ -40,7 +39,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly SsgiBridgeIpc? _ssgiIpc;
     private readonly GodRaysBridgeIpc? _godRaysIpc;
     private readonly VerticalPreviewBridgeIpc? _vertPrevIpc;
-    private readonly StageBridgeIpc? _stageIpc;
     private readonly EngineV2BridgeIpc? _engineV2Ipc;
     private readonly StackedDofController? _stackedDof;
     private readonly IesProfileManager? _iesManager;
@@ -56,7 +54,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly StudioState _studioState = new();
     private readonly SsgiState _ssgiState = new();
     private readonly GodRaysState _godRaysState = new();
-    private readonly StageState _stageState = new();
     private readonly ColorState _colorState = new();
     private readonly CameraCatalog _cameraCatalog = new();
 
@@ -70,7 +67,6 @@ public sealed class Plugin : IDalamudPlugin
 
     // Modular Workspaces
     private readonly LightingView _lightingView;
-    private readonly StageView _stageView;
     private readonly ColorView _colorView;
 
     // Full-Scene Presets
@@ -81,12 +77,10 @@ public sealed class Plugin : IDalamudPlugin
 
     // Live UI & Bridge Status
     private bool _windowOpen = false;
-    private int _workspaceMode = 0; // 0 = Studio Hub, 1 = Lighting & GI, 2 = Camera & Color, 3 = Settings, 4 = Stage & 3D
+    private int _workspaceMode = 0; // 0 = Studio Hub, 1 = Lighting & GI, 2 = Camera & Color, 3 = Settings
     private int _hubSubTab = 0;     // 0 = Full Scene Presets, 1 = User Guide, 2 = Patch Notes
     private bool _popoutLighting = false;
-    private bool _popoutStage = false;
     private bool _popoutColor = false;
-    private int _lastFocusedGizmoWorkspace = 1; // 1 = Lighting & GI, 4 = Stage & 3D
     private bool _wasInGpose = false;
     private bool _prevLightOn, _prevSsgiOn, _prevGodRaysOn, _prevColorOn, _prevDofOn;
     private float _lastEffectiveFocalMm = 50f;
@@ -98,7 +92,6 @@ public sealed class Plugin : IDalamudPlugin
     private ShaderConnectionStatus _ssgiStatus = ShaderConnectionStatus.BridgeNotInstalled;
     private ShaderConnectionStatus _godRaysStatus = ShaderConnectionStatus.BridgeNotInstalled;
     private ShaderConnectionStatus _vertPrevStatus = ShaderConnectionStatus.BridgeNotInstalled;
-    private ShaderConnectionStatus _stageStatus = ShaderConnectionStatus.BridgeNotInstalled;
 
     private uint _lightEnableReqSeq = 0;
     private uint _colorEnableReqSeq = 0;
@@ -158,7 +151,6 @@ public sealed class Plugin : IDalamudPlugin
             _ssgiIpc    = new SsgiBridgeIpc();
             _godRaysIpc = new GodRaysBridgeIpc();
             _vertPrevIpc = new VerticalPreviewBridgeIpc();
-            _stageIpc = new StageBridgeIpc();
             _engineV2Ipc = new EngineV2BridgeIpc(_configRoot);
             _stackedDof = new StackedDofController(sigScanner, gameInterop, pluginLog);
             _iesManager = new IesProfileManager(Path.Combine(_configRoot, "IESProfiles"));
@@ -174,7 +166,6 @@ public sealed class Plugin : IDalamudPlugin
             _verticalPreviewer = new VerticalPreviewerOverlay(_bridgeLoader.ReShadeBasePath);
 
             _lightingView = new LightingView(_studioState, _ssgiState, _godRaysState, _cam, _clientState, _targetManager, _objectTable, _lightPresetDir, _iesManager, keyState);
-            _stageView    = new StageView(_stageState, _studioState, _cam, _clientState, _targetManager, _objectTable, keyState, _stageIpc?.TextBaker);
             _colorView    = new ColorView(_colorState, _cameraCatalog, _cam, _clientState, _colorPresetDir, _stackedDof);
 
             ApplyConfigOnStartup();
@@ -328,14 +319,6 @@ public sealed class Plugin : IDalamudPlugin
         {
             HelpMessage = "Open Helesthetic Studio directly in Lighting & GI mode."
         });
-        TryRegisterCommand(CmdStage, new CommandInfo((_, _) =>
-        {
-            if (_windowOpen && _workspaceMode == 4) _windowOpen = false;
-            else { _workspaceMode = 4; _windowOpen = true; }
-        })
-        {
-            HelpMessage = "Open Helesthetic Studio directly in Stage & 3D (Cyclorama / 3D Props) mode."
-        });
         TryRegisterCommand(CmdColor, new CommandInfo((_, _) =>
         {
             if (_windowOpen && _workspaceMode == 2) _windowOpen = false;
@@ -403,7 +386,6 @@ public sealed class Plugin : IDalamudPlugin
         SafeDispose(_iesManager);
         SafeDispose(_stackedDof);
         SafeDispose(_engineV2Ipc);
-        SafeDispose(_stageIpc);
         SafeDispose(_vertPrevIpc);
         SafeDispose(_godRaysIpc);
         SafeDispose(_ssgiIpc);
@@ -469,7 +451,6 @@ public sealed class Plugin : IDalamudPlugin
         _ssgiStatus     = _ssgiIpc.PollStatus();
         _godRaysStatus  = _godRaysIpc.PollStatus();
         _vertPrevStatus = _vertPrevIpc?.PollStatus() ?? ShaderConnectionStatus.BridgeNotInstalled;
-        _stageStatus    = _stageIpc?.PollStatus() ?? ShaderConnectionStatus.BridgeNotInstalled;
         _engineV2Ipc?.PollStatus();
 
         // Detect completion of a 1-Click ReShade/GShade reload triggered from the plugin
@@ -519,11 +500,10 @@ public sealed class Plugin : IDalamudPlugin
         bool godRaysActive  = _godRaysState.Enabled && (!_godRaysState.GposeOnly || inGpose);
         bool vertPrevActive = _config.VerticalPreviewEnabled
                            && (!_config.VerticalPreviewGposeOnly || inGpose);
-        bool stageActive    = _stageState.Enabled && (!_stageState.GposeOnly || inGpose) && _stageState.HasActiveProps();
 
         // Single 1x/frame FFXIVClientStructs 3D camera + target tracker update
         var opt = _colorState.ActiveLook.Optics;
-        if (lightActive || dofActive || ssgiActive || godRaysActive || vertPrevActive || stageActive || _windowOpen)
+        if (lightActive || dofActive || ssgiActive || godRaysActive || vertPrevActive || _windowOpen)
             _cam.Update(_targetManager, _objectTable, opt.TargetHeadOffsetY);
 
         // --- Channel 1: StudioLight (GPose 20-Light World-Space Lighting) ---
@@ -582,14 +562,6 @@ public sealed class Plugin : IDalamudPlugin
                 _vertPrevEnableReqSeq);
         }
 
-        // --- Channel 7: Stage & 3D Prop/SDF Engine (Virtual Cyclorama & Future 3D Props/Mist) ---
-        if (_stageIpc != null)
-        {
-            Vector3 subjFeet = _stageView.GetSubjectFeetWorld();
-            float multiActorDepth = _stageView.GetMultiActorMaxViewDepth(subjFeet);
-            _stageIpc.WriteFrame(_stageState, _studioState, _cam, subjFeet, inGpose, _studioState.PhotoModeHideGizmos, multiActorDepth);
-        }
-
         // --- Channel 8: Engine v2.0 Telemetry & 1-Frame Render Pass Logger ---
         if (_engineV2Ipc != null)
         {
@@ -600,7 +572,6 @@ public sealed class Plugin : IDalamudPlugin
             if (_ssgiState.Enabled && (!_ssgiState.GposeOnly || inGpose)) activeMask |= (1u << 3);
             if (_godRaysState.Enabled && (!_godRaysState.GposeOnly || inGpose)) activeMask |= (1u << 4);
             if (vertPrevActive) activeMask |= (1u << 5);
-            if (_stageState.Enabled) activeMask |= (1u << 6);
             uint featureFlags = 0u;
             if (_config.EnableNativePreUi) featureFlags |= EngineV2BridgeIpc.FeatureFlagPreUi;
             if (_config.EnableGBufferCapture) featureFlags |= EngineV2BridgeIpc.FeatureFlagGBuffer;
@@ -958,23 +929,12 @@ public sealed class Plugin : IDalamudPlugin
             LogDrawException(ex);
         }
 
-        // Draw 3D ImGuizmo when active in GPose (automatically switches between Lighting & Stage 3D props,
-        // including when both modules are open side-by-side via Pop-Out Multi-Window!)
+        // Draw 3D ImGuizmo when active in GPose
         try
         {
             bool lightingVisible = (_windowOpen && _workspaceMode == 1 && !_popoutLighting) || _popoutLighting;
-            bool stageVisible    = (_windowOpen && _workspaceMode == 4 && !_popoutStage)    || _popoutStage;
-            bool useStageGizmo   = stageVisible && (!lightingVisible || _lastFocusedGizmoWorkspace == 4);
-
-            if (useStageGizmo)
-            {
-                _stageView.DrawViewportGizmo(_config.SnapRotation45, _config.GizmoScale);
-            }
-            else
-            {
-                bool hideGizmoForTab = _config.AutoHideGizmosOutsideLighting && !lightingVisible;
-                _lightingView.DrawViewportImGuizmo(_config.GizmoScale, hideGizmoForTab, lightingVisible, _config.SnapRotation45);
-            }
+            bool hideGizmoForTab = _config.AutoHideGizmosOutsideLighting && !lightingVisible;
+            _lightingView.DrawViewportImGuizmo(_config.GizmoScale, hideGizmoForTab, lightingVisible, _config.SnapRotation45);
         }
         catch (Exception ex)
         {
@@ -1001,12 +961,10 @@ public sealed class Plugin : IDalamudPlugin
                                   || _lightingView.GetGodRaysVisualState() == StudioIconButtons.ToggleVisualState.Active;
                     bool colorLive = _colorView.GetColorVisualState() == StudioIconButtons.ToggleVisualState.Active
                                   || _colorView.GetDofVisualState()   == StudioIconButtons.ToggleVisualState.Active;
-                    bool stageLive = _stageView.GetStageVisualState() == StudioIconButtons.ToggleVisualState.Active
-                                  && _stageState.HasActiveProps();
 
                     int prevMode = _workspaceMode;
-                    _workspaceMode = StudioIconButtons.DrawWorkspaceSwitcher(_workspaceMode, lightLive, colorLive, stageLive);
-                    if (_workspaceMode != prevMode && (_workspaceMode <= 2 || _workspaceMode == 4))
+                    _workspaceMode = StudioIconButtons.DrawWorkspaceSwitcher(_workspaceMode, lightLive, colorLive);
+                    if (_workspaceMode != prevMode && _workspaceMode <= 2)
                     {
                         _config.LastWorkspaceMode = _workspaceMode;
                         if (_config.StartupWorkspace == 3) SaveConfig();
@@ -1021,35 +979,16 @@ public sealed class Plugin : IDalamudPlugin
                         case 1:
                             if (_popoutLighting)
                             {
-                                DrawPoppedOutPlaceholder("Lighting & GI", () => { _popoutLighting = false; _lastFocusedGizmoWorkspace = 1; });
+                                DrawPoppedOutPlaceholder("Lighting & GI", () => _popoutLighting = false);
                             }
                             else
                             {
-                                if (ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
-                                    _lastFocusedGizmoWorkspace = 1;
                                 _lightingView.DrawWorkspace(
                                     DrawUnifiedBridgeStatusBar,
                                     DrawVerticalPreviewToolbarButton,
                                     _godRaysStatus,
                                     _godRaysIpc.HasUniforms,
-                                    s => DrawPopoutToolbarButton("##pop_light_dock", false, s, () => { _popoutLighting = true; _lastFocusedGizmoWorkspace = 1; }),
-                                    _config.SnapRotation45);
-                            }
-                            break;
-                        case 4:
-                            if (_popoutStage)
-                            {
-                                DrawPoppedOutPlaceholder("Stage & 3D", () => { _popoutStage = false; _lastFocusedGizmoWorkspace = 4; });
-                            }
-                            else
-                            {
-                                if (ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
-                                    _lastFocusedGizmoWorkspace = 4;
-                                _stageView.DrawWorkspace(
-                                    DrawUnifiedBridgeStatusBar,
-                                    DrawVerticalPreviewToolbarButton,
-                                    _stageStatus,
-                                    s => DrawPopoutToolbarButton("##pop_stage_dock", false, s, () => { _popoutStage = true; _lastFocusedGizmoWorkspace = 4; }),
+                                    s => DrawPopoutToolbarButton("##pop_light_dock", false, s, () => _popoutLighting = true),
                                     _config.SnapRotation45);
                             }
                             break;
@@ -1085,7 +1024,6 @@ public sealed class Plugin : IDalamudPlugin
                                     _opticsEnableReqSeq++;
                                     _ssgiEnableReqSeq++;
                                     _godRaysEnableReqSeq++;
-                                    _stageIpc?.RequestEnable();
                                 },
                                 TriggerReshadeReload,
                                 canReloadNow,
@@ -1137,17 +1075,6 @@ public sealed class Plugin : IDalamudPlugin
                     _config.SnapRotation45));
         }
 
-        if (_popoutStage)
-        {
-            DrawPopoutModuleWindow(4, "Stage & 3D", ref _popoutStage, new Vector2(490, 720), () =>
-                _stageView.DrawWorkspace(
-                    DrawUnifiedBridgeStatusBar,
-                    DrawVerticalPreviewToolbarButton,
-                    _stageStatus,
-                    s => DrawPopoutToolbarButton("##pop_stage_float", true, s, () => _popoutStage = false),
-                    _config.SnapRotation45));
-        }
-
         if (_popoutColor)
         {
             DrawPopoutModuleWindow(2, "Camera & Color", ref _popoutColor, new Vector2(520, 740), () =>
@@ -1171,8 +1098,6 @@ public sealed class Plugin : IDalamudPlugin
             if (open)
             {
                 StudioTheme.DrawWindowGlassChrome(mode);
-                if ((mode == 1 || mode == 4) && ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
-                    _lastFocusedGizmoWorkspace = mode;
                 drawBody();
             }
         }
@@ -1200,7 +1125,7 @@ public sealed class Plugin : IDalamudPlugin
         ImGui.Spacing();
         ImGui.Spacing();
         ImGui.TextColored(new Vector4(0.35f, 0.88f, 1.00f, 1f), $"{moduleName} is currently popped out in its own window.");
-        ImGui.TextDisabled("You can work side-by-side with other modules (e.g. Lighting & GI + Stage & 3D).");
+        ImGui.TextDisabled("You can work side-by-side with other modules (e.g. Lighting & GI + Camera & Color).");
         ImGui.Spacing();
         if (ImGui.Button($"Dock {moduleName} Back Here##dock_{moduleName}", new Vector2(220f, 30f)))
             onDock();
@@ -1228,15 +1153,13 @@ public sealed class Plugin : IDalamudPlugin
         if (ImGui.BeginChild("##StudioHubScroll", Vector2.Zero, false))
         {
             float availW = ImGui.GetContentRegionAvail().X;
-            const float gap = 8f;
-            float cardW = MathF.Max(136f, MathF.Floor((availW - gap * 2f) / 3f));
+            const float gap = 10f;
+            float cardW = MathF.Max(180f, MathF.Floor((availW - gap) * 0.5f));
             const float cardH = 168f;
 
             bool lightAnyLive = _lightingView.GetLightVisualState()   == StudioIconButtons.ToggleVisualState.Active
                              || _lightingView.GetSsgiVisualState()    == StudioIconButtons.ToggleVisualState.Active
                              || _lightingView.GetGodRaysVisualState() == StudioIconButtons.ToggleVisualState.Active;
-            bool stageAnyLive = _stageView.GetStageVisualState() == StudioIconButtons.ToggleVisualState.Active
-                             && _stageState.HasActiveProps();
             bool colorAnyLive = _colorView.GetColorVisualState() == StudioIconButtons.ToggleVisualState.Active
                              || _colorView.GetDofVisualState()   == StudioIconButtons.ToggleVisualState.Active;
 
@@ -1301,39 +1224,7 @@ public sealed class Plugin : IDalamudPlugin
 
             ImGui.SameLine(0, gap);
 
-            // Card 2: Stage & 3D
-            ImGui.BeginGroup();
-            if (StudioIconButtons.DrawHubModuleCard(
-                "##hub_card_stage",
-                new Vector2(cardW, cardH),
-                2,
-                "STAGE & 3D",
-                "Virtual Studio Stage",
-                string.Empty,
-                string.Empty,
-                stageAnyLive,
-                new Vector4(0.30f, 0.85f, 1.00f, 1f)))
-            {
-                _workspaceMode = 4;
-            }
-
-            ImGui.Spacing();
-            Vector2 stageBtnSize = new(cardW, hubIconH);
-
-            var stageState = _stageView.GetStageVisualState();
-            string stageTip = stageState switch
-            {
-                StudioIconButtons.ToggleVisualState.Active  => "Stage & 3D: ON (LIVE)\nClick to disable Virtual Cyclorama & 3D Props.",
-                StudioIconButtons.ToggleVisualState.Standby => "Stage & 3D: STANDBY (GPose Only)\nEnter /gpose to render 3D Stage.",
-                _                                           => "Stage & 3D: OFF\nClick to enable 3D Virtual Cyclorama & Props.",
-            };
-            if (StudioIconButtons.DrawStageToggleButton("##hub_tog_stage", stageState, stageBtnSize, stageTip))
-                _stageState.Enabled = !_stageState.Enabled;
-            ImGui.EndGroup();
-
-            ImGui.SameLine(0, gap);
-
-            // Card 3: Camera & Color
+            // Card 2: Camera & Color
             ImGui.BeginGroup();
             if (StudioIconButtons.DrawHubModuleCard(
                 "##hub_card_color",
@@ -1375,7 +1266,7 @@ public sealed class Plugin : IDalamudPlugin
                 _colorState.DoFEnabled = !_colorState.DoFEnabled;
             ImGui.EndGroup();
 
-            if (_popoutLighting || _popoutStage || _popoutColor)
+            if (_popoutLighting || _popoutColor)
             {
                 ImGui.Spacing();
                 ImGui.TextColored(new Vector4(0.35f, 0.88f, 1.00f, 1f), "Multi-Window Pop-Out Active:");
@@ -1383,7 +1274,6 @@ public sealed class Plugin : IDalamudPlugin
                 if (ImGui.SmallButton("Dock All Pop-Out Windows##hub_dock_all"))
                 {
                     _popoutLighting = false;
-                    _popoutStage = false;
                     _popoutColor = false;
                 }
             }
@@ -1645,8 +1535,7 @@ public sealed class Plugin : IDalamudPlugin
                           _colorStatus   == ColorConnectionStatus.ReShadeEffectsOff ||
                           _opticsStatus  == ColorConnectionStatus.ReShadeEffectsOff ||
                           _ssgiStatus    == ShaderConnectionStatus.ReshadeEffectsOff ||
-                          _godRaysStatus == ShaderConnectionStatus.ReshadeEffectsOff ||
-                          _stageStatus   == ShaderConnectionStatus.ReshadeEffectsOff;
+                          _godRaysStatus == ShaderConnectionStatus.ReshadeEffectsOff;
         if (effectsOff)
         {
             ImGui.TextColored(new Vector4(1.00f, 0.65f, 0.20f, 1f), "● ReShade / GShade Global Effects: OFF");
@@ -1658,7 +1547,6 @@ public sealed class Plugin : IDalamudPlugin
                 _opticsEnableReqSeq++;
                 _ssgiEnableReqSeq++;
                 _godRaysEnableReqSeq++;
-                _stageIpc?.RequestEnable();
             }
             return;
         }
@@ -1682,11 +1570,6 @@ public sealed class Plugin : IDalamudPlugin
         StudioTheme.DrawStatusPill("Light",
             _lightStatus == ShaderConnectionStatus.ShaderEnabled ? 2 : (_lightStatus == ShaderConnectionStatus.ShaderDisabled ? 1 : 0),
             "Helesthetic_StudioLight.fx (Channel 1)", () => _lightEnableReqSeq++);
-        ImGui.SameLine(0, 4);
-
-        StudioTheme.DrawStatusPill("Stage",
-            _stageStatus == ShaderConnectionStatus.ShaderEnabled ? 2 : (_stageStatus == ShaderConnectionStatus.ShaderDisabled ? 1 : 0),
-            "Helesthetic_Stage3D.fx (Channel 7 — 3D Virtual Stage & Cyclorama)", () => _stageIpc?.RequestEnable());
         ImGui.SameLine(0, 4);
 
         bool godRaysOldShader = _godRaysStatus is ShaderConnectionStatus.ShaderEnabled or ShaderConnectionStatus.ShaderDisabled
@@ -1715,7 +1598,6 @@ public sealed class Plugin : IDalamudPlugin
 
         bool anyMissingShader = _ssgiStatus    == ShaderConnectionStatus.ShaderNotInstalled
                              || _lightStatus   == ShaderConnectionStatus.ShaderNotInstalled
-                             || _stageStatus   == ShaderConnectionStatus.ShaderNotInstalled
                              || _godRaysStatus == ShaderConnectionStatus.ShaderNotInstalled
                              || godRaysOldShader
                              || _opticsStatus  == ColorConnectionStatus.ShaderNotFound
@@ -1801,7 +1683,7 @@ public sealed class Plugin : IDalamudPlugin
         Math.Max(
             Math.Max(Math.Max(_lightIpc?.BridgeVersion ?? 0u, _colorIpc?.BridgeVersion ?? 0u),
                      Math.Max(_opticsIpc?.BridgeVersion ?? 0u, _ssgiIpc?.BridgeVersion ?? 0u)),
-            Math.Max(Math.Max(_stageIpc?.BridgeVersion ?? 0u, _engineV2Ipc?.BridgeVersion ?? 0u),
+            Math.Max(_engineV2Ipc?.BridgeVersion ?? 0u,
                      Math.Max(_godRaysIpc?.BridgeVersion ?? 0u, _vertPrevIpc?.BridgeVersion ?? 0u)));
 
     private string TriggerReshadeReload(bool forceFull = false)
@@ -1825,15 +1707,15 @@ public sealed class Plugin : IDalamudPlugin
         _reshadeReloadDeadlineMs = nowMs + (forceFull ? 8000 : 5000);
 
         _reshadeReloadSeqCounter = (_reshadeReloadSeqCounter % 65535u) + 1u;
-        uint targetMask = 0x7Fu;
+        uint targetMask = 0x3Fu;
         if (!forceFull && _shaderInstaller != null && _shaderInstaller.LastModifiedCoreMask != 0u)
         {
-            targetMask = _shaderInstaller.LastModifiedCoreMask & 0x7Fu;
+            targetMask = _shaderInstaller.LastModifiedCoreMask & 0x3Fu;
             _shaderInstaller.ClearLastModifiedCoreMask();
         }
 
         _reshadeReloadReqSeq = _reshadeReloadSeqCounter
-                             | ((targetMask & 0x7Fu) << 16)
+                             | ((targetMask & 0x3Fu) << 16)
                              | (forceFull ? 0x01000000u : 0u);
 
         return (forceFull || ver < 10302u)
