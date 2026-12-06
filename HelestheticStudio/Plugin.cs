@@ -976,7 +976,7 @@ public sealed class Plugin : IDalamudPlugin
             ImGui.SetNextWindowSizeConstraints(new Vector2(460, 420), new Vector2(1400, 1400));
             ImGui.SetNextWindowSize(new Vector2(580, 790), ImGuiCond.FirstUseEver);
             var winFlags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
-            bool open = ImGui.Begin("Helesthetic Studio v1.3.2###HelestheticStudio", ref _windowOpen, winFlags);
+            bool open = ImGui.Begin("Helesthetic Studio v2.0.0###HelestheticStudio", ref _windowOpen, winFlags);
             try
             {
                 if (open)
@@ -1444,7 +1444,21 @@ public sealed class Plugin : IDalamudPlugin
 
         if (ImGui.BeginChild("HubPatchNotesChild", Vector2.Zero, true))
         {
-            ImGui.TextColored(verCol, "v1.3.2 — Razor-Clean Neon Backlights, Smooth Zoom-Out Shadows & Synced 3D Trackball");
+            ImGui.TextColored(verCol, "v2.0.0 — Engine v2.0: Stacked Optical DoF, Native Pre-UI, PBR Lighting, True HDR & Vertical Auto-Crop");
+            DrawWrappedBullet("GPose Stacked Optical DoF (True Physical Bokeh): Capture cinema-grade multi-frame bokeh with zero hair halos, glowing night highlights that stay rich and luminous, and automatic restacking whenever you upscale in 4K or 8K.");
+            DrawWrappedBullet("Portrait Auto-Blur & Hair-Safe Subject Protection: Keep your character razor-sharp while melting away the background effortlessly — even on wider lenses — with fine hair-edge protection built right in.");
+            DrawWrappedBullet("Native Pre-UI Rendering: ReShade lighting, DoF, and color grading now render cleanly underneath FFXIV's menus and HUD automatically — no more UI tinting or blurred chat windows.");
+            DrawWrappedBullet("True Surface-Aware Studio Lighting: Lights now respond naturally to your character's real skin, hair, fabric, and metallic materials for richer specular highlights and cleaner shadows.");
+            DrawWrappedBullet("True Pre-Tonemap HDR Color & Bokeh: Recover bright sky and specular details without washing out your frame, add natural film-like halation around bright highlights, and inspect live HDR headroom anytime.");
+            DrawWrappedBullet("4K / 8K Hotsampling Ready: DoF blur, SSGI denoising, Color clarity, and Vertical Previewer guides now scale consistently from 1080p all the way up to 4K and 8K screenshots, with a live resolution badge in the status bar.");
+            DrawWrappedBullet("Vertical Previewer Auto-Rotate & Auto-Crop: Automatically rotate your 90-degree portrait screenshots upright and crop them pixel-for-pixel to match your chosen aspect ratio (9:16, 4:5, 1:1, and more) in a non-destructive Cropped folder.");
+            DrawWrappedBullet("Streamlined Official Presets & Studio Focus: Starting with v2.0.0, only the 2 official Master Base Presets (GPose & Gameplay) are supported — all 33 Camera ISP looks live directly inside the plugin. The experimental Stage & 3D tab has also been retired in favor of the dedicated Scena plugin.");
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+
+            ImGui.TextColored(subCol, "v1.3.2 — Razor-Clean Neon Backlights, Smooth Zoom-Out Shadows & Synced 3D Trackball");
             DrawWrappedBullet("Crisp Backlight Silhouettes & Fine Hair Protection: Placing a glowing Plane Light or 3D Neon behind your character no longer leaves a foggy white haze around shoulders, arms, or fine 1-pixel hair tips and ear fur.");
             DrawWrappedBullet("Silky Shadows at Any Zoom: Wide and full-body shots now keep arm and body shadows just as smooth as close-up portraits, including full-resolution shadow setups — and rotating Plane Lights or Spotlights immediately clears old shadow trails.");
             DrawWrappedBullet("True Round Bokeh & Ultra 192-Sample DoF: Setting Aperture Blades to 0 now gives genuine circular bokeh instead of triangles, background neon no longer bleeds onto sharp subjects, and Bokeh Samples can now go up to 192 for ultra-creamy final screenshots.");

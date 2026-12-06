@@ -2,13 +2,13 @@
   <img src="images/icon.png" alt="Helesthetic Studio Logo" width="96" height="96">
 </p>
 
-# Helesthetic Studio (`v1.3.1`)
+# Helesthetic Studio (`v2.0.0`)
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Dalamud API 15](https://img.shields.io/badge/Dalamud-API%2015-brightgreen.svg)](#dalamud-custom-repository)
 [![ReShade 6.0+](https://img.shields.io/badge/ReShade-6.0%2B%20Add--on%20Support-orange.svg)](#dalamud-custom-repository)
 
-**Helesthetic Studio** is a **100% free, original, zero-dependency** all-in-one virtual photography studio for **Final Fantasy XIV** (GPose & Gameplay). It combines a single unified Dalamud plugin (`/hstudio`), an auto-loaded ReShade add-on bridge, and **19 native ReShade shaders** — built to complement **Ktisis** & **Brio** with 3D studio lighting, global illumination, physically-based lens DoF, 32-bit camera color grading, and a live 90° upright Vertical Previewer.
+**Helesthetic Studio** is a **100% free, original, zero-dependency** all-in-one virtual photography studio for **Final Fantasy XIV** (GPose & Gameplay). Powered by **Engine v2.0**, it combines a unified Dalamud plugin (`/hstudio`), an auto-loaded native ReShade 6 add-on bridge (`v1.6.9`), and **6 core studio shaders** (plus 13 standalone shaders) — built to complement **Ktisis** & **Brio** with Native Pre-UI rendering, surface-aware PBR lighting, GPose Stacked Optical DoF, True Pre-Tonemap HDR color grading, 4K/8K hotsampling support, and a Live 90° Vertical Previewer with lossless Auto-Rotate & Auto-Crop.
 
 Every module includes an independent **ON/OFF** toggle and **GPose-Only** guard with **0% GPU overhead** when inactive.
 
@@ -16,18 +16,18 @@ Every module includes an independent **ON/OFF** toggle and **GPose-Only** guard 
 
 ## Feature Summary
 
-* **Zero-Step ReShade Bridge, Smart Fast Reload & Guided Shader Setup:** Automatically loads the bundled `HelestheticStudioBridge.addon64` (`v1.3.3`) straight from the plugin folder (no manual copying to `game\`, full multi-client PID isolation). Includes an opt-in **Guided Shader Setup** in Settings with live `@version` tracking, automatic Windows elevation fallback for protected `Program Files (x86)` game folders, **GShade safety** (blocks managed `gshade-shaders`, prioritizes `GShade Custom Shaders\Shaders`, warns on duplicate `.fx` files), and **1-Click Smart Fast Reload** right from the UI.
+* **Engine v2.0 Native Bridge, Pre-UI & Guided Setup:** Automatically loads the bundled `HelestheticStudioBridge.addon64` (`v1.6.9`) straight from the plugin folder with **Native Pre-UI Rendering** (shaders render cleanly underneath FFXIV menus & HUD), **Surface-Aware PBR Lighting** (real skin, hair, fabric, and metal response), **True Pre-Tonemap HDR**, **4K/8K Hotsampling Scaling** with live resolution badge, **GShade safety** (never writes to managed `gshade-shaders`), and **1-Click Smart Fast Reload**.
 * **Studio Lighting, Live-FOV SSGI & Volumetric GodRays (`/hlight`):**
   * Up to **20 world-space studio lights** — Softbox, Spotlight (with Gobos), Point, Sun, **Tube**, **Ring**, **3D Curved Spline** *(Arch / S-Curve / Halo Loop)*, **Plane Light**, and **IES Photometric** *(real `.ies` LM-63 import + 6 built-in profiles)* — with optional depth-occluded **Visible 3D Neon** and **8 Dynamic Soft Shadow Slots**.
   * 3D viewport badge selection (`1–20`), **3D Rotation Trackball (X/Y/Z)**, **ImGuizmo** (`Move / Rotate / Scale`), `Shift+Click` group select, `Alt+Drag` instant duplicate, 40-step Undo/Redo, Darkroom backdrop dimming, Skin SSS, and 6 Quick Rigs.
-  * **Live-FOV & Motion-Aware SSGI/AO** (`Helesthetic_SSGI_Studio.fx`) with real-time FFXIV camera FOV sync, 3D camera-motion anti-ghosting, Auto Quality (GPose Ultra / Gameplay Fast), and Darkroom sky-bounce dimming.
-  * **Volumetric GodRays** (`Helesthetic_GodRays.fx v1.2.0`): Dual-mode (Bridge + Standalone) with 4 source modes — **Directional Angle** *(Compass Dial for parallel shafts)*, **Screen Source** *(2D Pad + Viewport Drag)*, **3D World Gizmo**, and **Link Studio Light**.
-* **Camera Science, Lens DoF & 32-Bit Color Grading (`/hcolor` / `/hgrade`):**
+  * **Live-FOV & Motion-Aware SSGI/AO** (`Helesthetic_SSGI_Studio.fx`) with real-time FFXIV camera FOV sync, 3D camera-motion anti-ghosting, Auto Quality (GPose Ultra / Gameplay Fast), 4K/8K-consistent denoising, and Darkroom sky-bounce dimming.
+  * **Volumetric GodRays** (`Helesthetic_GodRays.fx`): Dual-mode (Bridge + Standalone) with 4 source modes — **Directional Angle** *(Compass Dial for parallel shafts)*, **Screen Source** *(2D Pad + Viewport Drag)*, **3D World Gizmo**, and **Link Studio Light**.
+* **Camera Science, Stacked Optical DoF & True HDR Color Grading (`/hcolor` / `/hgrade`):**
+  * **GPose Stacked Optical DoF & Portrait Auto-Blur** (`Helesthetic_OpticsDOF.fx`): Cinema-grade multi-frame physical bokeh with **zero hair halos**, luminous HDR night bokeh, **Portrait Auto-Blur** with fine hair-edge protection, **Auto-Stack on 4K/8K Upscale**, and **True 3D Head-Bone Eye-AF** (`j_kao`) across all races, emotes, and Ktisis/Brio poses.
   * **33 Camera ISP Profiles & Starter Looks** across 7 iconic brands *(Hasselblad, Leica, Sony, Fujifilm, Canon, Nikon, Kodak 35mm)*.
-  * **Physically-Based Lens DoF + True 3D Head-Bone Eye-AF** (`Helesthetic_OpticsDOF.fx`) reading the character's live Havok face bone (`j_kao`) across all races, emotes, and Ktisis/Brio poses — with Live GPose FOV sync, Medium Format / Full Frame / APS-C presets, polygonal bokeh blades, Anamorphic squeeze, Cat-Eye, and LoCA.
-  * **32-Bit Color Studio** (`Helesthetic_ColorStudio.fx`): Bradford LMS White Balance, Exposure EV, Pivot Contrast, Tone Zones, Half-Res Bilateral Clarity, 2D Lift/Gamma/Gain Color Wheels, Skin-Safe Oklab Vibrance/Saturation, 6-Band Selective HSL, Monotone PCHIP Spline Curves, Filmic Tonemappers *(AgX / ACES / Neutral / Soft Print)*, Soft Light Pop, A/B Compare, and 4-mode Split-Screen Wipe.
-* **Unified Hub, Vertical Previewer & Settings (`/hstudio`):**
-  * Glass / Soft Accent UI with workspace-style quick vector toggles under both Hub cards, **Full-Scene Presets** *(Lights + SSGI + GodRays + Lens DoF + Color in one JSON)*, built-in **User Guide & Patch Notes**, and **Live 90° Rotated Vertical Previewer** (`Helesthetic_VerticalPreview.fx`, Right-Click beside Reset for `9:16`, `4:5`, `1:1`, Rule of Thirds, side dimming, and automatic Camera Roll sync — natively hidden in all screenshots).
+  * **32-Bit HDR Color Studio** (`Helesthetic_ColorStudio.fx`): True HDR Highlight Recovery & Optical Halation, Live HDR Inspector, Bradford LMS White Balance, Exposure EV, Pivot Contrast, Tone Zones, Half-Res Bilateral Clarity, 2D Lift/Gamma/Gain Color Wheels, Skin-Safe Oklab Vibrance/Saturation, 6-Band Selective HSL, Monotone PCHIP Spline Curves, Filmic Tonemappers *(AgX / ACES / Neutral / Soft Print)*, A/B Compare, and 4-mode Split-Screen Wipe.
+* **Unified Hub, Vertical Previewer & Lossless Auto-Crop (`/hstudio`):**
+  * Glass / Soft Accent UI with quick vector toggles, **Full-Scene Presets** *(Lights + SSGI + GodRays + Lens DoF + Color in one JSON)*, built-in **User Guide & Patch Notes**, and **Live 90° Rotated Vertical Previewer** (`Helesthetic_VerticalPreview.fx`) with **Lossless Auto-Rotate & Pixel-Exact Auto-Crop** (`9:16`, `4:5`, `1:1`, etc., automatically saved to a non-destructive `Cropped\` folder and always hidden in screenshots).
 
 ---
 
@@ -49,7 +49,9 @@ Every module includes an independent **ON/OFF** toggle and **GPose-Only** guard 
 
 > **Upgrading from v1.1.0 or earlier?** Close FFXIV and delete any old manual `HelestheticStudioBridge.addon64` from your FFXIV `game\` folder so the auto-updating embedded bridge loads cleanly.
 
-> **Want all 18 standalone shaders & presets?** Download `Helesthetic_Shaders_And_Presets.zip` from the [**Latest Release**](https://github.com/Helesthetic/Helesthetic-Suite/releases/latest) and copy `Shaders\` and `Presets\` into your ReShade folder.
+> **Official Presets (v2.0.0+):** Starting with v2.0.0, Helesthetic Studio officially supports **2 Master Base Presets** (`Helesthetic_Studio_Master_GPose.ini` and `Helesthetic_Studio_Master_Gameplay.ini`), both bundled directly inside the plugin via **Settings → Guided Shader Setup**. Legacy standalone `.ini` presets are no longer supported — all 33 Camera ISP profiles and starter looks are now built directly into `/hstudio`.
+>
+> **Want the full standalone shader pack too?** Download `Helesthetic_Shaders_And_Presets.zip` from the [**Latest Release**](https://github.com/Helesthetic/Helesthetic-Suite/releases/latest) and copy `Shaders\` and `Presets\` into your ReShade folder.
 
 ---
 
